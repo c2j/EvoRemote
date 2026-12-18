@@ -1,0 +1,2 @@
+session_rows=1
+session_message_rows=30

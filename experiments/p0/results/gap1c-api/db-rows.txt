@@ -1,0 +1,3 @@
+session_rows=1
+session_message_rows=30
+session_part_rows=12

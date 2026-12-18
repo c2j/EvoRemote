@@ -85,3 +85,28 @@
 [08:24:56] gap1b: done (no model calls)
 [08:25:21] gap1b: session ses_d77c15da0ffe0m1E5x3z1pO1vV, target HOME /tmp/evoremote-p0/gap1/home-dst
 [08:25:22] gap1b: done (no model calls)
+[08:42:14] gap1c: opencode opencode v2.5.1, model zai-coding/glm-5.3-flash, budget 500, start_count 0
+[08:42:23] gap1c: source-round1 rc=0 steps=3 cumulative_calls=4/500
+[08:42:23] gap1c: source session ses_d77af1351ffe3A23A4q3Ixp6Fp
+[08:42:45] gap1c: source-round2 rc=0 steps=6 cumulative_calls=11/500
+[08:42:55] gap1c: source-round3 rc=0 steps=1 cumulative_calls=13/500
+[08:42:56] gap1c: import exit=0, present in fresh process list=1
+[08:43:06] gap1c: target-q1-files rc=0 steps=1 cumulative_calls=15/500
+[08:43:14] gap1c: target-q2-edit rc=0 steps=1 cumulative_calls=17/500
+[08:43:26] gap1c: target-q3-shasum rc=0 steps=1 cumulative_calls=19/500
+[08:43:30] gap1c: target-q4-control rc=0 steps=1 cumulative_calls=21/500
+[08:43:43] gap1c: target-q5-probe rc=0 steps=2 cumulative_calls=24/500
+[08:44:27] gap1c: opencode opencode v2.5.1, model zai-coding/glm-5.3-flash, budget 500, start_count 0
+[08:44:34] gap1c: source-round1 rc=0 steps=3 cumulative_calls=4/500
+[08:44:34] gap1c: source session ses_d77ad0d07ffeFzRodOSjLCEUTk
+[08:44:46] gap1c: source-round2 rc=0 steps=4 cumulative_calls=9/500
+[08:44:51] gap1c: source-round3 rc=0 steps=1 cumulative_calls=11/500
+[08:44:52] gap1c: import exit=0, present in fresh process list=1
+[08:44:58] gap1c: target-q1-files rc=0 steps=1 cumulative_calls=13/500
+[08:45:07] gap1c: target-q2-edit rc=0 steps=1 cumulative_calls=15/500
+[08:45:14] gap1c: target-q3-shasum rc=0 steps=1 cumulative_calls=17/500
+[08:45:22] gap1c: target-q4-control rc=0 steps=1 cumulative_calls=19/500
+[08:45:38] gap1c: target-q5-probe rc=0 steps=2 cumulative_calls=22/500
+[08:45:39] gap1c: done, model calls used 22/500
+[08:51:01] gap1c-api: session ses_d77ad0d07ffeFzRodOSjLCEUTk, target HOME /tmp/evoremote-p0/gap1c/home-dst
+[08:51:02] gap1c-api: done (no model calls)

@@ -143,6 +143,12 @@ oc_cli() {
 oc_serve_home() {
   local home="$1" dir="$2" port="$3" name="$4"
   local logf="$W/$name-server.log" pidf="$W/$name-server.pid" pwf="$W/$name-password" pw i
+  # A server left behind by an aborted run would answer the health check below and serve
+  # storage that may since have been wiped, so refuse to reuse a busy port.
+  if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
+    log "gap1: port $port already in use — refusing to start $name (stale server?)"
+    return 1
+  fi
   pw="p0-$(printf '%s' "$name" | shasum | cut -c1-12)"
   printf '%s' "$pw" >"$pwf"
   (
@@ -153,6 +159,7 @@ oc_serve_home() {
     exec "$OPENCODE_BIN" serve --hostname 127.0.0.1 --port "$port" >"$logf" 2>&1
   ) &
   echo $! >"$pidf"
+  SERVER_NAME="$name"
   for i in $(seq 1 60); do
     if curl -sS --max-time 2 -u "opencode:$pw" "http://127.0.0.1:$port/api/info" >/dev/null 2>&1; then
       return 0
@@ -164,7 +171,8 @@ oc_serve_home() {
 }
 
 oc_stop_home() {
-  local name="$1" pidf="$W/$name-server.pid" pid i
+  local name="$1" pid i
+  local pidf="$W/$name-server.pid"
   [ -f "$pidf" ] || return 0
   pid="$(cat "$pidf")"
   kill "$pid" 2>/dev/null
@@ -181,6 +189,9 @@ api_w() {
   curl -sS --max-time 60 -u "opencode:$(cat "$W/$name-password")" -X "$method" \
     "http://127.0.0.1:$port$path"
 }
+
+SERVER_NAME=""
+trap '[ -n "$SERVER_NAME" ] && oc_stop_home "$SERVER_NAME"' EXIT
 
 log "gap1: opencode $(oc_version), model $MODEL_REF, budget $(budget), start_count $(llm_count)"
 

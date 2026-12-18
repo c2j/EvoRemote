@@ -1,0 +1,89 @@
+========================================================================
+gap1c path-reference inventory
+source dir : /tmp/evoremote-p0/gap1c/src-a  (forms: ['/private/tmp/evoremote-p0/gap1c/src-a', '/tmp/evoremote-p0/gap1c/src-a'])
+target dir : /tmp/evoremote-p0/gap1c/src-b  (forms: ['/private/tmp/evoremote-p0/gap1c/src-b', '/tmp/evoremote-p0/gap1c/src-b'])
+========================================================================
+
+--- source export ---
+  session id : ses_d77ad0d07ffeFzRodOSjLCEUTk
+  location   : {"directory": "/private/tmp/evoremote-p0/gap1c/src-a"}
+  subpath    : None
+  messages   : 14
+  tool calls : {'edit': 1, 'grep': 1, 'read': 2, 'shell': 3, 'write': 3}
+  references : 62 total  {'abs-source': 7, 'bare-file': 11, 'rel': 44}
+    abs-source (7):
+        info.location.directory          x1
+        message.text                     x3
+        tool.state.content.text          x3
+    rel (44):
+        message.text                     x11
+        messages[].text                  x8
+        reasoning.text                   x5
+        tool.state.content.text          x8
+        tool.state.input.command         x3
+        tool.state.input.path            x5
+        tool.state.metadata.*            x4
+    bare-file (11):
+        message.text                     x4
+        messages[].text                  x2
+        reasoning.text                   x1
+        tool.state.content.text          x2
+        tool.state.input.command         x1
+        tool.state.input.path            x1
+
+--- target export ---
+  session id : ses_d77ad0d07ffeFzRodOSjLCEUTk
+  location   : {"directory": "/tmp/evoremote-p0/gap1c/src-b"}
+  subpath    : ../../../../../tmp/evoremote-p0/gap1c/src-b
+  messages   : 30
+  tool calls : {'edit': 1, 'grep': 1, 'read': 2, 'shell': 4, 'write': 3}
+  references : 116 total  {'abs-source': 21, 'abs-target': 7, 'bare-file': 24, 'rel': 64}
+    abs-source (21):
+        message.text                     x7
+        messages[].text                  x3
+        reasoning.text                   x2
+        tool.state.content.text          x6
+        tool.state.input.command         x3
+    abs-target (7):
+        info.location.directory          x1
+        info.subpath                     x1
+        message.text                     x2
+        reasoning.text                   x2
+        tool.state.content.text          x1
+    rel (64):
+        message.text                     x20
+        messages[].text                  x10
+        reasoning.text                   x10
+        tool.state.content.text          x10
+        tool.state.input.command         x5
+        tool.state.input.path            x5
+        tool.state.metadata.*            x4
+    bare-file (24):
+        message.text                     x9
+        messages[].text                  x4
+        reasoning.text                   x5
+        tool.state.content.text          x3
+        tool.state.input.command         x2
+        tool.state.input.path            x1
+
+========================================================================
+import behaviour per reference class
+========================================================================
+source messages            : 14
+target messages            : 30
+source ids kept in target  : 14/14
+source references surviving verbatim in target : 61/62
+source references not found verbatim in target : 1
+    lost ('abs-source', 'info.location.directory', '/private/tmp/evoremote-p0/gap1c/src-a')  (source x1, target x0)
+source tool-state tokens missing in target           : 0
+new target-side tool-state tokens (target runs)      : 4
+    new  /tmp/evoremote-p0/gap1c/src-a/data/beta.json
+    new  /tmp/evoremote-p0/gap1c/src-a/gamma.txt
+    new  /tmp/evoremote-p0/gap1c/src-a/notes/alpha.md
+    new  /tmp/evoremote-p0/gap1c/src-b
+info.location.directory   : /private/tmp/evoremote-p0/gap1c/src-a -> /tmp/evoremote-p0/gap1c/src-b
+info.projectID            : e39f36880b4cff6422a9b9e454a3f0ac0ff69b45 -> c18cbc96cdd75ec4723f314dfb86302ecad08c09
+
+relative references carried in tool state/text: 2
+    data/beta.json           in message.text, messages[].text, reasoning.text, tool.state.content.text, tool.state.input.command, tool.state.input.path
+    notes/alpha.md           in message.text, messages[].text, reasoning.text, tool.state.content.text, tool.state.input.command, tool.state.input.path, tool.state.metadata.*

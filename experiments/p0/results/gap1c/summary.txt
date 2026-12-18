@@ -1,0 +1,28 @@
+opencode version        : opencode v2.5.1
+model                   : zai-coding/glm-5.3-flash
+base url                : https://open.bigmodel.cn/api/coding/paas/v4
+budget                  : 500
+model calls used        : 22
+per-run (label rc steps):
+  source-round1 0 3
+  source-round2 0 4
+  source-round3 0 1
+  target-q1-files 0 1
+  target-q2-edit 0 1
+  target-q3-shasum 0 1
+  target-q4-control 0 1
+  target-q5-probe 0 2
+cli runs (label rc)     :
+  source-session-list 0
+  source-export 0
+  target-import 0
+  target-session-list-after-import 0
+  target-session-list-final 0
+  target-export 0
+import exit             : 0
+imported in fresh list  : 1
+imported via HTTP API   : 0
+imported msgs identical : yes
+source messages         : 14
+target messages         : 30
+db rows                 : session_rows=1 session_message_rows=30 

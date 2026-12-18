@@ -1,0 +1,8 @@
+session in API list      : 1
+API session info id      : ses_d77ad0d07ffeFzRodOSjLCEUTk
+API location.directory   : /tmp/evoremote-p0/gap1c/src-b
+API message count        : 30
+API export messages      : 30
+API export session id    : ses_d77ad0d07ffeFzRodOSjLCEUTk
+source dir refs in export: 17
+db cross-check           : session_rows=1 session_message_rows=30 session_part_rows=12 

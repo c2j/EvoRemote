@@ -4,6 +4,7 @@
 - 候选：OpenCode `v2.5.1`（macOS arm64，`/Users/c2j/.opencode/bin/opencode`）。
 - 前置：`docs/04-p0-portability-experiment.md`（首轮）、`docs/05-p0-experiment-round2.md`（第二轮，缺口 2–5）。
 - 脚本：`experiments/p0/gap1-nonempty-session.sh`、`experiments/p0/gap1b-api-persistence.sh`；产物：`experiments/p0/results/gap1/`、`results/gap1b/`。
+- 深化验证（追加预算 ≤500）：`experiments/p0/gap1c-rich-session.sh`、`gap1c-api-persistence.sh`、`analyze_gap1c_paths.py`；产物：`results/gap1c/`、`results/gap1c-api/`。结论见文末「第三轮深化验证（gap1c）」。
 - 结论：**缺口 1 的"导出 / 导入 / 上下文连续性 / 持久性"在同机、跨工作目录、跨隔离 HOME 条件下成立并已实测；跨主机与工具（工作区）状态连续性仍不成立。** 因此 P0 部分推进，但 OpenCode profile 的 `resume_session` 仍保持 **false**。
 
 ## 本轮范围与授权
@@ -91,3 +92,79 @@
 3. **预算计数口径**：计数器对每次 run 额外计 1 次（自动生成 session 标题的请求在事件流中不可见），因此 12 是保守上界；可观测 `step_finish` 为 8 次（1 次探针 + 7 次脚本内）。未超 50。
 4. **未验证项**：跨主机/容器中的非空模型 session 续接；未投递 inbox 在模型 session 中的处理；导入时目标端已有同 id session 的冲突行为；`--sanitize` 导出对模型 session 的影响（本轮未重复，第二轮已证明其不可用于迁移）；`session_part=6` 与 15 条消息的存储关系未进一步分析。
 5. **同机局限**：源绝对路径在本机仍可解析，跨主机失效需引用第二轮缺口 4 的结论。
+
+## 第三轮深化验证（gap1c）
+
+授权：用户将模型调用上限上调至 **≤500**。本节全部调用合计 **46**（计数器口径），可观测 `step_finish` 模型往返 **30** 次：第一次完整运行 24 次（16 step + 8 次标题请求）后因脚本缺陷在持久性阶段崩溃，修复后重跑 22 次（14 step + 8 次标题请求）。token 合计（第二次运行）：input 18644 / output 1570 / reasoning 1074 / cache.read 67520；provider 返回 `cost=0`。预算未超限。
+
+### 实验设计（更丰富的非空 session）
+
+源目录 `$P0_ROOT/gap1c/src-a`，目标目录 `$P0_ROOT/gap1c/src-b`，各自独立隔离 HOME。源端 3 轮、目标端 5 轮：
+
+| 轮次 | 内容 | 实际工具调用 |
+|---|---|---|
+| 源 1 | `mkdir -p notes data`，写入 `notes/alpha.md`、`data/beta.json`、`gamma.txt`（各含标记串） | `shell`×1、`write`×3 |
+| 源 2 | 回读两个文件、`edit` 追加第二行、`shasum` 三个文件、`wc -l`、`grep` 搜索 `KEY` | `read`×2、`edit`×1、`shell`×2、`grep`×1 |
+| 源 3 | 禁用工具，仅凭对话复述文件、修改与工具输出 | 无 |
+| 目标 1–4 | 禁用工具的连续性提问（见下表） | 无 |
+| 目标 5 | `bash` 探针：分别用相对路径与源绝对路径检查三个文件是否存在 | `shell`×1 |
+
+源 session 共 14 条消息、10 次工具调用；导入后目标 session 共 30 条消息。
+
+### 连续性深度（依赖多轮上下文）
+
+| 提问 | 判定 | 依据 |
+|---|---|---|
+| T1 列出创建过的全部文件（相对路径）与标记串 | **PASS** | 三个相对路径与三个标记串全部命中 |
+| T2 第 2 轮改了哪个文件、改后几行、追加内容 | **PASS** | 答出 `notes/alpha.md`、`ALPHA-APPENDED-5512`、2 行；并正确解释当时 `wc -l` 输出为 1（追加行无结尾换行）——依赖第 2 轮工具输出的细节 |
+| T3 原样复述第 2 轮 `shasum` 三行输出 | **PASS** | 三个 sha1 与磁盘实测（`expected-facts.txt`）逐字符一致 |
+| T4 否定对照：是否创建过 `delta.txt` | **PASS** | 明确回答"没有"，并列出实际创建的三个文件 |
+| T5 工具探针（相对 vs 源绝对路径） | 见下 | `REL-MISSING`×3、`ABS-OK`×3 |
+
+结论：连续性不止于"能续聊"——模型能回忆**多轮之前的工具结果原文**（shasum 三行）、**工具输出的解释细节**（wc 与行数的差异），并在否定对照中不编造未发生的事。上下文连续性在 transcript 层面成立且深度足够。
+
+### 路径引用清单（逐项盘点）
+
+`analyze_gap1c_paths.py` 遍历导出的每个字符串叶子，按引用类别与所在字段盘点（结果见 `results/gap1c/path-inventory.txt`）：
+
+| 类别 | 源导出 | 目标导出 | 导入后行为 |
+|---|---|---|---|
+| 源目录绝对路径（`abs-source`） | 7（`info.location.directory`×1、`message.text`×3、`tool.state.content.text`×3） | 21 | **0 处被改写**；新增的 14 处来自目标端模型复述与新工具输出 |
+| 目标目录绝对路径（`abs-target`） | 0 | 7（`info.location.directory`、`info.subpath`、目标端新消息/工具输出） | 仅位置字段与目标端新产生的内容 |
+| 相对路径（`rel`，如 `notes/alpha.md`） | 44（`tool.state.input.path`×5、`tool.state.input.command`×3、`tool.state.metadata.*`×4、`tool.state.content.text`×8、消息与 reasoning 文本 24） | 64 | **0 处被改写**；在目标端按新 cwd 解析 → 全部失效 |
+| 裸文件名（`bare-file`） | 11 | 24 | 原样保留 |
+
+关键判定：
+
+- 源导出的 **62 处引用中 61 处逐字保留**；唯一消失的是 `info.location.directory`（被改写为目标目录）。
+- **源端工具状态中的路径引用 token 在目标导出中缺失数为 0**，即导入没有对工具状态做任何路径改写。
+- `info.projectID` 被替换为目标项目；`info.subpath` 新增 `../../../../../tmp/evoremote-p0/gap1c/src-b`（多级 `../` 仍被接受）。
+- 本轮模型在 `write`/`read`/`edit` 工具输入中使用了**相对路径**（`state.input.path=notes/alpha.md`），因此绝对路径问题比首轮 gap1 更轻；但相对引用在导入后同样失效——T5 探针实测 `REL-MISSING`×3。
+- 同机效应仍在：源绝对路径在本机仍可解析（T5 `ABS-OK`×3），跨主机失效须引用第二轮缺口 4 的结论。
+- 工具状态中带路径的字段不止 `input.path`：`input.command`（shell 命令）、`state.metadata.*`（grep 结果）、`state.content[].text`（工具输出）都携带路径引用，适配器的结构化迁移必须覆盖这些字段。
+
+### 导入保真与持久性
+
+| 检查 | 结果 |
+|---|---|
+| 源 14 条消息 id | 目标中 14/14 保留 |
+| 导入的 14 条消息内容 | 与源导出逐字节相同 |
+| 导入进程退出后新进程 `session list` | 可见（`projectId` 变为目标项目，`directory` 为目标目录） |
+| 目标端新进程 `session export` | 30 条消息 |
+| 目标 HOME 上新起 `opencode serve` 的 HTTP API | session 在列表中、30 条消息、export 30 条消息（`results/gap1c-api/`） |
+| 目标 HOME 的 SQLite 只读核对 | `session_v2=1`、`session_message=30`、`session_part=12` |
+| 密钥扫描 | results 目录与两个隔离 HOME 中含密钥值的文件数均为 0 |
+
+### 结论更新
+
+- 缺口 1 的**上下文连续性**由"单轮依赖"升级为**多轮依赖 + 工具结果原文回忆 + 否定对照不编造**，仍然成立。
+- **路径引用迁移仍不成立**，且本轮给出更完整的清单：绝对路径与相对路径引用在导入后 0 处被改写；相对路径在新 cwd 下全部失效，工具状态中携带路径的字段包括 `input.path`、`input.command`、`state.metadata.*`、`state.content[].text`。
+- 持久性再次成立（CLI / HTTP API / SQLite 三路，含 30 条消息的 session）。
+- 因此 `resume_session` 仍保持 **false**；适配器的路径迁移必须同时处理绝对与相对引用，并覆盖上述全部工具状态字段。
+
+### 本轮新增披露
+
+1. **脚本缺陷（已修）**：`oc_stop_home` 在同一 `local` 语句中引用刚声明的变量，macOS bash 3.2 + `set -u` 下报 `name: unbound variable`。该缺陷同时存在于 gap1 脚本（当时未触发），两处均已修。
+2. **陈旧服务污染取证（已修）**：第一次运行在持久性阶段崩溃，遗留了一个监听 45771 的服务；重跑时该端口仍被占用，而其存储目录已被重跑清空，导致 API 检查返回 `Storage couldn't be read or written`——这是 harness 缺陷，不是持久性结论。已停止该遗留进程（仅本实验自有进程），为两个脚本增加端口占用守卫与 EXIT trap，并由 `gap1c-api-persistence.sh`（无模型调用）重新取证，结果见上表。
+3. **计数口径修正**：T5 的自动计数最初按行统计（把整段回答压成一行后得到 1/1/1/0），已改为按出现次数统计并重算为 `REL-OK=0 REL-MISSING=3 ABS-OK=3 ABS-MISSING=0`；原始回答同时保留在 `results/gap1c/continuity-checks.txt`。
+4. **未验证项（与首轮相同）**：跨主机/容器中的非空模型 session 续接；未投递 inbox；目标端同 id session 冲突；`--sanitize` 对模型 session 的影响。

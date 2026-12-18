@@ -1,0 +1,15 @@
+== workspace tree ==
+./data/beta.json
+./gamma.txt
+./notes/alpha.md
+== file contents ==
+--- notes/alpha.md ---
+ALPHA-KEY-7741
+ALPHA-APPENDED-5512--- data/beta.json ---
+{"beta":"BETA-KEY-8822"}--- gamma.txt ---
+GAMMA-KEY-9903== shasum ==
+9b9c3d71be1cd930ce98203a2661dafeb606d6a8  notes/alpha.md
+c68e79156285b5cd07a58633eed8f21df0b504fb  data/beta.json
+643d08c3d6167e061dade5920a5110c0042be291  gamma.txt
+== wc -l notes/alpha.md ==
+       1 notes/alpha.md
