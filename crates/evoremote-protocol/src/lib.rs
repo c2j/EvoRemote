@@ -96,6 +96,8 @@ id_type!(UserId);
 id_type!(IdempotencyKey);
 id_type!(AgentId);
 id_type!(AgentVersion);
+id_type!(StreamEpoch);
+id_type!(ToolClass);
 
 /// Wire protocol version. Deserialization fails for any version other than
 /// [`API_VERSION`], so handlers never see a request in an unknown dialect.
@@ -338,7 +340,9 @@ pub struct MigrationSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventCursor {
-    pub stream_epoch: String,
+    /// Validated like other ids so a cursor cannot carry path or control
+    /// characters into stores keyed by epoch.
+    pub stream_epoch: StreamEpoch,
     pub sequence: u64,
 }
 
@@ -373,7 +377,7 @@ pub struct ApprovalRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalScope {
-    pub tool_class: String,
+    pub tool_class: ToolClass,
     pub logical_path_prefix: Option<String>,
 }
 
@@ -590,7 +594,7 @@ mod tests {
             attempt_id: AttemptId::new("attempt_2").unwrap(),
             execution_epoch: 9,
             cursor: EventCursor {
-                stream_epoch: "stream_a".into(),
+                stream_epoch: StreamEpoch::new("stream_a").unwrap(),
                 sequence: 42,
             },
             occurred_at_unix_ms: 1,
@@ -601,6 +605,19 @@ mod tests {
         assert_eq!(decoded, event);
         assert_eq!(decoded.execution_epoch, 9);
         assert_eq!(decoded.cursor.sequence, 42);
+
+        for bad in ["", "../epoch", "epoch a", "epoch\n"] {
+            let mut tampered = json.clone();
+            tampered["cursor"]["stream_epoch"] = serde_json::json!(bad);
+            assert!(
+                serde_json::from_value::<EventEnvelope<String>>(tampered).is_err(),
+                "accepted stream_epoch {bad:?}"
+            );
+        }
+        let scope = serde_json::json!({"tool_class": "../shell", "logical_path_prefix": null});
+        assert!(serde_json::from_value::<ApprovalScope>(scope).is_err());
+        let scope = serde_json::json!({"tool_class": "fs.write", "logical_path_prefix": null});
+        assert!(serde_json::from_value::<ApprovalScope>(scope).is_ok());
 
         let mut injected = json.clone();
         injected["cursor"]["execution_epoch"] = serde_json::json!(1);

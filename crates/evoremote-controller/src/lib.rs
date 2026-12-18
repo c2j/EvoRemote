@@ -21,6 +21,22 @@
 //! - Idempotency records are tenant scoped, checked before the portability
 //!   gate, fingerprinted by the controller from the canonical request body,
 //!   and expire after a retention window.
+//! - One writer per data directory: `open` creates `owner.lock` with
+//!   `O_EXCL` (eb-kernel `owner.rs` pattern). A second instance gets
+//!   [`ControllerError::Conflict`] instead of overwriting confirmed writes. A
+//!   lock whose pid is provably dead is taken over; an unreadable lock or a
+//!   pid whose liveness cannot be checked is never taken over. Temporary
+//!   state files are written in a scratch directory private to the owner.
+//!   This is a same-host guard, not cross-host fencing.
+//! - State, lock and scratch files are created owner-only (0600/0700 on Unix).
+//! - The audit log keeps the newest [`DEFAULT_AUDIT_RETENTION_EVENTS`] events
+//!   (configurable). Older events are dropped, not archived; `next_sequence`
+//!   stays monotonic so trimming is visible as a gap. Production needs an
+//!   append-only export before trimming.
+//! - Known limit: `agent_id`/`agent_version` in a request are self-reported by
+//!   the caller. The gate binds verifications to that pair, but nothing yet
+//!   proves the connected agent is that pair. Binding profiles to an
+//!   authenticated agent identity is P4 work (docs/03).
 
 use evoremote_protocol::{
     AgentId, AgentVersion, AuthenticatedPrincipal, CreateHandoffBody, IdempotencyKey, MigrationId,
@@ -28,10 +44,13 @@ use evoremote_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const STATE_SCHEMA_VERSION: u32 = 2;
 pub const DEFAULT_IDEMPOTENCY_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+pub const DEFAULT_AUDIT_RETENTION_EVENTS: usize = 10_000;
+pub const OWNER_LOCK_FILE: &str = "owner.lock";
 
 /// Persisted controller state. Private: callers can only change it through
 /// the checked operations on [`Controller`].
@@ -83,6 +102,12 @@ where
 
 /// Controller-side portability profile for one agent id and version.
 /// Verifications can only be added with [`Controller::record_verification`].
+///
+/// Limitation: profiles are looked up by the `agent_id`/`agent_version` the
+/// request declares. The principal carries no agent identity, so a caller can
+/// name any certified pair. Until profiles are keyed by an authenticated agent
+/// identity (P4), a satisfied gate means "this declared pair was verified", not
+/// "the running agent is that pair".
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentProfile {
@@ -153,10 +178,27 @@ pub struct AuditEvent {
     pub occurred_at_unix_ms: u64,
 }
 
+/// Contents of `owner.lock`. `owner_id` is random per open; the pid alone is
+/// not an identity because pids are reused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerInfo {
+    pub owner_id: String,
+    pub pid: u32,
+    pub started_at_unix_ms: u64,
+    pub state_schema_version: u32,
+}
+
 #[derive(Debug)]
 pub enum ControllerError {
     Io(std::io::Error),
     Corrupt(String),
+    /// Another live controller owns the data directory.
+    Conflict {
+        existing: OwnerInfo,
+    },
+    /// `owner.lock` exists but cannot be parsed. It is never taken over.
+    OwnerLockUnreadable,
     MigrationNotFound(MigrationId),
     MigrationExists(MigrationId),
     ActiveMigrationExists(MigrationId),
@@ -183,6 +225,8 @@ impl ControllerError {
         match self {
             Self::Io(_) => "io",
             Self::Corrupt(_) => "corrupt",
+            Self::Conflict { .. } => "owner_conflict",
+            Self::OwnerLockUnreadable => "owner_lock_unreadable",
             Self::MigrationNotFound(_) => "migration_not_found",
             Self::MigrationExists(_) => "migration_exists",
             Self::ActiveMigrationExists(_) => "active_migration_exists",
@@ -204,6 +248,12 @@ impl std::fmt::Display for ControllerError {
         match self {
             Self::Io(error) => write!(f, "controller io: {error}"),
             Self::Corrupt(reason) => write!(f, "controller state corrupt: {reason}"),
+            Self::Conflict { existing } => write!(
+                f,
+                "data directory already owned by pid {} (owner {}, started {})",
+                existing.pid, existing.owner_id, existing.started_at_unix_ms
+            ),
+            Self::OwnerLockUnreadable => f.write_str("owner.lock exists but is unreadable"),
             Self::MigrationNotFound(id) => write!(f, "migration {id} not found"),
             Self::MigrationExists(id) => write!(f, "migration {id} already exists"),
             Self::ActiveMigrationExists(id) => {
@@ -237,6 +287,19 @@ impl std::fmt::Display for ControllerError {
     }
 }
 
+impl ControllerError {
+    /// Rejections of `create_handoff` that are written to the audit log.
+    fn is_create_rejection(&self) -> bool {
+        matches!(
+            self,
+            Self::PortabilityBlocked(_)
+                | Self::MigrationExists(_)
+                | Self::ActiveMigrationExists(_)
+                | Self::IdempotencyConflict
+        )
+    }
+}
+
 impl std::error::Error for ControllerError {}
 impl From<std::io::Error> for ControllerError {
     fn from(error: std::io::Error) -> Self {
@@ -261,6 +324,8 @@ pub struct Controller {
     state: ControllerState,
     clock: Clock,
     idempotency_retention_ms: u64,
+    audit_retention_events: usize,
+    owner: OwnerGuard,
 }
 
 impl Controller {
@@ -270,6 +335,11 @@ impl Controller {
 
     pub fn open_with_clock(path: impl Into<PathBuf>, clock: Clock) -> Result<Self, ControllerError> {
         let path = path.into();
+        let dir = data_dir(&path).to_path_buf();
+        std::fs::create_dir_all(&dir)?;
+        // Own the directory before reading, so no other instance can write
+        // between our read and our first persist.
+        let owner = acquire_owner(&dir)?;
         let state = if path.exists() {
             let bytes = std::fs::read(&path)?;
             let state: ControllerState = serde_json::from_slice(&bytes)
@@ -292,7 +362,20 @@ impl Controller {
             state,
             clock,
             idempotency_retention_ms: DEFAULT_IDEMPOTENCY_RETENTION_MS,
+            audit_retention_events: DEFAULT_AUDIT_RETENTION_EVENTS,
+            owner,
         })
+    }
+
+    /// Keeps at most `events` audit events (minimum 1). Applied on the next
+    /// write.
+    pub fn with_audit_retention_events(mut self, events: usize) -> Self {
+        self.audit_retention_events = events.max(1);
+        self
+    }
+
+    pub fn owner(&self) -> &OwnerInfo {
+        &self.owner.info
     }
 
     pub fn with_idempotency_retention_ms(mut self, retention_ms: u64) -> Self {
@@ -384,6 +467,8 @@ impl Controller {
         unmet
     }
 
+    /// Rejections (gate, duplicate id, active migration, idempotency
+    /// conflict) are audited like rejected transitions.
     pub fn create_handoff(
         &mut self,
         principal: &AuthenticatedPrincipal,
@@ -391,6 +476,31 @@ impl Controller {
         body: CreateHandoffBody,
     ) -> Result<MigrationSnapshot, ControllerError> {
         let now = (self.clock)();
+        let migration_id = body.migration_id.clone();
+        match self.create_handoff_at(principal, idempotency_key, body, now) {
+            Err(error) if error.is_create_rejection() => {
+                self.audit_rejection(
+                    principal,
+                    &migration_id,
+                    None,
+                    MigrationPhase::Preparing,
+                    &error,
+                    "handoff create rejected",
+                    now,
+                )?;
+                Err(error)
+            }
+            other => other,
+        }
+    }
+
+    fn create_handoff_at(
+        &mut self,
+        principal: &AuthenticatedPrincipal,
+        idempotency_key: &IdempotencyKey,
+        body: CreateHandoffBody,
+        now: u64,
+    ) -> Result<MigrationSnapshot, ControllerError> {
         let fingerprint = serde_json::to_string(&body)
             .map_err(|error| ControllerError::Corrupt(error.to_string()))?;
         let mut candidate = self.state.clone();
@@ -626,8 +736,10 @@ impl Controller {
     }
 
     /// Persist first, then apply. On failure memory keeps the previous state.
-    fn commit_state(&mut self, candidate: ControllerState) -> Result<(), ControllerError> {
-        persist(&self.path, &candidate)?;
+    fn commit_state(&mut self, mut candidate: ControllerState) -> Result<(), ControllerError> {
+        let excess = candidate.audit.len().saturating_sub(self.audit_retention_events);
+        candidate.audit.drain(..excess);
+        persist(&self.path, &self.owner.scratch_dir, &candidate)?;
         self.state = candidate;
         Ok(())
     }
@@ -667,6 +779,26 @@ fn validate_state(state: &ControllerState) -> Result<(), ControllerError> {
     if state.audit.iter().any(|event| event.sequence >= state.next_sequence) {
         return corrupt("audit sequence ahead of next_sequence");
     }
+    if state.audit.windows(2).any(|pair| pair[0].sequence >= pair[1].sequence) {
+        return corrupt("audit sequence not strictly increasing");
+    }
+    for migration in &state.migrations {
+        let consistent = match (migration.phase.is_escalation(), migration.review_origin) {
+            (false, origin) => origin.is_none(),
+            (true, None) => false,
+            (true, Some(origin)) => {
+                !origin.is_escalation()
+                    && !origin.is_terminal()
+                    && (migration.phase != MigrationPhase::Blocked || !origin.source_released())
+            }
+        };
+        if !consistent {
+            return corrupt("migration phase and review_origin are inconsistent");
+        }
+        if migration.state_version == 0 {
+            return corrupt("migration state_version must start at 1");
+        }
+    }
     for (index, migration) in state.migrations.iter().enumerate() {
         if state.migrations[..index].iter().any(|other| {
             other.tenant_id == migration.tenant_id && other.migration_id == migration.migration_id
@@ -690,18 +822,29 @@ fn validate_state(state: &ControllerState) -> Result<(), ControllerError> {
     Ok(())
 }
 
-fn persist(path: &Path, state: &ControllerState) -> Result<(), ControllerError> {
-    let parent = path
-        .parent()
+fn data_dir(path: &Path) -> &Path {
+    path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let tmp = path.with_extension("tmp");
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn persist(path: &Path, scratch_dir: &Path, state: &ControllerState) -> Result<(), ControllerError> {
+    let parent = data_dir(path);
+    create_private_dir(scratch_dir)?;
+    let file_name = path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("state"));
+    let mut tmp_name = file_name.to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = scratch_dir.join(tmp_name);
     let bytes = serde_json::to_vec_pretty(state)
         .map_err(|error| ControllerError::Corrupt(error.to_string()))?;
     {
         use std::io::Write;
-        let mut file = std::fs::File::create(&tmp)?;
+        let mut file = private_file_options().create(true).truncate(true).open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         file.write_all(&bytes)?;
         file.sync_all()?;
     }
@@ -713,6 +856,158 @@ fn persist(path: &Path, state: &ControllerState) -> Result<(), ControllerError> 
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+/// Held for the controller's lifetime. Dropping removes the private scratch
+/// directory and the lock, but only if the lock still names this owner.
+#[derive(Debug)]
+struct OwnerGuard {
+    lock_path: PathBuf,
+    scratch_dir: PathBuf,
+    info: OwnerInfo,
+}
+
+impl Drop for OwnerGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.scratch_dir);
+        if read_owner(&self.lock_path).is_some_and(|owner| owner.owner_id == self.info.owner_id) {
+            let _ = std::fs::remove_file(&self.lock_path);
+        }
+    }
+}
+
+fn private_file_options() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+fn read_owner(lock_path: &Path) -> Option<OwnerInfo> {
+    serde_json::from_slice(&std::fs::read(lock_path).ok()?).ok()
+}
+
+/// Publishes a complete lock file atomically: the contents are written and
+/// synced under a unique name, then hard-linked to `owner.lock`. The link
+/// fails with `AlreadyExists` like `O_EXCL`, but a concurrent reader never
+/// sees an empty or half-written lock.
+fn write_owner(lock_path: &Path, info: &OwnerInfo) -> std::io::Result<()> {
+    use std::io::Write;
+    let staged = lock_path.with_file_name(format!(".{OWNER_LOCK_FILE}.{}", info.owner_id));
+    let result = (|| {
+        let mut file = private_file_options().create_new(true).open(&staged)?;
+        file.write_all(&serde_json::to_vec(info).map_err(std::io::Error::other)?)?;
+        file.sync_all()?;
+        std::fs::hard_link(&staged, lock_path)
+    })();
+    let _ = std::fs::remove_file(&staged);
+    result
+}
+
+/// `Some(false)` only when the pid provably does not exist.
+fn pid_alive(pid: u32) -> Option<bool> {
+    if pid == 0 {
+        return Some(false);
+    }
+    #[cfg(unix)]
+    {
+        let Ok(raw) = i32::try_from(pid) else {
+            return Some(false);
+        };
+        // SAFETY: kill with signal 0 only probes for existence.
+        if unsafe { libc::kill(raw, 0) } == 0 {
+            return Some(true);
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => Some(false),
+            Some(libc::EPERM) => Some(true),
+            _ => None,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+fn acquire_owner(dir: &Path) -> Result<OwnerGuard, ControllerError> {
+    let lock_path = dir.join(OWNER_LOCK_FILE);
+    let info = OwnerInfo {
+        owner_id: random_token("own"),
+        pid: std::process::id(),
+        started_at_unix_ms: system_now_ms(),
+        state_schema_version: STATE_SCHEMA_VERSION,
+    };
+    let conflict_or = |error: std::io::Error, existing: OwnerInfo| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            ControllerError::Conflict {
+                existing: read_owner(&lock_path).unwrap_or(existing),
+            }
+        } else {
+            error.into()
+        }
+    };
+    match write_owner(&lock_path, &info) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let existing = read_owner(&lock_path).ok_or(ControllerError::OwnerLockUnreadable)?;
+            if pid_alive(existing.pid) != Some(false) {
+                return Err(ControllerError::Conflict { existing });
+            }
+            // Stale owner: re-check that the file still names it, remove it,
+            // and retry exactly once. A concurrent starter that wins the retry
+            // leaves us with Conflict.
+            if read_owner(&lock_path).as_ref() != Some(&existing) {
+                return Err(ControllerError::Conflict {
+                    existing: read_owner(&lock_path).unwrap_or(existing),
+                });
+            }
+            let _ = std::fs::remove_file(&lock_path);
+            write_owner(&lock_path, &info).map_err(|error| conflict_or(error, existing))?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let guard = OwnerGuard {
+        scratch_dir: dir.join(format!(".scratch-{}", info.owner_id)),
+        lock_path,
+        info,
+    };
+    create_private_dir(&guard.scratch_dir)?;
+    Ok(guard)
+}
+
+fn random_token(prefix: &str) -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut words = [0u64; 2];
+    for word in &mut words {
+        // RandomState is seeded from OS randomness per process.
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+        hasher.write_u128(nanos);
+        hasher.write_u32(std::process::id());
+        *word = hasher.finish();
+    }
+    format!("{prefix}_{:016x}{:016x}", words[0], words[1])
 }
 
 fn system_now_ms() -> u64 {
@@ -765,10 +1060,17 @@ mod tests {
             }
         }
 
-        fn open(&self) -> Controller {
+        fn try_open(&self) -> Result<Controller, ControllerError> {
             let clock = self.clock.clone();
             Controller::open_with_clock(&self.path, Box::new(move || clock.load(Ordering::SeqCst)))
-                .unwrap()
+        }
+
+        fn open(&self) -> Controller {
+            self.try_open().unwrap()
+        }
+
+        fn dir(&self) -> PathBuf {
+            self.path.parent().unwrap().to_path_buf()
         }
 
         fn advance(&self, ms: u64) {
@@ -887,7 +1189,7 @@ mod tests {
             create(&mut controller, "tenant_a", "idem-1", "exec_1", "migration_1"),
             Err(ControllerError::PortabilityBlocked(gates)) if gates == vec![PortabilityGate::AgentIdentity]
         ));
-        assert!(!fixture.path.exists());
+        assert!(controller.get(&principal("tenant_a"), &id("migration_1")).is_err());
 
         controller.upsert_agent_profile(profile(false)).unwrap();
         let Err(ControllerError::PortabilityBlocked(gates)) =
@@ -974,6 +1276,7 @@ mod tests {
         assert_eq!(moved.state_version, 2);
         let second = create(&mut controller, "tenant_a", "idem-2", "exec_2", "migration_2").unwrap();
         assert_eq!(second.state_version, 1);
+        drop(controller);
         let reopened = fixture.open();
         assert_eq!(reopened.get(&principal("tenant_a"), &migration.migration_id).unwrap(), moved);
     }
@@ -1039,6 +1342,7 @@ mod tests {
             .transition(&principal("tenant_b"), &migration.migration_id, 1, Aborted, "probe")
             .is_err());
 
+        drop(controller);
         let reopened = fixture.open();
         let outcomes: Vec<AuditOutcome> = reopened
             .audit_events(&tenant)
@@ -1151,6 +1455,7 @@ mod tests {
         ));
         create(&mut controller, "tenant_a", "idem-9", "exec_9", "migration_9").unwrap();
         assert_eq!(controller.state.idempotency.len(), 1);
+        drop(controller);
         assert_eq!(fixture.open().state.idempotency.len(), 1);
     }
 
@@ -1181,6 +1486,7 @@ mod tests {
         let reopened = fixture.open();
         assert_eq!(reopened.incarnation(), incarnation);
         assert_eq!(reopened.get(&principal("tenant_a"), &migration_id).unwrap().phase, Preparing);
+        drop(reopened);
 
         let mut value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&fixture.path).unwrap()).unwrap();
@@ -1199,5 +1505,209 @@ mod tests {
             Controller::open(&fixture.path),
             Err(ControllerError::Corrupt(_))
         ));
+    }
+
+    fn phase_json(phase: MigrationPhase) -> serde_json::Value {
+        serde_json::to_value(phase).unwrap()
+    }
+
+    // r2 P2: one writer per data directory
+    #[test]
+    fn concurrent_second_instance_gets_conflict_and_confirmed_writes_survive() {
+        let fixture = Fixture::new("owner-conflict");
+        let barrier = std::sync::Barrier::new(2);
+        let (first, second) = std::thread::scope(|scope| {
+            let open = || {
+                barrier.wait();
+                fixture.try_open()
+            };
+            let a = scope.spawn(open);
+            let b = scope.spawn(open);
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let (mut winner, loser) = match (first, second) {
+            (Ok(winner), Err(loser)) | (Err(loser), Ok(winner)) => (winner, loser),
+            (Ok(_), Ok(_)) => panic!("two controllers own the same directory"),
+            (Err(a), Err(b)) => panic!("both opens failed: {a} / {b}"),
+        };
+        let ControllerError::Conflict { existing } = loser else {
+            panic!("expected Conflict, got {loser}");
+        };
+        assert_eq!(existing, *winner.owner());
+        assert_eq!(existing.pid, std::process::id());
+
+        certify(&mut winner);
+        let confirmed = create(&mut winner, "tenant_a", "idem-1", "exec_1", "migration_1").unwrap();
+        // A late opener (the stale-state writer of the r2 probe) is refused
+        // and cannot overwrite the confirmed write.
+        assert!(matches!(fixture.try_open(), Err(ControllerError::Conflict { .. })));
+        let moved = drive(&mut winner, "tenant_a", confirmed, &[Quiescing]);
+        drop(winner);
+        assert!(!fixture.dir().join(OWNER_LOCK_FILE).exists());
+
+        let reopened = fixture.open();
+        assert_eq!(reopened.get(&principal("tenant_a"), &id("migration_1")).unwrap(), moved);
+    }
+
+    #[test]
+    fn stale_lock_is_taken_over_but_live_or_unreadable_locks_are_not() {
+        let fixture = Fixture::new("owner-stale");
+        let lock = fixture.dir().join(OWNER_LOCK_FILE);
+        let forged = |pid: u32, owner_id: &str| OwnerInfo {
+            owner_id: owner_id.into(),
+            pid,
+            started_at_unix_ms: 1,
+            state_schema_version: STATE_SCHEMA_VERSION,
+        };
+
+        let live = forged(std::process::id(), "own_other_live");
+        std::fs::write(&lock, serde_json::to_vec(&live).unwrap()).unwrap();
+        assert!(matches!(
+            fixture.try_open(),
+            Err(ControllerError::Conflict { existing }) if existing == live
+        ));
+        assert_eq!(read_owner(&lock), Some(live));
+
+        std::fs::write(&lock, b"not json").unwrap();
+        assert!(matches!(fixture.try_open(), Err(ControllerError::OwnerLockUnreadable)));
+        assert_eq!(std::fs::read(&lock).unwrap(), b"not json");
+
+        let dead = forged(0x3fff_fff0, "own_dead");
+        std::fs::write(&lock, serde_json::to_vec(&dead).unwrap()).unwrap();
+        match fixture.try_open() {
+            Ok(controller) => {
+                assert_ne!(controller.owner().owner_id, dead.owner_id);
+                assert_eq!(read_owner(&lock).as_ref(), Some(controller.owner()));
+            }
+            // Off Unix liveness cannot be probed, so the lock is kept.
+            Err(ControllerError::Conflict { existing }) if cfg!(not(unix)) => {
+                assert_eq!(existing, dead)
+            }
+            Err(error) => panic!("unexpected {error}"),
+        }
+    }
+
+    #[test]
+    fn temp_writes_stay_in_private_scratch_and_files_are_owner_only() {
+        let fixture = Fixture::new("owner-scratch");
+        let mut controller = fixture.open();
+        certify(&mut controller);
+        create(&mut controller, "tenant_a", "idem-1", "exec_1", "migration_1").unwrap();
+        let scratch = fixture.dir().join(format!(".scratch-{}", controller.owner().owner_id));
+        assert!(scratch.is_dir());
+        assert!(!fixture.path.with_extension("tmp").exists());
+        assert!(std::fs::read_dir(&scratch).unwrap().next().is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&fixture.path), 0o600);
+            assert_eq!(mode(&fixture.dir().join(OWNER_LOCK_FILE)), 0o600);
+            assert_eq!(mode(&scratch), 0o700);
+        }
+        drop(controller);
+        assert!(!scratch.exists());
+    }
+
+    // r2 Comment: create rejections are audited
+    #[test]
+    fn rejected_creates_are_audited() {
+        let fixture = Fixture::new("create-audit");
+        let mut controller = fixture.open();
+        assert!(create(&mut controller, "tenant_a", "idem-0", "exec_1", "migration_0").is_err());
+        certify(&mut controller);
+        create(&mut controller, "tenant_a", "idem-1", "exec_1", "migration_1").unwrap();
+        assert!(create(&mut controller, "tenant_a", "idem-1", "exec_2", "migration_2").is_err());
+        assert!(create(&mut controller, "tenant_a", "idem-2", "exec_2", "migration_1").is_err());
+        assert!(create(&mut controller, "tenant_a", "idem-3", "exec_1", "migration_3").is_err());
+        // A replay is not a rejection.
+        create(&mut controller, "tenant_a", "idem-1", "exec_1", "migration_1").unwrap();
+        drop(controller);
+
+        let reopened = fixture.open();
+        let events = reopened.audit_events(&principal("tenant_a"));
+        let outcomes: Vec<(String, AuditOutcome)> = events
+            .iter()
+            .map(|event| (event.migration_id.to_string(), event.outcome.clone()))
+            .collect();
+        assert_eq!(
+            outcomes,
+            vec![
+                ("migration_0".into(), AuditOutcome::Rejected("portability_blocked".into())),
+                ("migration_1".into(), AuditOutcome::Applied),
+                ("migration_2".into(), AuditOutcome::Rejected("idempotency_conflict".into())),
+                ("migration_1".into(), AuditOutcome::Rejected("migration_exists".into())),
+                ("migration_3".into(), AuditOutcome::Rejected("active_migration_exists".into())),
+            ]
+        );
+        assert!(events.iter().all(|event| event.to == Preparing));
+        assert!(reopened.audit_events(&principal("tenant_b")).is_empty());
+    }
+
+    // r2 Comment: audit retention
+    #[test]
+    fn audit_log_is_capped_and_sequence_stays_monotonic() {
+        let fixture = Fixture::new("audit-retention");
+        let mut controller = fixture.open().with_audit_retention_events(3);
+        certify(&mut controller);
+        let migration = create(&mut controller, "tenant_a", "idem-1", "exec_1", "migration_1").unwrap();
+        drive(&mut controller, "tenant_a", migration, &TO_READY);
+        let sequences: Vec<u64> = controller
+            .audit_events(&principal("tenant_a"))
+            .iter()
+            .map(|event| event.sequence)
+            .collect();
+        assert_eq!(sequences, vec![3, 4, 5]);
+        assert_eq!(controller.state.next_sequence, 6);
+        drop(controller);
+        let reopened = fixture.open();
+        assert_eq!(reopened.state.audit.len(), 3);
+        assert_eq!(reopened.state.audit.last().unwrap().to, Ready);
+    }
+
+    // r2 Comment: validator checks review_origin and audit ordering
+    #[test]
+    fn validator_rejects_inconsistent_review_origin_and_audit_order() {
+        let fixture = Fixture::new("validator");
+        {
+            let mut controller = fixture.open();
+            certify(&mut controller);
+            create(&mut controller, "tenant_a", "idem-1", "exec_1", "migration_1").unwrap();
+        }
+        let good: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&fixture.path).unwrap()).unwrap();
+        let null = serde_json::Value::Null;
+        let cases = [
+            (Blocked, null.clone()),
+            (NeedsReview, null.clone()),
+            (Blocked, phase_json(SourceReleased)),
+            (NeedsReview, phase_json(Blocked)),
+            (NeedsReview, phase_json(Aborted)),
+            (Preparing, phase_json(Ready)),
+        ];
+        for (phase, origin) in cases {
+            let mut value = good.clone();
+            value["migrations"][0]["phase"] = phase_json(phase);
+            value["migrations"][0]["review_origin"] = origin.clone();
+            std::fs::write(&fixture.path, serde_json::to_vec(&value).unwrap()).unwrap();
+            assert!(
+                matches!(fixture.try_open(), Err(ControllerError::Corrupt(_))),
+                "accepted {phase:?} with origin {origin}"
+            );
+        }
+        for (phase, origin) in [(Blocked, Ready), (NeedsReview, SourceReleased), (NeedsReview, Committed)] {
+            let mut value = good.clone();
+            value["migrations"][0]["phase"] = phase_json(phase);
+            value["migrations"][0]["review_origin"] = phase_json(origin);
+            std::fs::write(&fixture.path, serde_json::to_vec(&value).unwrap()).unwrap();
+            assert!(fixture.try_open().is_ok(), "rejected {phase:?} with origin {origin:?}");
+        }
+
+        let mut value = good.clone();
+        let audit = value["audit"].as_array_mut().unwrap();
+        let last = audit.last().unwrap().clone();
+        audit.push(last);
+        std::fs::write(&fixture.path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(matches!(fixture.try_open(), Err(ControllerError::Corrupt(_))));
     }
 }
