@@ -227,3 +227,13 @@ EvoRemote 当前只建立目录和设计文档，不默认初始化 Git、Cargo�
 P0 明确每个 issue 是前置修复、适配时修复还是不支持；P1 证明 #55 的本地控制会话语义未退化，生产服务控制主体单独验证。P2 起把单租户也纳入明确的租户/对象授权模型，并具备最小审批安全路径。P3/P4 前完成权威状态、存储事务与 outbox、控制面 incarnation、启动核对、源释放后 abort、密钥/敏感数据、文件快照和策略版本的设计；多节点、多租户运营和 SSO 可以延后实现，但不得以单用户全局 ID 或无限权限 token 固化协议。
 
 2026-12-18 实验记录见 [P0 可携带性实验](04-p0-portability-experiment.md)：OpenCode 能力声明虽包含 `loadSession`，跨 cwd 加载被拒；P0 未通过。EvoBuddy 最新 worktree 中的 `eb-kernel`/ACP/CLI 守护测试通过，但 ACP Factory 仍声明不支持 session resume。新增 `eb-handoff` crate 的 manifest/hash/path 核心已在独立 EvoBuddy worktree 实现并有单元测试；它目前提供 manifest 校验、字节哈希核对，以及目录采集边界：拒绝符号链接和非常规文件，执行单文件与总量限制，并检测多次读取之间的变化。它仍不是归档写入器或安全解包器，不负责源端静止证明、解包、完整的文件系统 TOCTOU 防护、签名认证或完整迁移，不能标记 P3 完成。
+
+`evoremote-protocol` 与 `evoremote-controller` 目前是单进程、单文件的骨架，用于固定协议约束，不是生产 Controller：
+
+- 迁移按 `(tenant_id, migration_id)` 定位；其他租户的行与不存在的行返回相同结果，不提供跨租户存在性探测。
+- portability gate 只依据 Controller 自有的 Agent profile 与已记录的验证结果判定；请求不携带证据。`loadSession=true` 只是必要条件，profile 还须开启 `resume_session`，并且每个可验证 gate 须针对同一 Agent ID、版本和目标镜像 digest 已记录。按 [P0 实验](04-p0-portability-experiment.md)，OpenCode 的 `resume_session` 仍为 false。
+- 每次变更先在副本上计算，以临时文件、fsync、rename 持久化成功后才应用到内存；写失败时内存与磁盘均不变。状态字段私有，`commit`/`abort` 也走同一 `transition` 与转换表，被拒绝的转换同样写入审计。
+- 文中 `state_version` 的 CAS 指乐观版本比较（compare-and-set），不是内容寻址存储。
+- 幂等记录按租户隔离，在 gate 之前查重；指纹由 Controller 根据规范化请求体计算并逐字节比较，记录有保留期；同一 execution 同时只允许一个活动迁移。
+
+这些仍是单机文件语义，不满足 9.1 所述的权威事务、跨节点幂等、outbox 或灾备要求，P4 不因此完成。
