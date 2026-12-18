@@ -30,6 +30,13 @@
 //!   lock, so it is replaced only when its pid is provably dead. Temporary
 //!   state files are written in a scratch directory private to the owner.
 //!   This is a same-host guard, not cross-host fencing.
+//! - A flock protects a descriptor, never a path name: an external `rm
+//!   owner.lock` leaves the holder locking an orphan inode while a new instance
+//!   creates and locks a fresh file, which is two owners again. Every persist
+//!   therefore re-checks that `owner.lock` still names the file this controller
+//!   locked and refuses to write otherwise
+//!   ([`ControllerError::OwnerLockReplaced`]), latching into a needs-review
+//!   state that only a fresh `open` clears. See docs/08.
 //! - State, lock and scratch files are created owner-only (0600/0700 on Unix).
 //! - The audit log keeps the newest [`DEFAULT_AUDIT_RETENTION_EVENTS`] events
 //!   (configurable). Older events are dropped, not archived; `next_sequence`
@@ -220,6 +227,11 @@ pub enum ControllerError {
     },
     /// `owner.lock` exists but cannot be parsed. It is never taken over.
     OwnerLockUnreadable,
+    /// `owner.lock` no longer names the file this controller locked: it was
+    /// removed or replaced from outside. The lock we hold protects an orphan
+    /// inode, so another instance may own the directory and its confirmed
+    /// writes must not be overwritten. Recovery is a fresh `open`.
+    OwnerLockReplaced,
     MigrationNotFound(MigrationId),
     MigrationExists(MigrationId),
     ActiveMigrationExists(MigrationId),
@@ -248,6 +260,7 @@ impl ControllerError {
             Self::Corrupt(_) => "corrupt",
             Self::Conflict { .. } => "owner_conflict",
             Self::OwnerLockUnreadable => "owner_lock_unreadable",
+            Self::OwnerLockReplaced => "owner_lock_replaced",
             Self::MigrationNotFound(_) => "migration_not_found",
             Self::MigrationExists(_) => "migration_exists",
             Self::ActiveMigrationExists(_) => "active_migration_exists",
@@ -275,6 +288,9 @@ impl std::fmt::Display for ControllerError {
                 existing.pid, existing.owner_id, existing.started_at_unix_ms
             ),
             Self::OwnerLockUnreadable => f.write_str("owner.lock exists but is unreadable"),
+            Self::OwnerLockReplaced => f.write_str(
+                "owner.lock was removed or replaced from outside; refusing to write",
+            ),
             Self::MigrationNotFound(id) => write!(f, "migration {id} not found"),
             Self::MigrationExists(id) => write!(f, "migration {id} already exists"),
             Self::ActiveMigrationExists(id) => {
@@ -347,6 +363,9 @@ pub struct Controller {
     idempotency_retention_ms: u64,
     audit_retention_events: usize,
     owner: OwnerGuard,
+    /// Latched once `owner.lock` stopped naming the file this controller
+    /// locked. A controller that lost its lock never writes again.
+    needs_review: bool,
 }
 
 impl Controller {
@@ -385,6 +404,7 @@ impl Controller {
             idempotency_retention_ms: DEFAULT_IDEMPOTENCY_RETENTION_MS,
             audit_retention_events: DEFAULT_AUDIT_RETENTION_EVENTS,
             owner,
+            needs_review: false,
         })
     }
 
@@ -397,6 +417,13 @@ impl Controller {
 
     pub fn owner(&self) -> &OwnerInfo {
         &self.owner.info
+    }
+
+    /// True once this controller saw `owner.lock` removed or replaced from
+    /// outside. It refuses every write from then on; recovery is to drop it
+    /// and `open` again, which takes a fresh lock.
+    pub fn needs_review(&self) -> bool {
+        self.needs_review
     }
 
     pub fn with_idempotency_retention_ms(mut self, retention_ms: u64) -> Self {
@@ -760,7 +787,19 @@ impl Controller {
     fn commit_state(&mut self, mut candidate: ControllerState) -> Result<(), ControllerError> {
         let excess = candidate.audit.len().saturating_sub(self.audit_retention_events);
         candidate.audit.drain(..excess);
-        persist(&self.path, &self.owner.scratch_dir, &candidate)?;
+        // Nothing is written, not even a temp file, once the lock stopped
+        // protecting the path: another instance may own the directory now and
+        // its confirmed writes are not ours to replace.
+        if self.needs_review || !self.owner.still_owns_path() {
+            self.needs_review = true;
+            return Err(ControllerError::OwnerLockReplaced);
+        }
+        if let Err(error) = persist(&self.path, &self.owner, &candidate) {
+            if matches!(error, ControllerError::OwnerLockReplaced) {
+                self.needs_review = true;
+            }
+            return Err(error);
+        }
         self.state = candidate;
         Ok(())
     }
@@ -849,8 +888,13 @@ fn data_dir(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn persist(path: &Path, scratch_dir: &Path, state: &ControllerState) -> Result<(), ControllerError> {
+fn persist(
+    path: &Path,
+    owner: &OwnerGuard,
+    state: &ControllerState,
+) -> Result<(), ControllerError> {
     let parent = data_dir(path);
+    let scratch_dir = &owner.scratch_dir;
     create_private_dir(scratch_dir)?;
     let file_name = path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("state"));
     let mut tmp_name = file_name.to_os_string();
@@ -868,6 +912,13 @@ fn persist(path: &Path, scratch_dir: &Path, state: &ControllerState) -> Result<(
         }
         file.write_all(&bytes)?;
         file.sync_all()?;
+    }
+    // The caller's check and the rename are not atomic, and an external
+    // unlink can land while the temp file is being written. Re-checking here
+    // leaves only the rename itself in the window.
+    if !owner.still_owns_path() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ControllerError::OwnerLockReplaced);
     }
     if let Err(error) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
@@ -892,6 +943,18 @@ struct OwnerGuard {
     /// while a concurrent opener still holds the old inode, which is two
     /// owners again. `None` only on the pre-flock fallback path.
     held: Option<std::fs::File>,
+}
+
+impl OwnerGuard {
+    /// True while `owner.lock` on disk is still the file this guard locked.
+    /// With flock the descriptor is the proof; on the pre-flock fallback the
+    /// published record is the only evidence there is.
+    fn still_owns_path(&self) -> bool {
+        match &self.held {
+            Some(file) => same_file(file, &self.lock_path),
+            None => read_owner(&self.lock_path).as_ref() == Some(&self.info),
+        }
+    }
 }
 
 impl Drop for OwnerGuard {
@@ -1889,6 +1952,160 @@ mod tests {
         assert_eq!(controller.owner().lock_kind, LockKind::Flock);
         assert_ne!(controller.owner().owner_id, orphaned.owner_id);
         assert_eq!(read_owner(&lock).as_ref(), Some(controller.owner()));
+    }
+
+    // r4 issue #2: an external `rm owner.lock` leaves the flock holder on an
+    // orphan inode while a new instance locks a fresh file, which is two
+    // owners. The stale holder must stop instead of overwriting the writes the
+    // new owner confirmed.
+    #[test]
+    fn external_lock_deletion_stops_the_stale_holder_and_keeps_the_new_owners_writes() {
+        let fixture = Fixture::new("owner-external-rm");
+        let lock = fixture.dir().join(OWNER_LOCK_FILE);
+        let mut stale = fixture.open();
+        certify(&mut stale);
+        let confirmed = create(&mut stale, "tenant_a", "idem-1", "exec_1", "migration_1").unwrap();
+        assert!(!stale.needs_review());
+
+        // Exactly what the probe did: unlink the lock from outside.
+        std::fs::remove_file(&lock).unwrap();
+
+        assert!(matches!(
+            stale.transition(
+                &principal("tenant_a"),
+                &confirmed.migration_id,
+                confirmed.state_version,
+                Quiescing,
+                "stale write"
+            ),
+            Err(ControllerError::OwnerLockReplaced)
+        ));
+        assert!(stale.needs_review());
+
+        // A second instance owns the directory now and confirms its own write.
+        let mut fresh = fixture.open();
+        assert_ne!(fresh.owner().owner_id, stale.owner().owner_id);
+        let fresh_migration =
+            create(&mut fresh, "tenant_a", "idem-2", "exec_2", "migration_2").unwrap();
+
+        // Every later write of the stale holder is refused, ...
+        assert!(matches!(
+            create(&mut stale, "tenant_a", "idem-3", "exec_3", "migration_3"),
+            Err(ControllerError::OwnerLockReplaced)
+        ));
+        assert!(matches!(
+            stale.upsert_agent_profile(profile(true)),
+            Err(ControllerError::OwnerLockReplaced)
+        ));
+        assert!(matches!(
+            stale.transition(
+                &principal("tenant_a"),
+                &confirmed.migration_id,
+                confirmed.state_version,
+                Quiescing,
+                "stale retry"
+            ),
+            Err(ControllerError::OwnerLockReplaced)
+        ));
+
+        // ... and the probe's lost write cannot happen: what is on disk is the
+        // new owner's state, untouched by the stale holder.
+        let on_disk: ControllerState =
+            serde_json::from_slice(&std::fs::read(&fixture.path).unwrap()).unwrap();
+        assert_eq!(on_disk, fresh.state, "the stale holder overwrote the new owner");
+        assert_eq!(on_disk.next_sequence, 3);
+        assert!(
+            on_disk
+                .migrations
+                .iter()
+                .any(|migration| migration.migration_id == fresh_migration.migration_id)
+        );
+
+        // The new owner is unaffected and keeps writing.
+        let moved = drive(&mut fresh, "tenant_a", fresh_migration, &[Quiescing]);
+        assert_eq!(moved.state_version, 2);
+        drop(stale);
+        drop(fresh);
+        let reopened = fixture.open();
+        assert_eq!(reopened.get(&principal("tenant_a"), &id("migration_2")).unwrap(), moved);
+    }
+
+    // r4 issue #2: the same detection covers a lock replaced by a different
+    // file at the same path — same name, new inode, so the flock protects
+    // nothing.
+    #[test]
+    fn an_external_lock_replacement_is_detected_like_a_deletion() {
+        let fixture = Fixture::new("owner-external-replace");
+        let lock = fixture.dir().join(OWNER_LOCK_FILE);
+        let mut stale = fixture.open();
+        certify(&mut stale);
+        let confirmed = create(&mut stale, "tenant_a", "idem-1", "exec_1", "migration_1").unwrap();
+        let before: ControllerState =
+            serde_json::from_slice(&std::fs::read(&fixture.path).unwrap()).unwrap();
+
+        let elsewhere = fixture.dir().join("replacement");
+        std::fs::write(&elsewhere, b"{}").unwrap();
+        std::fs::rename(&elsewhere, &lock).unwrap();
+
+        assert!(matches!(
+            stale.transition(
+                &principal("tenant_a"),
+                &confirmed.migration_id,
+                confirmed.state_version,
+                Quiescing,
+                "stale write"
+            ),
+            Err(ControllerError::OwnerLockReplaced)
+        ));
+        assert!(stale.needs_review());
+        let after: ControllerState =
+            serde_json::from_slice(&std::fs::read(&fixture.path).unwrap()).unwrap();
+        assert_eq!(after, before);
+    }
+
+    // r4 issue #2: the stop is latched. Putting the original inode back at the
+    // path satisfies `same_file` again, and a controller that already lost its
+    // lock must still refuse to write.
+    #[test]
+    fn a_lost_lock_stays_lost_even_when_the_original_inode_returns() {
+        let fixture = Fixture::new("owner-latch");
+        let lock = fixture.dir().join(OWNER_LOCK_FILE);
+        let backup = fixture.dir().join("lock-backup");
+        let mut stale = fixture.open();
+        certify(&mut stale);
+        let confirmed = create(&mut stale, "tenant_a", "idem-1", "exec_1", "migration_1").unwrap();
+        std::fs::hard_link(&lock, &backup).unwrap();
+
+        std::fs::remove_file(&lock).unwrap();
+        assert!(matches!(
+            stale.transition(
+                &principal("tenant_a"),
+                &confirmed.migration_id,
+                confirmed.state_version,
+                Quiescing,
+                "stale write"
+            ),
+            Err(ControllerError::OwnerLockReplaced)
+        ));
+
+        // The same inode, so `same_file` alone would let the write through.
+        std::fs::hard_link(&backup, &lock).unwrap();
+        let before: ControllerState =
+            serde_json::from_slice(&std::fs::read(&fixture.path).unwrap()).unwrap();
+        assert!(matches!(
+            stale.transition(
+                &principal("tenant_a"),
+                &confirmed.migration_id,
+                confirmed.state_version,
+                Quiescing,
+                "stale retry"
+            ),
+            Err(ControllerError::OwnerLockReplaced)
+        ));
+        assert!(stale.needs_review());
+        let after: ControllerState =
+            serde_json::from_slice(&std::fs::read(&fixture.path).unwrap()).unwrap();
+        assert_eq!(after, before);
     }
 
     // probe13: 16 threads x 1200 rounds of concurrent acquire. The r3 probe
