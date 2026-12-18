@@ -1,0 +1,12 @@
+[package]
+name = "evoremote-controller"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+evoremote-protocol = { version = "0.1.0", path = "../evoremote-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
