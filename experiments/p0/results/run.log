@@ -69,3 +69,19 @@
 [06:46:16] gap3b: session ses_d7833995affebEWtaAMGcWgifo, directory /private/tmp/evoremote-p0/gap3/workspace
 [06:46:17] gap3b: done, artifacts in /Users/c2j/orca/workspaces/EvoRemote/p0-experiment/experiments/p0/results/gap3b
 [06:46:19] gap4: done, artifacts in /Users/c2j/orca/workspaces/EvoRemote/p0-experiment/experiments/p0/results/gap4
+[08:21:25] gap1: opencode opencode v2.5.1, model zai-coding/glm-5.3-flash, budget 50, start_count 1
+[08:21:25] gap1: source-round1 rc=1 steps=0 cumulative_calls=2/50
+[08:21:25] gap1: source round 1 produced no session id (see /Users/c2j/orca/workspaces/EvoRemote/p0-round3/experiments/p0/results/gap1/source-round1.err)
+[08:22:15] gap1: opencode opencode v2.5.1, model zai-coding/glm-5.3-flash, budget 50, start_count 1
+[08:22:21] gap1: source-round1 rc=0 steps=2 cumulative_calls=4/50
+[08:22:21] gap1: source session ses_d77c15da0ffe0m1E5x3z1pO1vV
+[08:22:29] gap1: source-round2 rc=0 steps=2 cumulative_calls=7/50
+[08:22:30] gap1: import exit=0
+[08:22:30] gap1: imported session present in fresh process list: 1
+[08:22:37] gap1: target-continuity rc=0 steps=1 cumulative_calls=9/50
+[08:22:45] gap1: target-toolpath rc=0 steps=2 cumulative_calls=12/50
+[08:22:47] gap1: done, model calls used 12/50
+[08:24:55] gap1b: session ses_d77c15da0ffe0m1E5x3z1pO1vV, target HOME /tmp/evoremote-p0/gap1/home-dst
+[08:24:56] gap1b: done (no model calls)
+[08:25:21] gap1b: session ses_d77c15da0ffe0m1E5x3z1pO1vV, target HOME /tmp/evoremote-p0/gap1/home-dst
+[08:25:22] gap1b: done (no model calls)

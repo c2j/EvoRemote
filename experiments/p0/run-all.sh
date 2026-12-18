@@ -24,4 +24,18 @@ for s in gap2-path-structure.sh \
     rc=1
   fi
 done
+
+# gap1 is the only step that issues real model calls: it needs a credential file and
+# spends budget, so it never runs implicitly. gap1b must follow gap1 (it reuses its state).
+if [ "${P0_RUN_GAP1:-0}" = 1 ]; then
+  for s in gap1-nonempty-session.sh gap1b-api-persistence.sh; do
+    printf '\n===== %s =====\n' "$s"
+    if ! bash "./$s"; then
+      printf '%s exited %s\n' "$s" "$?"
+      rc=1
+    fi
+  done
+else
+  printf '\n===== gap1 skipped (set P0_RUN_GAP1=1; needs P0_LLM_CREDENTIALS) =====\n'
+fi
 exit "$rc"

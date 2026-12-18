@@ -1,0 +1,49 @@
+== source export / source dir ==
+file: /Users/c2j/orca/workspaces/EvoRemote/p0-round3/experiments/p0/results/gap1/export-source.json
+occurrences of '/tmp/evoremote-p0/gap1/src-a': 9
+json paths holding it:
+   1 messages.6.content.1.text
+   1 messages.6.content.0.text
+   1 messages.5.content.2.state.content.0.text
+   1 messages.5.content.1.state.input.path
+   1 messages.5.content.1.state.content.0.text
+   1 messages.2.content.0.text
+   1 messages.1.content.1.state.input.path
+   1 messages.1.content.0.text
+   1 info.location.directory
+== source export / target dir ==
+file: /Users/c2j/orca/workspaces/EvoRemote/p0-round3/experiments/p0/results/gap1/export-source.json
+occurrences of '/tmp/evoremote-p0/gap1/src-b': 0
+json paths holding it:
+== target export / source dir ==
+file: /Users/c2j/orca/workspaces/EvoRemote/p0-round3/experiments/p0/results/gap1/export-target.json
+occurrences of '/tmp/evoremote-p0/gap1/src-a': 13
+json paths holding it:
+   1 messages.9.content.1.text
+   1 messages.9.content.0.text
+   1 messages.6.content.1.text
+   1 messages.6.content.0.text
+   1 messages.5.content.2.state.content.0.text
+   1 messages.5.content.1.state.input.path
+   1 messages.5.content.1.state.content.0.text
+   1 messages.2.content.0.text
+   1 messages.13.content.1.text
+   1 messages.13.content.0.text
+   1 messages.1.content.1.state.input.path
+   1 messages.1.content.0.text
+== target export / target dir ==
+file: /Users/c2j/orca/workspaces/EvoRemote/p0-round3/experiments/p0/results/gap1/export-target.json
+occurrences of '/tmp/evoremote-p0/gap1/src-b': 7
+json paths holding it:
+   1 messages.13.content.1.text
+   1 messages.13.content.0.text
+   1 messages.12.content.1.state.content.0.text
+   1 info.subpath
+   1 info.location.directory
+== location fields ==
+source info.location: {"directory":"/private/tmp/evoremote-p0/gap1/src-a"}
+target info.location: {"directory":"/tmp/evoremote-p0/gap1/src-b"}
+source message count: 8
+target message count: 15
+source session id: ses_d77c15da0ffe0m1E5x3z1pO1vV
+target session id: ses_d77c15da0ffe0m1E5x3z1pO1vV
