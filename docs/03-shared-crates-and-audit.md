@@ -225,3 +225,5 @@ EvoRemote 当前只建立目录和设计文档，不默认初始化 Git、Cargo�
 ### 9.2 阶段门补充
 
 P0 明确每个 issue 是前置修复、适配时修复还是不支持；P1 证明 #55 的本地控制会话语义未退化，生产服务控制主体单独验证。P2 起把单租户也纳入明确的租户/对象授权模型，并具备最小审批安全路径。P3/P4 前完成权威状态、存储事务与 outbox、控制面 incarnation、启动核对、源释放后 abort、密钥/敏感数据、文件快照和策略版本的设计；多节点、多租户运营和 SSO 可以延后实现，但不得以单用户全局 ID 或无限权限 token 固化协议。
+
+2026-12-18 实验记录见 [P0 可携带性实验](04-p0-portability-experiment.md)：OpenCode 能力声明虽包含 `loadSession`，跨 cwd 加载被拒；P0 未通过。EvoBuddy 最新 worktree 中的 `eb-kernel`/ACP/CLI 守护测试通过，但 ACP Factory 仍声明不支持 session resume。新增 `eb-handoff` crate 的 manifest/hash/path 核心已在独立 EvoBuddy worktree 实现并有单元测试；它目前只验证元数据和字节，不负责采集一致快照、解包、文件系统 TOCTOU 防护、签名认证或完整迁移，不能标记 P3 完成。
