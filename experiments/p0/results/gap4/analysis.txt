@@ -1,0 +1,382 @@
+========================================================================
+gap4 analysis — target import and continued work in a pinned Linux image
+========================================================================
+
+--- docker preflight ---
+docker client: Docker version 29.9.2, build a82e528
+daemon: reachable (server 29.9.2)
+
+--- network modes (what each phase could reach) ---
+--- --network none ---
+dns-exit=2
+tcp-exit=1
+--- default bridge ---
+2606:4700::6810:a22 registry.npmjs.org
+2606:4700::6810:322 registry.npmjs.org
+2606:4700::6810:422 registry.npmjs.org
+2606:4700::6810:522 registry.npmjs.org
+2606:4700::6810:122 registry.npmjs.org
+2606:4700::6810:b22 registry.npmjs.org
+2606:4700::6810:822 registry.npmjs.org
+2606:4700::6810:622 registry.npmjs.org
+2606:4700::6810:222 registry.npmjs.org
+2606:4700::6810:22 registry.npmjs.org
+2606:4700::6810:922 registry.npmjs.org
+2606:4700::6810:722 registry.npmjs.org
+dns-exit=0
+tcp-exit=0
+
+--- image pin ---
+requested repo : debian:bookworm-slim
+pinned image   : debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+
+Error response from daemon: No such image: debian:latest
+
+--- agent tarball integrity ---
+file      : /tmp/evoremote-p0/gap4/artifacts/cli-linux-arm64-2.5.1.tgz
+bytes     : 131421417
+expected  : sha512-2CZ0V0Fd5be4B1K+eh9B8UISg+LxifXlwsiOMGCCgZswYeqVrPLu7XbXA0+WYk/sAAC6sydUer8YJxoEJJwMpA==
+actual    : sha512-2CZ0V0Fd5be4B1K+eh9B8UISg+LxifXlwsiOMGCCgZswYeqVrPLu7XbXA0+WYk/sAAC6sydUer8YJxoEJJwMpA==
+match     : True
+
+========================================================================
+--- phase1 ---
+
+[agent extraction]
+--- extract linux agent from npm tarball ---
+tarball: /artifacts/cli-linux-arm64-2.5.1.tgz
+extract-exit=0
+/state/extract/package/bin/opencode
+/state/extract/package/package.json
+installed /state/bin/opencode
+4b96d3cd2390ee0479eb9214510a3885b144f7d61f25cbfe913afa12bb58efd3  /state/bin/opencode
+total 261556
+drwxr-xr-x 3 root root        96 Dec 18 06:46 .
+drwxrwxrwx 5 root root       160 Dec 18 06:46 ..
+-rwxr-xr-x 1 root root 267832312 Dec 18 06:46 opencode
+
+[platform]
+=== gap4 container phase 1 ===
+--- identity / platform ---
+uid=0(root) gid=0(root) groups=0(root)
+Linux b5438b4400db 7.0.14-linuxkit #1 SMP PREEMPT Fri Oct 30 13:45:20 UTC 2026 aarch64 GNU/Linux
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+VERSION="12 (bookworm)"
+--- opencode binary ---
+-rwxr-xr-x 1 root root 267832312 Dec 18 06:46 /state/bin/opencode
+elf header (first 20 bytes):  7f 45 4c 46 02 01 01 00 00 00 00 00 00 00 00 00
+ 02 00 b7 00
+--- ldd ---
+	linux-vdso.so.1 (0x0000ffffb1c9c000)
+	libc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000ffffb1aa0000)
+	/lib/ld-linux-aarch64.so.1 (0x0000ffffb1c50000)
+	libpthread.so.0 => /lib/aarch64-linux-gnu/libpthread.so.0 (0x0000ffffb1a70000)
+	libdl.so.2 => /lib/aarch64-linux-gnu/libdl.so.2 (0x0000ffffb1a40000)
+	libm.so.6 => /lib/aarch64-linux-gnu/libm.so.6 (0x0000ffffb1990000)
+--- version ---
+opencode v2.5.1
+--- unprivileged execution check (uid 1000) ---
+opencode v2.5.1
+--- environment ---
+HOME=/state/home
+PATH=/state/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+--- workspace ---
+total 8
+drwxrwxrwx 3 root root   96 Dec 18 06:45 .
+drwxr-xr-x 1 root root 4096 Dec 18 06:46 ..
+-rw-r--r-- 1 root root   14 Dec 18 06:45 a.txt
+--- source directory present in container? ---
+source dir ABSENT: /tmp/evoremote-p0/gap4/src-a
+--- export payload shapes ---
+wrapped   : {"data":{"info":{"id":"ses_d7819c4b8ffewwp5MEv9sKZhkj","projectID":"7cf8b406c7785359c19ab8727fd31d8497ecfbcc","cost":0,"
+unwrapped : {  "info": {    "id": "ses_d7819c4b8ffewwp5MEv9sKZhkj",    "projectID": "7cf8b406c7785359c19ab8727fd31d8497ecfbcc",
+
+[docker run]
+docker-run-exit=0
+
+[CLI import + service session list]
+--- attempt 1: CLI import of the raw HTTP export body (wrapped in {"data": ...}) ---
+Error: Failed to import session: Bad Request
+    at <anonymous> (/$bunfs/root/chunk-kw6p8szb.js:2:2418)
+    at cli.session.import (/$bunfs/root/chunk-ac3nydq3.js:7:24446)
+    at cli.session.import (definition) (/$bunfs/root/chunk-kw6p8szb.js:2:1538)
+cli-import-wrapped-exit=1
+--- attempt 2: CLI import of the unwrapped export body ---
+Imported session: ses_d7819c4b8ffewwp5MEv9sKZhkj
+cli-import-unwrapped-exit=0
+--- opencode session list (service) ---
+ses_d7819c4b8ffewwp5MEv9sKZhkj	gap4-source	12/18/2026, 6:46:10 AM
+cli-list-exit=0
+
+[API session list]
+1 sessions
+  {"id": "ses_d7819c4b8ffewwp5MEv9sKZhkj", "title": "gap4-source", "location": {"directory": "/workspace"}, "subpath": null}
+
+[API export of imported session]
+session id : ses_d7819c4b8ffewwp5MEv9sKZhkj (source ses_d7819c4b8ffewwp5MEv9sKZhkj)
+location   : {"directory": "/workspace"}
+messages   : 2
+message ids match source: True
+source-dir strings still present: 2
+target /workspace strings present: 0
+   {"id": "msg_287e63c890026PvCP6uWfbmJu2", "status": "exited", "command": "pwd"}
+   {"id": "msg_287e63cbe002BQAjJiVcowfsAv", "status": "exited", "command": "cat /tmp/evoremote-p0/gap4/src-a/a.txt"}
+
+[CLI export shape of the imported session]
+  first 160 chars: '--- cli export of imported session ses_d7819c4b8ffewwp5MEv9sKZhkj (shape check) ---'
+  wrapped in data envelope: False
+
+[messages after continued work (imported first, then new)]
+  {"command": "cat /tmp/evoremote-p0/gap4/src-a/a.txt", "status": "exited", "exit": 1, "output": "cat: /tmp/evoremote-p0/gap4/src-a/a.txt: No such file or directory\n"}
+  {"command": "cat a.txt", "status": "exited", "exit": 0, "output": "alpha-content\n"}
+  {"command": "pwd", "status": "exited", "exit": 0, "output": "/workspace\n"}
+  {"command": "cat /tmp/evoremote-p0/gap4/src-a/a.txt", "status": "exited", "exit": 0, "output": "alpha-content\n"}
+  {"command": "pwd", "status": "exited", "exit": 0, "output": "/tmp/evoremote-p0/gap4/src-a\n"}
+
+[POST /api/session/{id}/shell responses]
+  session.shell answers 204 with an empty body; the outcomes are read from
+  the message list above. Raw responses:
+  pwd               : '--- shell: pwd (does execution follow the imported location?) ---\nshell-pwd-exit=0'
+  relative file     : '--- shell: relative file in the target workspace ---\nshell-relative-exit=0'
+  stale source path : '--- shell: absolute path recorded in the source transcript ---\nshell-stale-exit=0'
+
+[state tree / permissions]
+--- state tree ---
+755 root:root 96 /state/home/.cache
+755 root:root 96 /state/home/.cache/opencode
+755 root:root 96 /state/home/.cache/opencode/bin
+700 root:root 96 /state/home/.cache/opencode/bin/opencode-pty
+700 root:root 96 /state/home/.cache/opencode/bin/opencode-pty/0.6.0-7a0f3fa51d79d068
+755 root:root 96 /state/home/.config
+755 root:root 96 /state/home/.config/opencode
+600 root:root 64 /state/home/.config/opencode/service.json
+755 root:root 96 /state/home/.local/share
+755 root:root 256 /state/home/.local/share/opencode
+755 root:root 96 /state/home/.local/share/opencode/log
+644 root:root 28454 /state/home/.local/share/opencode/log/opencode.log
+600 root:root 4096 /state/home/.local/share/opencode/opencode.db
+600 root:root 32768 /state/home/.local/share/opencode/opencode.db-shm
+600 root:root 828152 /state/home/.local/share/opencode/opencode.db-wal
+755 root:root 64 /state/home/.local/share/opencode/repos
+755 root:root 96 /state/home/.local/share/opencode/shell
+700 root:root 160 /state/home/.local/share/opencode/shell/bf309ff466f7bcd6b1ca4751d16d42627dbac2ee
+644 root:root 11 /state/home/.local/share/opencode/shell/bf309ff466f7bcd6b1ca4751d16d42627dbac2ee/sh_287e6af1b001n3AIwXQz8gYbqx.out
+644 root:root 14 /state/home/.local/share/opencode/shell/bf309ff466f7bcd6b1ca4751d16d42627dbac2ee/sh_287e6b12e001tnfHra2imzHr1I.out
+644 root:root 67 /state/home/.local/share/opencode/shell/bf309ff466f7bcd6b1ca4751d16d42627dbac2ee/sh_287e6b3420017JycGAUu2mjXTr.out
+755 root:root 96 /state/hom
+
+[agent log tail]
+timestamp=2026-12-18T06:46:13.011Z level=INFO run=bc7319e2 message="watcher started" path=/workspace/AGENTS.md type=file backend=node ignores=0 role=server
+timestamp=2026-12-18T06:46:13.011Z level=INFO run=bc7319e2 message="watcher subscribe" path=/workspace/CLAUDE.md type=file ignores=0
+timestamp=2026-12-18T06:46:13.011Z level=INFO run=bc7319e2 message="watcher started" path=/workspace/CLAUDE.md type=file backend=node ignores=0 role=server
+timestamp=2026-12-18T06:46:13.017Z level=INFO run=bc7319e2 message="watcher subscribe" path=/state/home/.config/opencode/skill type=file ignores=0
+timestamp=2026-12-18T06:46:13.017Z level=INFO run=bc7319e2 message="watcher started" path=/state/home/.config/opencode/skill type=file backend=node ignores=0 role=server
+timestamp=2026-12-18T06:46:13.018Z level=INFO run=bc7319e2 message="watcher subscribe" path=/state/home/.config/opencode/skills type=file ignores=0
+timestamp=2026-12-18T06:46:13.018Z level=INFO run=bc7319e2 message="watcher started" path=/state/home/.config/opencode/skills type=file backend=node ignores=0 role=server
+timestamp=2026-12-18T06:46:13.025Z level=INFO run=bc7319e2 message=event event.id=evt_287e6b321001n3nqxxv0xvdz4y event.created=1797576373025 event.type=provider.updated event.location.directory=/workspace event.location.workspaceID=undefined event.data={} http.span=180 role=server
+timestamp=2026-12-18T06:46:13.026Z level=INFO run=bc7319e2 message=event event.id=evt_287e6b322001fB1uN0kR3pJKmM event.created=1797576373026 event.type=model.updated event.location.directory=/workspace event.location.workspaceID=undefined event.data={} http.span=181 role=server
+timestamp=2026-12-18T06:46:13.028Z level=INFO run=bc7319e2 message=event event.id=evt_287e6b324001y05QVQqxmct8Dw event.created=1797576373028 event.type=agent.updated event.location.directory=/workspace event.location.workspaceID=undefined event.data={} http.span=183 role=server
+timestamp=2026-12-18T06:46:13.028Z level=INFO run=bc7319e2 message=event event.id=evt_287e6b324002LQer2vYIfXAKHY event.created=1797576373028 event.type=command.updated event.location.directory=/workspace event.location.workspaceID=undefined event.data={} http.span=183 role=server
+timestamp=2026-12-18T06:46:13.140Z level=INFO run=bc7319e2 message="shutdown started" signal=SIGTERM role=cli
+timestamp=2026-12-18T06:46:13.140Z level=INFO run=bc7319e2 message="watcher stopped" path=/state/home/.config/opencode/skill type=file role=server
+timestamp=2026-12-18T06:46:13.140Z level=INFO run=bc7319e2 message="watcher stopped" path=/state/home/.config/opencode/skills type=file role=server
+timestamp=2026-12-18T06:46:13.141Z level=INFO run=bc7319e2 message="watcher stopped" path=/workspace/CLAUDE.md type=file role=server
+timestamp=2026-12-18T06:46:13.141Z level=INFO run=bc7319e2 message="watcher stopped" path=/workspace/AGENTS.md type=file role=server
+timestamp=2026-12-18T06:46:13.141Z level=INFO run=bc7319e2 message="watcher stopped" path=/state/home/.config/opencode/AGENTS.md type=file role=server
+timestamp=2026-12-18T06:46:13.145Z level=INFO run=bc7319e2 message="watcher stopped" path=/etc type=entries http.span=300 role=server
+timestamp=2026-12-18T06:46:13.145Z level=INFO run=bc7319e2 message="watcher stopped" path=/ type=entries http.span=300 role=server
+timestamp=2026-12-18T06:46:13.145Z level=INFO run=bc7319e2 message="watcher stopped" path=/workspace type=entries http.span=300 role=server
+timestamp=2026-12-18T06:46:13.145Z level=INFO run=bc7319e2 message="watcher stopped" path=/state/home type=entries http.span=300 role=server
+timestamp=2026-12-18T06:46:13.146Z level=INFO run=bc7319e2 message="watcher stopped" path=/state/home/.config/opencode type=directory http.span=301 role=server
+timestamp=2026-12-18T06:46:13.215Z level=INFO run=0fe308c3 message="cli starting" version=2.5.1 channel=latest local=false args="[\"api\",\"--standalone\",\"GET\",\"/api/session/ses_d7819c4b8ffewwp5MEv9sKZhkj/message\"]" role=cli
+timestamp=2026-12-18T06:46:13.268Z level=INFO run=87d1c9e8 message="cli starting" version=2.5.1 channel=latest local=false args="[\"serve\",\"--stdio\",\"--port\",\"0\"]" role=cli
+timestamp=2026-12-18T06:46:13.357Z level=INFO run=87d1c9e8 message="shutdown started" signal=SIGTERM role=cli
+
+[native helper / downloads]
+--- pty helper / native downloads present? ---
+/state/home/.cache/opencode/bin/opencode-pty/0.6.0-7a0f3fa51d79d068/opencode-pty
+--- data dir ---
+total 896
+drwxr-xr-x 8 root root    256 Dec 18 06:46 .
+drwxr-xr-x 3 root root     96 Dec 18 06:46 ..
+drwxr-xr-x 3 root root     96 Dec 18 06:46 log
+-rw------- 1 root root   4096 Dec 18 06:46 opencode.db
+-rw------- 1 root root  32768 Dec 18 06:46 opencode.db-shm
+-rw------- 1 root root 828152 Dec 18 06:46 opencode.db-wal
+drwxr-xr-x 2 root root     64 Dec 18 06:46 repos
+drwxr-xr-x 3 root root     96 Dec 18 06:46 shell
+--- shell output files ---
+/state/home/.local/share/opencode/shell/bf309ff466f7bcd6b1ca4751d16d42627dbac2ee/sh_287e6b3420017JycGAUu2mjXTr.out
+/state/home/.local/share/opencode/shell/bf309ff466f7bcd6b1ca4751d16d42627dbac2ee/sh_287e6af1b001n3AIwXQz8gYbqx.out
+/state/home/.local/share/opencode/shell/bf309ff466f7bcd6b1ca4751d16d42627dbac2e
+
+========================================================================
+--- phase2 ---
+
+[agent extraction]
+--- extract linux agent from npm tarball ---
+tarball: /artifacts/cli-linux-arm64-2.5.1.tgz
+extract-exit=0
+/state/extract/package/bin/opencode
+/state/extract/package/package.json
+installed /state/bin/opencode
+4b96d3cd2390ee0479eb9214510a3885b144f7d61f25cbfe913afa12bb58efd3  /state/bin/opencode
+total 261556
+drwxr-xr-x 3 root root        96 Dec 18 06:46 .
+drwxrwxrwx 5 root root       160 Dec 18 06:46 ..
+-rwxr-xr-x 1 root root 267832312 Dec 18 06:46 opencode
+
+[platform]
+=== gap4 container phase 2 ===
+--- identity / platform ---
+uid=0(root) gid=0(root) groups=0(root)
+Linux abdcc795607c 7.0.14-linuxkit #1 SMP PREEMPT Fri Oct 30 13:45:20 UTC 2026 aarch64 GNU/Linux
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+VERSION="12 (bookworm)"
+--- opencode binary ---
+-rwxr-xr-x 1 root root 267832312 Dec 18 06:46 /state/bin/opencode
+elf header (first 20 bytes):  7f 45 4c 46 02 01 01 00 00 00 00 00 00 00 00 00
+ 02 00 b7 00
+--- ldd ---
+	linux-vdso.so.1 (0x0000ffffa24dc000)
+	libc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000ffffa22f0000)
+	/lib/ld-linux-aarch64.so.1 (0x0000ffffa24a0000)
+	libpthread.so.0 => /lib/aarch64-linux-gnu/libpthread.so.0 (0x0000ffffa22c0000)
+	libdl.so.2 => /lib/aarch64-linux-gnu/libdl.so.2 (0x0000ffffa2290000)
+	libm.so.6 => /lib/aarch64-linux-gnu/libm.so.6 (0x0000ffffa21e0000)
+--- version ---
+opencode v2.5.1
+--- unprivileged execution check (uid 1000) ---
+opencode v2.5.1
+--- environment ---
+HOME=/state/home
+PATH=/state/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+--- workspace ---
+total 8
+drwxrwxrwx 3 root root   96 Dec 18 06:45 .
+drwxr-xr-x 1 root root 4096 Dec 18 06:46 ..
+-rw-r--r-- 1 root root   14 Dec 18 06:45 a.txt
+--- source directory present in container? ---
+source dir ABSENT: /tmp/evoremote-p0/gap4/src-a
+--- export payload shapes ---
+wrapped   : {"data":{"info":{"id":"ses_d7819c4b8ffewwp5MEv9sKZhkj","projectID":"7cf8b406c7785359c19ab8727fd31d8497ecfbcc","cost":0,"
+unwrapped : {  "info": {    "id": "ses_d7819c4b8ffewwp5MEv9sKZhkj",    "projectID": "7cf8b406c7785359c19ab8727fd31d8497ecfbcc",
+
+[docker run]
+docker-run-exit=0
+
+[CLI import + service session list]
+--- attempt 1: CLI import of the raw HTTP export body (wrapped in {"data": ...}) ---
+Error: Failed to import session: Bad Request
+    at <anonymous> (/$bunfs/root/chunk-kw6p8szb.js:2:2418)
+    at cli.session.import (/$bunfs/root/chunk-ac3nydq3.js:7:24446)
+    at cli.session.import (definition) (/$bunfs/root/chunk-kw6p8szb.js:2:1538)
+cli-import-wrapped-exit=1
+--- attempt 2: CLI import of the unwrapped export body ---
+Imported session: ses_d7819c4b8ffewwp5MEv9sKZhkj
+cli-import-unwrapped-exit=0
+--- opencode session list (service) ---
+ses_d7819c4b8ffewwp5MEv9sKZhkj	gap4-source	12/18/2026, 6:46:16 AM
+cli-list-exit=0
+
+[API session list]
+1 sessions
+  {"id": "ses_d7819c4b8ffewwp5MEv9sKZhkj", "title": "gap4-source", "location": {"directory": "/workspace"}, "subpath": null}
+
+[API export of imported session]
+session id : ses_d7819c4b8ffewwp5MEv9sKZhkj (source ses_d7819c4b8ffewwp5MEv9sKZhkj)
+location   : {"directory": "/workspace"}
+messages   : 2
+message ids match source: True
+source-dir strings still present: 2
+target /workspace strings present: 0
+   {"id": "msg_287e63c890026PvCP6uWfbmJu2", "status": "exited", "command": "pwd"}
+   {"id": "msg_287e63cbe002BQAjJiVcowfsAv", "status": "exited", "command": "cat /tmp/evoremote-p0/gap4/src-a/a.txt"}
+
+[CLI export shape of the imported session]
+  first 160 chars: '--- cli export of imported session ses_d7819c4b8ffewwp5MEv9sKZhkj (shape check) ---'
+  wrapped in data envelope: False
+
+[messages after continued work (imported first, then new)]
+  {"command": "cat /tmp/evoremote-p0/gap4/src-a/a.txt", "status": "exited", "exit": 1, "output": "cat: /tmp/evoremote-p0/gap4/src-a/a.txt: No such file or directory\n"}
+  {"command": "cat a.txt", "status": "exited", "exit": 0, "output": "alpha-content\n"}
+  {"command": "pwd", "status": "exited", "exit": 0, "output": "/workspace\n"}
+  {"command": "cat /tmp/evoremote-p0/gap4/src-a/a.txt", "status": "exited", "exit": 0, "output": "alpha-content\n"}
+  {"command": "pwd", "status": "exited", "exit": 0, "output": "/tmp/evoremote-p0/gap4/src-a\n"}
+
+[POST /api/session/{id}/shell responses]
+  session.shell answers 204 with an empty body; the outcomes are read from
+  the message list above. Raw responses:
+  pwd               : '--- shell: pwd (does execution follow the imported location?) ---\nshell-pwd-exit=0'
+  relative file     : '--- shell: relative file in the target workspace ---\nshell-relative-exit=0'
+  stale source path : '--- shell: absolute path recorded in the source transcript ---\nshell-stale-exit=0'
+
+[state tree / permissions]
+--- state tree ---
+755 root:root 96 /state/home/.cache
+755 root:root 96 /state/home/.cache/opencode
+755 root:root 96 /state/home/.cache/opencode/bin
+700 root:root 96 /state/home/.cache/opencode/bin/opencode-pty
+700 root:root 96 /state/home/.cache/opencode/bin/opencode-pty/0.6.0-7a0f3fa51d79d068
+755 root:root 96 /state/home/.config
+755 root:root 96 /state/home/.config/opencode
+600 root:root 64 /state/home/.config/opencode/service.json
+755 root:root 96 /state/home/.local/share
+755 root:root 256 /state/home/.local/share/opencode
+755 root:root 96 /state/home/.local/share/opencode/log
+644 root:root 28291 /state/home/.local/share/opencode/log/opencode.log
+600 root:root 4096 /state/home/.local/share/opencode/opencode.db
+600 root:root 32768 /state/home/.local/share/opencode/opencode.db-shm
+600 root:root 828152 /state/home/.local/share/opencode/opencode.db-wal
+755 root:root 64 /state/home/.local/share/opencode/repos
+755 root:root 96 /state/home/.local/share/opencode/shell
+700 root:root 160 /state/home/.local/share/opencode/shell/bf309ff466f7bcd6b1ca4751d16d42627dbac2ee
+644 root:root 11 /state/home/.local/share/opencode/shell/bf309ff466f7bcd6b1ca4751d16d42627dbac2ee/sh_287e6c659001dCJE5C1b3OT2Wp.out
+644 root:root 14 /state/home/.local/share/opencode/shell/bf309ff466f7bcd6b1ca4751d16d42627dbac2ee/sh_287e6c882001gWPtQGbeasupd3.out
+644 root:root 67 /state/home/.local/share/opencode/shell/bf309ff466f7bcd6b1ca4751d16d42627dbac2ee/sh_287e6ca91002k45pcnDiF67bmd.out
+755 root:root 96 /state/hom
+
+[agent log tail]
+timestamp=2026-12-18T06:46:18.977Z level=INFO run=16fec95d message="watcher started" path=/workspace/AGENTS.md type=file backend=node ignores=0 role=server
+timestamp=2026-12-18T06:46:18.977Z level=INFO run=16fec95d message="watcher subscribe" path=/workspace/CLAUDE.md type=file ignores=0
+timestamp=2026-12-18T06:46:18.977Z level=INFO run=16fec95d message="watcher started" path=/workspace/CLAUDE.md type=file backend=node ignores=0 role=server
+timestamp=2026-12-18T06:46:18.983Z level=INFO run=16fec95d message="watcher subscribe" path=/state/home/.config/opencode/skill type=file ignores=0
+timestamp=2026-12-18T06:46:18.983Z level=INFO run=16fec95d message="watcher started" path=/state/home/.config/opencode/skill type=file backend=node ignores=0 role=server
+timestamp=2026-12-18T06:46:18.983Z level=INFO run=16fec95d message="watcher subscribe" path=/state/home/.config/opencode/skills type=file ignores=0
+timestamp=2026-12-18T06:46:18.983Z level=INFO run=16fec95d message="watcher started" path=/state/home/.config/opencode/skills type=file backend=node ignores=0 role=server
+timestamp=2026-12-18T06:46:18.990Z level=INFO run=16fec95d message=event event.id=evt_287e6ca6e001t3AqFCyo1118rx event.created=1797576378990 event.type=provider.updated event.location.directory=/workspace event.location.workspaceID=undefined event.data={} http.span=192 role=server
+timestamp=2026-12-18T06:46:18.991Z level=INFO run=16fec95d message=event event.id=evt_287e6ca6f0016QLEpKKVJ4g3ln event.created=1797576378991 event.type=model.updated event.location.directory=/workspace event.location.workspaceID=undefined event.data={} http.span=193 role=server
+timestamp=2026-12-18T06:46:18.993Z level=INFO run=16fec95d message=event event.id=evt_287e6ca71001WElo49VRfumLel event.created=1797576378993 event.type=agent.updated event.location.directory=/workspace event.location.workspaceID=undefined event.data={} http.span=195 role=server
+timestamp=2026-12-18T06:46:18.993Z level=INFO run=16fec95d message=event event.id=evt_287e6ca71002G4CGq73lLFX7dX event.created=1797576378993 event.type=command.updated event.location.directory=/workspace event.location.workspaceID=undefined event.data={} http.span=195 role=server
+timestamp=2026-12-18T06:46:19.107Z level=INFO run=16fec95d message="shutdown started" signal=SIGTERM role=cli
+timestamp=2026-12-18T06:46:19.107Z level=INFO run=16fec95d message="watcher stopped" path=/state/home/.config/opencode/skill type=file role=server
+timestamp=2026-12-18T06:46:19.107Z level=INFO run=16fec95d message="watcher stopped" path=/state/home/.config/opencode/skills type=file role=server
+timestamp=2026-12-18T06:46:19.108Z level=INFO run=16fec95d message="watcher stopped" path=/workspace/CLAUDE.md type=file role=server
+timestamp=2026-12-18T06:46:19.108Z level=INFO run=16fec95d message="watcher stopped" path=/workspace/AGENTS.md type=file role=server
+timestamp=2026-12-18T06:46:19.108Z level=INFO run=16fec95d message="watcher stopped" path=/state/home/.config/opencode/AGENTS.md type=file role=server
+timestamp=2026-12-18T06:46:19.112Z level=INFO run=16fec95d message="watcher stopped" path=/etc type=entries http.span=314 role=server
+timestamp=2026-12-18T06:46:19.112Z level=INFO run=16fec95d message="watcher stopped" path=/ type=entries http.span=314 role=server
+timestamp=2026-12-18T06:46:19.112Z level=INFO run=16fec95d message="watcher stopped" path=/workspace type=entries http.span=314 role=server
+timestamp=2026-12-18T06:46:19.112Z level=INFO run=16fec95d message="watcher stopped" path=/state/home type=entries http.span=314 role=server
+timestamp=2026-12-18T06:46:19.112Z level=INFO run=16fec95d message="watcher stopped" path=/state/home/.config/opencode type=directory http.span=314 role=server
+timestamp=2026-12-18T06:46:19.185Z level=INFO run=cdf39ecb message="cli starting" version=2.5.1 channel=latest local=false args="[\"api\",\"--standalone\",\"GET\",\"/api/session/ses_d7819c4b8ffewwp5MEv9sKZhkj/message\"]" role=cli
+timestamp=2026-12-18T06:46:19.238Z level=INFO run=68243ab1 message="cli starting" version=2.5.1 channel=latest local=false args="[\"serve\",\"--stdio\",\"--port\",\"0\"]" role=cli
+timestamp=2026-12-18T06:46:19.328Z level=INFO run=68243ab1 message="shutdown started" signal=SIGTERM role=cli
+
+[native helper / downloads]
+--- pty helper / native downloads present? ---
+/state/home/.cache/opencode/bin/opencode-pty/0.6.0-7a0f3fa51d79d068/opencode-pty
+--- data dir ---
+total 896
+drwxr-xr-x 8 root root    256 Dec 18 06:46 .
+drwxr-xr-x 3 root root     96 Dec 18 06:46 ..
+drwxr-xr-x 3 root root     96 Dec 18 06:46 log
+-rw------- 1 root root   4096 Dec 18 06:46 opencode.db
+-rw------- 1 root root  32768 Dec 18 06:46 opencode.db-shm
+-rw------- 1 root root 828152 Dec 18 06:46 opencode.db-wal
+drwxr-xr-x 2 root root     64 Dec 18 06:46 repos
+drwxr-xr-x 3 root root     96 Dec 18 06:46 shell
+--- shell output files ---
+/state/home/.local/share/opencode/shell/bf309ff466f7bcd6b1ca4751d16d42627dbac2ee/sh_287e6c659001dCJE5C1b3OT2Wp.out
+/state/home/.local/share/opencode/shell/bf309ff466f7bcd6b1ca4751d16d42627dbac2ee/sh_287e6ca91002k45pcnDiF67bmd.out
+/state/home/.local/share/opencode/shell/bf309ff466f7bcd6b1ca4751d16d42627dbac2e

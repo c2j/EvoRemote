@@ -1,0 +1,4 @@
+pid_alive_after_remove=no
+lines_t2=9
+lines_t6=9
+pid_alive_t6=no

@@ -1,0 +1,3 @@
+effect_lines=1
+curl_child_alive=no
+curl_child_command=

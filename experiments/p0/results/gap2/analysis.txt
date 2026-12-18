@@ -1,0 +1,112 @@
+========================================================================
+gap2 analysis
+source dir    : /tmp/evoremote-p0/gap2/src-a
+target dir    : /tmp/evoremote-p0/gap2/src-b
+collision dir : /tmp/evoremote-p0/gap2/src-a-2  (source dir is a string prefix of this path)
+========================================================================
+
+--- source export (export-source.json) ---
+  session id   : ses_d781f35a1ffel701kPrsPWQioj
+  location     : {"directory": "/private/tmp/evoremote-p0/gap2/src-a"}
+  messages     : 4 types=['shell', 'shell', 'shell', 'shell']
+  message ids  : ['msg_287e0cb60002bRcOX8Z6ZmDdLm', 'msg_287e0cb94002o3XogAgQGXueFd', 'msg_287e0cbc5002Z6gbOxK9MfDxY3', 'msg_287e0cbf9002MGkhH8RcHVN1MC']
+  occurrences of source   : 7
+      messages[0].output.output  x1
+      messages[1].command  x1
+      messages[2].command  x1
+      messages[3].command  x2
+      messages[3].output.output  x2
+  occurrences of target   : 0
+  occurrences of collision: 3
+      messages[2].command  x1
+      messages[3].command  x1
+      messages[3].output.output  x1
+
+--- target export (API import) (export-target.json) ---
+  session id   : ses_d781f35a1ffel701kPrsPWQioj
+  location     : {"directory": "/tmp/evoremote-p0/gap2/src-b"}
+  messages     : 4 types=['shell', 'shell', 'shell', 'shell']
+  message ids  : ['msg_287e0cb60002bRcOX8Z6ZmDdLm', 'msg_287e0cb94002o3XogAgQGXueFd', 'msg_287e0cbc5002Z6gbOxK9MfDxY3', 'msg_287e0cbf9002MGkhH8RcHVN1MC']
+  occurrences of source   : 7
+      messages[0].output.output  x1
+      messages[1].command  x1
+      messages[2].command  x1
+      messages[3].command  x2
+      messages[3].output.output  x2
+  occurrences of target   : 0
+  occurrences of collision: 3
+      messages[2].command  x1
+      messages[3].command  x1
+      messages[3].output.output  x1
+
+--- target export (crafted import) (export-crafted-target.json) ---
+  session id   : ses_gap2crafted0000000000000
+  location     : {"directory": "/tmp/evoremote-p0/gap2/src-b"}
+  messages     : 3 types=['user', 'assistant', 'shell']
+  message ids  : ['msg_gap2user0000000000000000', 'msg_gap2asst0000000000000000', 'msg_gap2shel0000000000000000']
+  occurrences of source   : 8
+      messages[0].text  x2
+      messages[1].content[0].text  x1
+      messages[1].content[1].state.input.filePath  x1
+      messages[1].content[1].state.content[0].text  x1
+      messages[1].content[1].state.metadata.path  x1
+      messages[1].content[1].state.metadata.preview  x1
+      messages[2].command  x1
+  occurrences of target   : 0
+  occurrences of collision: 1
+      messages[0].text  x1
+
+--- source export after session.move (export-after-move.json) ---
+  session id   : ses_d781f35a1ffel701kPrsPWQioj
+  location     : {"directory": "/tmp/evoremote-p0/gap2/src-b"}
+  messages     : 5 types=['shell', 'shell', 'shell', 'shell', 'location-switched']
+  message ids  : ['msg_287e0cb60002bRcOX8Z6ZmDdLm', 'msg_287e0cb94002o3XogAgQGXueFd', 'msg_287e0cbc5002Z6gbOxK9MfDxY3', 'msg_287e0cbf9002MGkhH8RcHVN1MC', 'msg_287e0ce30001ipZSlejKl2nKWI']
+  occurrences of source   : 8
+      messages[0].output.output  x1
+      messages[1].command  x1
+      messages[2].command  x1
+      messages[3].command  x2
+      messages[3].output.output  x2
+      messages[4].previous.location.directory  x1
+  occurrences of target   : 2
+      messages[4].subpath  x1
+      messages[4].location.directory  x1
+  occurrences of collision: 3
+      messages[2].command  x1
+      messages[3].command  x1
+      messages[3].output.output  x1
+
+========================================================================
+verdict inputs
+========================================================================
+location remapped            : /private/tmp/evoremote-p0/gap2/src-a -> /tmp/evoremote-p0/gap2/src-b
+message ids preserved        : True
+session id preserved         : True
+target-dir strings in source : 0
+target-dir strings in target : 0
+source-dir strings remaining in target export : 7
+collision-dir strings in target export        : 3
+
+crafted import (structured tool input/metadata + free text):
+  source    occurrences: 8
+      messages[0].text  x2
+      messages[1].content[0].text  x1
+      messages[1].content[1].state.input.filePath  x1
+      messages[1].content[1].state.content[0].text  x1
+      messages[1].content[1].state.metadata.path  x1
+      messages[1].content[1].state.metadata.preview  x1
+      messages[2].command  x1
+  target    occurrences: 0
+  collision occurrences: 1
+      messages[0].text  x1
+
+source pending inbox items: 5
+  inbox msg_287e0cb64001a6oJDvd7z2Y8vL type=synthetic present_in_export=False
+  inbox msg_287e0cb980018bP0m4ryrHM4F5 type=synthetic present_in_export=False
+  inbox msg_287e0cbc9001bEwdQgyNXjuMWK type=synthetic present_in_export=False
+  inbox msg_287e0cbfc001ymc0dtXzO24OHV type=synthetic present_in_export=False
+  inbox msg_287e0cc1e001KtesBQ3DYRwBbF type=synthetic present_in_export=False
+
+target-new-shell-pwd.json: command='pwd' status=exited exit=0 output="/tmp/evoremote-p0/gap2/src-b\n"
+
+target-new-shell-stale-path.json: command='cat /tmp/evoremote-p0/gap2/src-a/a.txt' status=exited exit=0 output="alpha-content\n"

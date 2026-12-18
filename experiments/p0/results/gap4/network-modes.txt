@@ -1,0 +1,18 @@
+--- --network none ---
+dns-exit=2
+tcp-exit=1
+--- default bridge ---
+2606:4700::6810:a22 registry.npmjs.org
+2606:4700::6810:322 registry.npmjs.org
+2606:4700::6810:422 registry.npmjs.org
+2606:4700::6810:522 registry.npmjs.org
+2606:4700::6810:122 registry.npmjs.org
+2606:4700::6810:b22 registry.npmjs.org
+2606:4700::6810:822 registry.npmjs.org
+2606:4700::6810:622 registry.npmjs.org
+2606:4700::6810:222 registry.npmjs.org
+2606:4700::6810:22 registry.npmjs.org
+2606:4700::6810:922 registry.npmjs.org
+2606:4700::6810:722 registry.npmjs.org
+dns-exit=0
+tcp-exit=0

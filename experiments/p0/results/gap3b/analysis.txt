@@ -1,0 +1,6 @@
+session present after restart : 1
+shell output after restart    : after_restart=<unset>
+credentials listed            : 1
+credential value still plaintext: sk-p0-FAKE-NOT-A-REAL-KEY-0000000000
+export contains session secret : 1
+export contains fake api key   : 0

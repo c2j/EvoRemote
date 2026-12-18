@@ -1,0 +1,22 @@
+# watcher subscribe / started paths observed in the isolated run
+"/Library/Application
+/
+/private
+/private/tmp
+/private/tmp/evoremote-p0
+/private/tmp/evoremote-p0/gap3
+/private/tmp/evoremote-p0/gap3/home/.claude/CLAUDE.md
+/private/tmp/evoremote-p0/gap3/home/.config/AGENTS.md
+/private/tmp/evoremote-p0/gap3/home/.config/CLAUDE.md
+/private/tmp/evoremote-p0/gap3/home/.config/opencode/AGENTS.md
+/private/tmp/evoremote-p0/gap3/home/.config/opencode/CLAUDE.md
+/private/tmp/evoremote-p0/gap3/home/AGENTS.md
+/private/tmp/evoremote-p0/gap3/home/CLAUDE.md
+/private/tmp/evoremote-p0/gap3/workspace
+/private/tmp/evoremote-p0/gap3/workspace/AGENTS.md
+/private/tmp/evoremote-p0/gap3/workspace/CLAUDE.md
+/tmp/evoremote-p0/gap3/home
+/tmp/evoremote-p0/gap3/home/.config/opencode
+/tmp/evoremote-p0/gap3/home/.config/opencode/AGENTS.md
+/tmp/evoremote-p0/gap3/home/.config/opencode/skill
+/tmp/evoremote-p0/gap3/home/.config/opencode/skills

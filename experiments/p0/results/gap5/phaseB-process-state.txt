@@ -1,0 +1,8 @@
+agent_alive=no
+writer_alive_right_after_kill=no
+writer_ppid=
+writer_command=
+lines_t0=16
+lines_t4=16
+lines_t8=16
+writer_alive_t8=no

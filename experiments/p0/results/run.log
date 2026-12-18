@@ -1,0 +1,71 @@
+[06:01:59] server probe failed to start on port 45701 (see /tmp/evoremote-p0/probe/server.log)
+[06:09:18] gap2: starting source server in /tmp/evoremote-p0/gap2/src-a and target server in /tmp/evoremote-p0/gap2/src-b
+[06:09:20] gap2: source session ses_d783b1169ffe5V1mF7rB6uc5t5
+[06:09:22] gap2: importing into /tmp/evoremote-p0/gap2/src-b via API
+[06:09:22] gap2: target session after import: ses_d783b1169ffe5V1mF7rB6uc5t5
+[06:09:22] gap2: importing crafted session with structured path fields
+[06:09:22] gap2: crafted import session: <none>
+[06:09:22] gap2: CLI import into a third isolated HOME
+[06:09:44] gap2: session.move on the live source session
+[06:09:45] gap2: done, artifacts in /Users/c2j/orca/workspaces/EvoRemote/p0-experiment/experiments/p0/results/gap2
+[06:16:25] gap2: starting source server in /tmp/evoremote-p0/gap2/src-a and target server in /tmp/evoremote-p0/gap2/src-b
+[06:16:26] gap2: source session ses_d7834901affeszdROmCuZsDJD8
+[06:16:26] gap2: importing into /tmp/evoremote-p0/gap2/src-b via API
+[06:16:26] gap2: target session after import: ses_d7834901affeszdROmCuZsDJD8
+[06:16:27] gap2: importing crafted session with structured path fields
+[06:16:27] gap2: crafted import session: <none>
+[06:16:27] gap2: skipping CLI import path (set P0_RUN_CLI_IMPORT=1 to run it)
+[06:16:27] gap2: session.move on the live source session
+[06:16:27] gap2: done, artifacts in /Users/c2j/orca/workspaces/EvoRemote/p0-experiment/experiments/p0/results/gap2
+[06:17:28] gap3: version opencode v2.5.1
+[06:17:29] gap3: session ses_d7833995affebEWtaAMGcWgifo
+[06:17:31] gap3: first integration id: 302ai
+[06:17:32] gap3: done, artifacts in /Users/c2j/orca/workspaces/EvoRemote/p0-experiment/experiments/p0/results/gap3
+[06:19:00] gap5: starting effect listener and agent server
+[06:19:02] gap5: session ses_d78322f31ffe13NKAWsfqeY7l0
+[06:19:02] gap5 phase A: graceful stop via DELETE /api/shell/{id}
+[06:20:51] gap5 phase A: shell  pid 
+[06:20:56] gap5 phase B: SIGKILL the agent while a tool subprocess writes
+[06:22:42] gap5 phase B: writer pid 
+[06:22:42] gap5 phase B: SIGKILL agent pid 32122
+[06:22:52] gap5 phase B: restarting agent on the same state to inspect surviving state
+[06:22:52] gap5 phase C: external effect that completes before the agent dies
+[06:24:55] gap5 phase C: SIGKILL agent pid 38528 after the effect was delivered
+[06:24:57] gap5: done, artifacts in /Users/c2j/orca/workspaces/EvoRemote/p0-experiment/experiments/p0/results/gap5
+[06:25:59] gap5: starting effect listener and agent server
+[06:26:00] gap5: session ses_d782bccdeffeerXNQjs1exiAYw
+[06:26:00] gap5 phase A: graceful stop via DELETE /api/shell/{id}
+[06:26:04] gap5 phase A: running shell id=sh_287d43438001RLx7wQGpbab43U pid=41143
+[06:26:10] gap5 phase B: SIGKILL the agent while a tool subprocess writes
+[06:26:14] gap5 phase B: writer pid 41316
+[06:26:14] gap5 phase B: SIGKILL agent pid 41079
+[06:26:23] gap5 phase B: restarting agent on the same state to inspect surviving state
+[06:26:24] gap5 phase C: external effect that completes before the agent dies
+[06:26:30] gap5 phase C: SIGKILL agent pid 41393 after the effect was delivered
+[06:26:32] gap5: done, artifacts in /Users/c2j/orca/workspaces/EvoRemote/p0-experiment/experiments/p0/results/gap5
+[06:39:35] gap4: source session ses_d781f5f47ffesADUeAvIkoouOG in /tmp/evoremote-p0/gap4/src-a
+[06:39:44] gap2: starting source server in /tmp/evoremote-p0/gap2/src-a and target server in /tmp/evoremote-p0/gap2/src-b
+[06:39:45] gap2: source session ses_d781f35a1ffel701kPrsPWQioj
+[06:39:46] gap2: importing into /tmp/evoremote-p0/gap2/src-b via API
+[06:39:46] gap2: target session after import: ses_d781f35a1ffel701kPrsPWQioj
+[06:39:46] gap2: importing crafted session with structured path fields
+[06:39:46] gap2: crafted import session: ses_gap2crafted0000000000000
+[06:39:46] gap2: skipping CLI import path (set P0_RUN_CLI_IMPORT=1 to run it)
+[06:39:46] gap2: session.move on the live source session
+[06:39:47] gap2: done, artifacts in /Users/c2j/orca/workspaces/EvoRemote/p0-experiment/experiments/p0/results/gap2
+[06:39:57] gap4: pinned image debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+[06:39:58] gap4: container phase 1 (network: --network none)
+[06:40:03] gap4: container phase 2 (network: )
+[06:40:07] gap4: done, artifacts in /Users/c2j/orca/workspaces/EvoRemote/p0-experiment/experiments/p0/results/gap4
+[06:42:19] gap4: source session ses_d781cdba7ffeeCbOGInV9BVtW6 in /tmp/evoremote-p0/gap4/src-a
+[06:43:35] gap4: pinned image debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+[06:43:36] gap4: container phase 1 (network: --network none)
+[06:43:48] gap4: container phase 2 (network: )
+[06:43:56] gap4: done, artifacts in /Users/c2j/orca/workspaces/EvoRemote/p0-experiment/experiments/p0/results/gap4
+[06:45:42] gap4: source session ses_d7819c4b8ffewwp5MEv9sKZhkj in /tmp/evoremote-p0/gap4/src-a
+[06:46:06] gap4: pinned image debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+[06:46:07] gap4: container phase 1 (network: --network none)
+[06:46:13] gap4: container phase 2 (network: )
+[06:46:16] gap3b: session ses_d7833995affebEWtaAMGcWgifo, directory /private/tmp/evoremote-p0/gap3/workspace
+[06:46:17] gap3b: done, artifacts in /Users/c2j/orca/workspaces/EvoRemote/p0-experiment/experiments/p0/results/gap3b
+[06:46:19] gap4: done, artifacts in /Users/c2j/orca/workspaces/EvoRemote/p0-experiment/experiments/p0/results/gap4

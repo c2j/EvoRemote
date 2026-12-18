@@ -1,0 +1,1 @@
+{"id":"msg_287cc6f0d0026wpR1WQAfUNdS5","metadata":{"background":true},"time":{"created":1797574651661,"completed":1797574651664},"type":"shell","shellID":"sh_287cc6f0b001vVwtDPnXPXr3l6","command":"cat /tmp/evoremote-p0/gap3/workspace/file.txt","status":"exited","exit":0,"output":{"output":"hello\n","cursor":6,"size":6,"truncated":false}}

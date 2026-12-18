@@ -1,0 +1,12 @@
+# workspace files
+total 16
+drwxr-xr-x@  4 c2j  wheel  128 Dec 18 14:26 .
+drwxr-xr-x@ 12 c2j  wheel  384 Dec 18 14:26 ..
+-rw-r--r--@  1 c2j  wheel   18 Dec 18 14:26 graceful.txt
+-rw-r--r--@  1 c2j  wheel   39 Dec 18 14:26 orphan.txt
+# graceful.txt lines: 9
+# orphan.txt lines: 16
+# orphan.txt tail:
+14
+15
+16

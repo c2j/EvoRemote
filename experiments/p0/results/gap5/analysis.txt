@@ -1,0 +1,65 @@
+========================================================================
+gap5 analysis — writer stop, subprocess exit, unknown external effects
+========================================================================
+
+--- phase A: graceful DELETE /api/shell/{id} ---
+sh_287d43438001RLx7wQGpbab43U 41143
+registry before:
+  {"id": "sh_287d43438001RLx7wQGpbab43U", "status": "running", "pid": 41143, "cwd": "/private/tmp/evoremote-p0/gap5/workspace", "command": "for i in $(seq 1 1200); do echo $i >> graceful.txt; sleep 0.25; done"}
+remove response: (empty)
+registry after:
+pid_alive_after_remove=no
+lines_t2=9
+lines_t6=9
+pid_alive_t6=no
+  message: {"id": "msg_287d43a7d002QsGbPqg0pJOigO", "status": "killed", "exit": null, "command": "for i in $(seq 1 1200); do echo $i >> graceful.txt; sleep 0.25; done"}
+
+--- phase B: SIGKILL of the agent while a tool subprocess writes ---
+agent_alive=no
+writer_alive_right_after_kill=no
+writer_ppid=
+writer_command=
+lines_t0=16
+lines_t4=16
+lines_t8=16
+writer_alive_t8=no
+registry before kill:
+  {"id": "sh_287d45b22001kWZgl90c6HlGKr", "status": "running", "pid": 41316, "cwd": "/private/tmp/evoremote-p0/gap5/workspace", "command": "for i in $(seq 1 1200); do echo $i >> orphan.txt; sleep 0.25; done"}
+registry after restart:
+  message after restart: {"id": "msg_287d45b25002CQUHjPkm4Lps38", "status": "running", "exit": null, "command": "for i in $(seq 1 1200); do echo $i >> orphan.txt; sleep 0.25; done", "output_size": null, "truncated": null}
+  message after restart: {"id": "msg_287d43a7d002QsGbPqg0pJOigO", "status": "killed", "exit": null, "command": "for i in $(seq 1 1200); do echo $i >> graceful.txt; sleep 0.25; done", "output_size": 44, "truncated": false}
+
+--- export consistency (in-flight export vs after-kill export) ---
+during write: 1 messages
+   {"id": "msg_287d43a7d002QsGbPqg0pJOigO", "status": "killed", "exit": null, "command": "for i in $(seq 1 1200); do echo $i >> graceful.txt; sleep 0.", "has_completed_time": true}
+after kill: 1 messages
+   {"id": "msg_287d43a7d002QsGbPqg0pJOigO", "status": "killed", "exit": null, "command": "for i in $(seq 1 1200); do echo $i >> graceful.txt; sleep 0.", "has_completed_time": true}
+
+--- phase C: external effect delivered before the agent died ---
+effects before kill: POST /effect body=effect=phaseC
+effects after kill : POST /effect body=effect=phaseC
+effect_lines=1
+curl_child_alive=no
+curl_child_command=
+  message: {"id": "msg_287d491bb00241OtqEg3kln5rj", "status": "running", "exit": null, "command": "curl -sS -X POST --data 'effect=phaseC' http://127.0.0.1:45798/effect; sleep 600", "output": null}
+  export mentions the effect URL: False
+  structural effect/ledger keys in export: (none)
+  all message-level keys: background, cache, command, completed, cost, created, cursor, directory, id, info, input, location, messages, metadata, output, projectID, read, reasoning, shellID, size, status, time, title, tokens, truncated, type, updated, write
+
+--- does the exposed API offer a quiesce/suspend primitive? ---
+POST /api/experimental/persistent-pty/handoff -> experimental.persistentPty.handoff
+POST /api/experimental/automation/{automationID}/pause -> experimental.automation.pause
+
+--- workspace at end ---
+# workspace files
+total 16
+drwxr-xr-x@  4 c2j  wheel  128 Dec 18 14:26 .
+drwxr-xr-x@ 12 c2j  wheel  384 Dec 18 14:26 ..
+-rw-r--r--@  1 c2j  wheel   18 Dec 18 14:26 graceful.txt
+-rw-r--r--@  1 c2j  wheel   39 Dec 18 14:26 orphan.txt
+# graceful.txt lines: 9
+# orphan.txt lines: 16
+# orphan.txt tail:
+14
+15
+16
