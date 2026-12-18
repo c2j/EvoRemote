@@ -1,0 +1,18 @@
+base=/mnt/tmpfs/fsprobe
+fstype=tmpfs
+fs_bsize=4096 fs_namemax=255
+dev=86 ino=3 hardlink_ok=True nlink=1
+inode_before=4 inode_new_while_fd_open=5 inode_reused_while_fd_open=no
+inode_new_after_close=6 inode_reused_after_close=no
+mtime_ns_samples=[1797634161278233501, 1797634161279456709, 1797634161280796834, 1797634161282033876, 1797634161283452376]
+mtime_ns_deltas=[1223208, 1340125, 1237042, 1418500]
+mtime_distinct_within_5ms=yes
+case_insensitive=no
+flock_second_errno=11 expected_EWOULDBLOCK=11
+flock_works=True
+flock_is_per_inode_new_path_locks=True
+flock_xproc_holder_created=blocked:11
+flock_xproc_precreated=blocked:11
+rename_overwrite_ok=True
+chmod_0600_mode=0o600
+dir_fsync_ok=True

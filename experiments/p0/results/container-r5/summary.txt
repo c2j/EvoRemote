@@ -1,0 +1,85 @@
+=== container-r5 run summary ===
+--- host (macOS APFS) ---
+test result: ok. 22 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 8.89s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+host_cargo_test_workspace_exit=0
+--- overlay ---
+mode=overlay base=/work
+rustc=rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo=cargo 1.100.1 (3acc79c0c 2026-11-05)
+TMPDIR=/work/tmp
+tmpdir_fstype=overlayfs
+remaining_fixture_dirs=31
+test result: ok. 22 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.76s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.69s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+cargo_test_workspace_exit=0
+cargo_test_workspace_elapsed_s=14
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.73s
+i2probes_exit=0
+i2probes_elapsed_s=11
+--- tmpfs ---
+mode=tmpfs base=/mnt/tmpfs
+rustc=rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo=cargo 1.100.1 (3acc79c0c 2026-11-05)
+TMPDIR=/mnt/tmpfs/tmp
+tmpdir_fstype=tmpfs
+remaining_fixture_dirs=31
+test result: ok. 22 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.13s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.49s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+cargo_test_workspace_exit=0
+cargo_test_workspace_elapsed_s=7
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+i2probes_exit=0
+i2probes_elapsed_s=0
+--- bind ---
+mode=bind base=/hostbind
+rustc=rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo=cargo 1.100.1 (3acc79c0c 2026-11-05)
+TMPDIR=/hostbind/tmp
+tmpdir_fstype=UNKNOWN (0x6a656a63)
+remaining_fixture_dirs=27
+test result: FAILED. 19 passed; 3 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.90s
+cargo_test_workspace_exit=101
+cargo_test_workspace_elapsed_s=13
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.90s
+i2probes_exit=0
+i2probes_elapsed_s=8
+--- mutation ---
+orig_lib_sha256=3727d58ee243b4dc458805a185b380d5e3de0da7468034edfdd947182e7c90da
+mutationA_lib_sha256=bc0451843a60d08e3b11bd9510c56f61d66f6a1ae66dbf3426a71dc8941e1499
+restoredA_lib_sha256=3727d58ee243b4dc458805a185b380d5e3de0da7468034edfdd947182e7c90da
+mutationB_lib_sha256=390b4ea4b5d677e0e41ba9916e74a1421da2aed87265c34f759d5271a672f2d1
+restoredB_lib_sha256=3727d58ee243b4dc458805a185b380d5e3de0da7468034edfdd947182e7c90da
+[baseline]
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.04s
+baseline_exit=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.02s
+probe1_baseline_exit=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s
+probe5_baseline_exit=0
+[mutation-A-recheck-removed]
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.03s
+mutationA_targeted_exit=101
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s
+mutationA_probe1_exit=101
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s
+mutationA_probe5_exit=101
+[mutation-A-restored]
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.03s
+restored_targeted_exit=0
+[mutation-B-latch-removed]
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.03s
+mutationB_targeted_exit=101
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s
+mutationB_probe1_exit=101
+[mutation-B-restored]
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.04s
+restored_targeted_exit=0

@@ -1,0 +1,18 @@
+base=/work/fsprobe
+fstype=overlayfs
+fs_bsize=4096 fs_namemax=255
+dev=65 ino=2233986 hardlink_ok=True nlink=1
+inode_before=2233987 inode_new_while_fd_open=2233988 inode_reused_while_fd_open=no
+inode_new_after_close=2233987 inode_reused_after_close=yes
+mtime_ns_samples=[1797634135201533336, 1797634135202964503, 1797634135204441878, 1797634135205686961, 1797634135207194920]
+mtime_ns_deltas=[1431167, 1477375, 1245083, 1507959]
+mtime_distinct_within_5ms=yes
+case_insensitive=no
+flock_second_errno=11 expected_EWOULDBLOCK=11
+flock_works=True
+flock_is_per_inode_new_path_locks=True
+flock_xproc_holder_created=blocked:11
+flock_xproc_precreated=blocked:11
+rename_overwrite_ok=True
+chmod_0600_mode=0o600
+dir_fsync_ok=True

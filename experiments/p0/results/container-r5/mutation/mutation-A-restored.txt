@@ -1,0 +1,14 @@
+--- restored after mutation A ---
+restored_lib_sha256=3727d58ee243b4dc458805a185b380d5e3de0da7468034edfdd947182e7c90da
+   Compiling evoremote-controller v0.1.0 (/work/src/crates/evoremote-controller)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.35s
+     Running unittests src/lib.rs (/work/target/debug/build/evoremote-controller/c9937e6887348caa/out/evoremote_controller-c9937e6887348caa)
+
+running 3 tests
+test tests::an_external_lock_replacement_is_detected_like_a_deletion ... ok
+test tests::a_lost_lock_stays_lost_even_when_the_original_inode_returns ... ok
+test tests::external_lock_deletion_stops_the_stale_holder_and_keeps_the_new_owners_writes ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.03s
+
+restored_targeted_exit=0
