@@ -21,11 +21,13 @@
 //! - Idempotency records are tenant scoped, checked before the portability
 //!   gate, fingerprinted by the controller from the canonical request body,
 //!   and expire after a retention window.
-//! - One writer per data directory: `open` creates `owner.lock` with
-//!   `O_EXCL` (eb-kernel `owner.rs` pattern). A second instance gets
-//!   [`ControllerError::Conflict`] instead of overwriting confirmed writes. A
-//!   lock whose pid is provably dead is taken over; an unreadable lock or a
-//!   pid whose liveness cannot be checked is never taken over. Temporary
+//! - One writer per data directory: `open` takes `flock(LOCK_EX | LOCK_NB)` on
+//!   `owner.lock`, whose contents record the [`OwnerInfo`] of the holder. A
+//!   second instance gets [`ControllerError::Conflict`] instead of overwriting
+//!   confirmed writes, and a holder that dies releases the lock with its
+//!   descriptor, so there is no takeover path left to race. A record written
+//!   by a pre-flock instance is the one exception: it never held a kernel
+//!   lock, so it is replaced only when its pid is provably dead. Temporary
 //!   state files are written in a scratch directory private to the owner.
 //!   This is a same-host guard, not cross-host fencing.
 //! - State, lock and scratch files are created owner-only (0600/0700 on Unix).
@@ -178,6 +180,21 @@ pub struct AuditEvent {
     pub occurred_at_unix_ms: u64,
 }
 
+/// Which protocol the writer of an `owner.lock` record used.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockKind {
+    /// Pre-flock record: the file itself was the lock, published with
+    /// `O_EXCL` semantics. Nothing proves the writer is gone, so the recorded
+    /// pid has to be probed before the record may be replaced.
+    #[default]
+    Legacy,
+    /// The writer holds `flock(LOCK_EX)` on the file. The kernel lock, not the
+    /// file, is the mutual exclusion, so a record left behind by a dead
+    /// process is replaced without any liveness probe.
+    Flock,
+}
+
 /// Contents of `owner.lock`. `owner_id` is random per open; the pid alone is
 /// not an identity because pids are reused.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +204,10 @@ pub struct OwnerInfo {
     pub pid: u32,
     pub started_at_unix_ms: u64,
     pub state_schema_version: u32,
+    /// Absent in records written before the flock switch; those parse as
+    /// [`LockKind::Legacy`].
+    #[serde(default)]
+    pub lock_kind: LockKind,
 }
 
 #[derive(Debug)]
@@ -859,20 +880,32 @@ fn persist(path: &Path, scratch_dir: &Path, state: &ControllerState) -> Result<(
 }
 
 /// Held for the controller's lifetime. Dropping removes the private scratch
-/// directory and the lock, but only if the lock still names this owner.
+/// directory and releases the lock.
 #[derive(Debug)]
 struct OwnerGuard {
     lock_path: PathBuf,
     scratch_dir: PathBuf,
     info: OwnerInfo,
+    /// Descriptor holding `flock(LOCK_EX)`. Closing it is what releases the
+    /// lock, so a flock owner never removes `owner.lock`: unlinking a locked
+    /// file lets the next instance create a fresh inode and lock that one
+    /// while a concurrent opener still holds the old inode, which is two
+    /// owners again. `None` only on the pre-flock fallback path.
+    held: Option<std::fs::File>,
 }
 
 impl Drop for OwnerGuard {
     fn drop(&mut self) {
+        #[cfg(test)]
+        note_owner_released(&self.lock_path);
         let _ = std::fs::remove_dir_all(&self.scratch_dir);
-        if read_owner(&self.lock_path).is_some_and(|owner| owner.owner_id == self.info.owner_id) {
+        if self.info.lock_kind == LockKind::Legacy
+            && read_owner(&self.lock_path).is_some_and(|owner| owner.owner_id == self.info.owner_id)
+        {
             let _ = std::fs::remove_file(&self.lock_path);
         }
+        // Closing the descriptor is what releases the flock.
+        drop(self.held.take());
     }
 }
 
@@ -905,7 +938,7 @@ fn read_owner(lock_path: &Path) -> Option<OwnerInfo> {
 /// Publishes a complete lock file atomically: the contents are written and
 /// synced under a unique name, then hard-linked to `owner.lock`. The link
 /// fails with `AlreadyExists` like `O_EXCL`, but a concurrent reader never
-/// sees an empty or half-written lock.
+/// sees an empty or half-written lock. Used by the pre-flock fallback only.
 fn write_owner(lock_path: &Path, info: &OwnerInfo) -> std::io::Result<()> {
     use std::io::Write;
     let staged = lock_path.with_file_name(format!(".{OWNER_LOCK_FILE}.{}", info.owner_id));
@@ -945,50 +978,291 @@ fn pid_alive(pid: u32) -> Option<bool> {
     }
 }
 
+enum FlockOutcome {
+    Acquired,
+    HeldByOther,
+    Unsupported,
+}
+
+#[cfg(unix)]
+fn try_flock_exclusive(file: &std::fs::File) -> FlockOutcome {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: `file` owns a live descriptor for the whole call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return FlockOutcome::Acquired;
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => FlockOutcome::HeldByOther,
+        _ => FlockOutcome::Unsupported,
+    }
+}
+
+#[cfg(not(unix))]
+fn try_flock_exclusive(_file: &std::fs::File) -> FlockOutcome {
+    FlockOutcome::Unsupported
+}
+
+/// True when `path` still names the file behind `file`. A flock is held on an
+/// inode, so a path that has been replaced since the open means the lock we
+/// hold protects nothing.
+#[cfg(unix)]
+fn same_file(file: &std::fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), std::fs::metadata(path)) {
+        (Ok(held), Ok(current)) => held.dev() == current.dev() && held.ino() == current.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_file(_file: &std::fs::File, _path: &Path) -> bool {
+    false
+}
+
+/// Opens `owner.lock` for reading and writing, creating it when missing. The
+/// second value says whether this call created it, which the pre-flock
+/// fallback needs to know.
+fn open_lock_file(lock_path: &Path) -> std::io::Result<(std::fs::File, bool)> {
+    let options = || {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+    };
+    match options().create_new(true).open(lock_path) {
+        Ok(file) => Ok((file, true)),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok((options().open(lock_path)?, false))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+enum LockRecord {
+    /// Nothing published yet, or a writer killed between truncating and
+    /// writing. Never a valid record, and never a reason to refuse: whoever
+    /// holds the flock owns the file.
+    Empty,
+    Owner(OwnerInfo),
+    Unreadable,
+}
+
+/// Reads the record through the descriptor we hold the lock on, so it cannot
+/// observe a different inode than the one we locked.
+fn read_lock_record(file: &mut std::fs::File) -> LockRecord {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(0)).is_err() || file.read_to_end(&mut bytes).is_err() {
+        return LockRecord::Unreadable;
+    }
+    if bytes.is_empty() {
+        return LockRecord::Empty;
+    }
+    serde_json::from_slice(&bytes).map_or(LockRecord::Unreadable, LockRecord::Owner)
+}
+
+/// Rewrites the record in place. Only ever called while holding the flock, so
+/// no other owner can be reading or writing the file.
+///
+/// The record cannot be published by rename: replacing the file would swap the
+/// inode the lock is held on. A holder killed between the truncate and the
+/// write therefore leaves an unparseable record, and the next open refuses it
+/// with [`ControllerError::OwnerLockUnreadable`] instead of guessing.
+fn write_owner_in_place(file: &mut std::fs::File, info: &OwnerInfo) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let bytes = serde_json::to_vec(info).map_err(std::io::Error::other)?;
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&bytes)?;
+    file.sync_all()
+}
+
+/// A loser reads the record of the instance that holds the lock, which that
+/// instance publishes in place after locking. Retry briefly so a loser that
+/// reads mid-write reports the real owner instead of `OwnerLockUnreadable`.
+fn read_owner_with_retry(lock_path: &Path) -> Option<OwnerInfo> {
+    for attempt in 0..50 {
+        if let Some(owner) = read_owner(lock_path) {
+            return Some(owner);
+        }
+        if attempt < 49 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    None
+}
+
 fn acquire_owner(dir: &Path) -> Result<OwnerGuard, ControllerError> {
     let lock_path = dir.join(OWNER_LOCK_FILE);
-    let info = OwnerInfo {
+    let mut info = OwnerInfo {
         owner_id: random_token("own"),
         pid: std::process::id(),
         started_at_unix_ms: system_now_ms(),
         state_schema_version: STATE_SCHEMA_VERSION,
+        lock_kind: LockKind::Flock,
     };
-    let conflict_or = |error: std::io::Error, existing: OwnerInfo| {
-        if error.kind() == std::io::ErrorKind::AlreadyExists {
-            ControllerError::Conflict {
-                existing: read_owner(&lock_path).unwrap_or(existing),
-            }
-        } else {
-            error.into()
-        }
-    };
-    match write_owner(&lock_path, &info) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let existing = read_owner(&lock_path).ok_or(ControllerError::OwnerLockUnreadable)?;
-            if pid_alive(existing.pid) != Some(false) {
-                return Err(ControllerError::Conflict { existing });
-            }
-            // Stale owner: re-check that the file still names it, remove it,
-            // and retry exactly once. A concurrent starter that wins the retry
-            // leaves us with Conflict.
-            if read_owner(&lock_path).as_ref() != Some(&existing) {
+    let (mut file, created) = open_lock_file(&lock_path)?;
+    match try_flock_exclusive(&file) {
+        FlockOutcome::Acquired => {
+            if !same_file(&file, &lock_path) {
+                // Only the pre-flock path replaces `owner.lock`, so a path that
+                // moved under us means someone else owns the directory now and
+                // the lock we hold is on an orphan. Writing our record there
+                // would be invisible to everyone else.
                 return Err(ControllerError::Conflict {
-                    existing: read_owner(&lock_path).unwrap_or(existing),
+                    existing: read_owner(&lock_path).ok_or(ControllerError::OwnerLockUnreadable)?,
                 });
             }
-            let _ = std::fs::remove_file(&lock_path);
-            write_owner(&lock_path, &info).map_err(|error| conflict_or(error, existing))?;
+            match read_lock_record(&mut file) {
+                LockRecord::Empty => {}
+                LockRecord::Owner(existing) => {
+                    // A flock record proves nothing is holding the file: the
+                    // kernel drops the lock with the holder's descriptor. A
+                    // pre-flock record proves only that a file exists, so it
+                    // is left alone unless its pid is provably dead.
+                    if existing.lock_kind == LockKind::Legacy
+                        && pid_alive(existing.pid) != Some(false)
+                    {
+                        return Err(ControllerError::Conflict { existing });
+                    }
+                }
+                LockRecord::Unreadable => return Err(ControllerError::OwnerLockUnreadable),
+            }
+            write_owner_in_place(&mut file, &info)?;
+            let scratch_dir = dir.join(format!(".scratch-{}", info.owner_id));
+            create_private_dir(&scratch_dir)?;
+            let guard = OwnerGuard {
+                lock_path,
+                scratch_dir,
+                info,
+                held: Some(file),
+            };
+            #[cfg(test)]
+            note_owner_acquired(&guard.lock_path);
+            Ok(guard)
         }
-        Err(error) => return Err(error.into()),
+        FlockOutcome::HeldByOther => {
+            let existing =
+                read_owner_with_retry(&lock_path).ok_or(ControllerError::OwnerLockUnreadable)?;
+            Err(ControllerError::Conflict { existing })
+        }
+        FlockOutcome::Unsupported => acquire_legacy(&lock_path, &mut info, file, created),
     }
+}
+
+/// Fallback for platforms and filesystems without `flock`: the file itself is
+/// the lock, published atomically with a hard link.
+///
+/// Residual window, stated plainly: the takeover below re-reads the record
+/// and then renames it away, so two starters that both see a dead pid can
+/// interleave, and the loser of the rename can carry off the record the winner
+/// has just published. The rename keeps the removal atomic (no reader sees a
+/// half-removed lock) and the retry fails with `Conflict` when the record is
+/// already gone, but two instances can still both believe they own the
+/// directory. Only a kernel lock closes that window, which is why the flock
+/// path above does no takeover at all.
+fn acquire_legacy(
+    lock_path: &Path,
+    info: &mut OwnerInfo,
+    mut file: std::fs::File,
+    created: bool,
+) -> Result<OwnerGuard, ControllerError> {
+    info.lock_kind = LockKind::Legacy;
+    if created {
+        // `create_new` already gave us the exclusivity the hard link would.
+        if let Err(error) = write_owner_in_place(&mut file, info) {
+            let _ = std::fs::remove_file(lock_path);
+            return Err(error.into());
+        }
+    } else {
+        let conflict_or = |error: std::io::Error, existing: OwnerInfo| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                ControllerError::Conflict {
+                    existing: read_owner(lock_path).unwrap_or(existing),
+                }
+            } else {
+                error.into()
+            }
+        };
+        match write_owner(lock_path, info) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let existing = read_owner(lock_path).ok_or(ControllerError::OwnerLockUnreadable)?;
+                if pid_alive(existing.pid) != Some(false) {
+                    return Err(ControllerError::Conflict { existing });
+                }
+                if read_owner(lock_path).as_ref() != Some(&existing) {
+                    return Err(ControllerError::Conflict {
+                        existing: read_owner(lock_path).unwrap_or(existing),
+                    });
+                }
+                let stale = lock_path
+                    .with_file_name(format!(".{OWNER_LOCK_FILE}.stale-{}", info.owner_id));
+                if std::fs::rename(lock_path, &stale).is_err() {
+                    return Err(ControllerError::Conflict { existing });
+                }
+                let _ = std::fs::remove_file(&stale);
+                write_owner(lock_path, info).map_err(|error| conflict_or(error, existing))?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let scratch_dir = data_dir(lock_path).join(format!(".scratch-{}", info.owner_id));
+    create_private_dir(&scratch_dir)?;
     let guard = OwnerGuard {
-        scratch_dir: dir.join(format!(".scratch-{}", info.owner_id)),
-        lock_path,
-        info,
+        lock_path: lock_path.to_path_buf(),
+        scratch_dir,
+        info: info.clone(),
+        held: None,
     };
-    create_private_dir(&guard.scratch_dir)?;
+    #[cfg(test)]
+    note_owner_acquired(&guard.lock_path);
     Ok(guard)
+}
+
+/// Live owners per lock path, so a concurrency probe can assert that two
+/// instances never hold one directory at once. Keyed by path because the test
+/// binary runs its tests in parallel.
+#[cfg(test)]
+static LIVE_OWNERS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, (usize, usize)>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn live_owners() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, (usize, usize)>> {
+    LIVE_OWNERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Called while the lock is held, before the guard exists.
+#[cfg(test)]
+fn note_owner_acquired(lock_path: &Path) {
+    let mut live = live_owners().lock().unwrap();
+    let entry = live.entry(lock_path.to_path_buf()).or_insert((0, 0));
+    entry.0 += 1;
+    entry.1 = entry.1.max(entry.0);
+}
+
+/// Called from `Drop` before the descriptor closes, so the count still covers
+/// the interval during which the lock is held.
+#[cfg(test)]
+fn note_owner_released(lock_path: &Path) {
+    let mut live = live_owners().lock().unwrap();
+    if let Some(entry) = live.get_mut(lock_path) {
+        entry.0 = entry.0.saturating_sub(1);
+    }
+}
+
+#[cfg(test)]
+fn peak_live_owners(lock_path: &Path) -> usize {
+    live_owners()
+        .lock()
+        .unwrap()
+        .get(lock_path)
+        .map_or(0, |entry| entry.1)
 }
 
 fn random_token(prefix: &str) -> String {
@@ -1542,8 +1816,16 @@ mod tests {
         // and cannot overwrite the confirmed write.
         assert!(matches!(fixture.try_open(), Err(ControllerError::Conflict { .. })));
         let moved = drive(&mut winner, "tenant_a", confirmed, &[Quiescing]);
+        let winner_owner_id = winner.owner().owner_id.clone();
         drop(winner);
-        assert!(!fixture.dir().join(OWNER_LOCK_FILE).exists());
+        // `owner.lock` stays behind: with flock the file is not the lock, and
+        // unlinking it would let the next instance create a fresh inode and
+        // lock that while a concurrent opener still holds the old one. The
+        // reopen below proves the descriptor close released the lock.
+        assert_eq!(
+            read_owner(&fixture.dir().join(OWNER_LOCK_FILE)).unwrap().owner_id,
+            winner_owner_id
+        );
 
         let reopened = fixture.open();
         assert_eq!(reopened.get(&principal("tenant_a"), &id("migration_1")).unwrap(), moved);
@@ -1558,6 +1840,7 @@ mod tests {
             pid,
             started_at_unix_ms: 1,
             state_schema_version: STATE_SCHEMA_VERSION,
+            lock_kind: LockKind::Legacy,
         };
 
         let live = forged(std::process::id(), "own_other_live");
@@ -1584,6 +1867,131 @@ mod tests {
                 assert_eq!(existing, dead)
             }
             Err(error) => panic!("unexpected {error}"),
+        }
+    }
+
+    // r3: a flock record is not a claim on the file. Nothing holds the kernel
+    // lock, so it is replaced without probing the pid it names.
+    #[test]
+    fn flock_record_without_a_holder_is_replaced_without_a_pid_probe() {
+        let fixture = Fixture::new("owner-flock-record");
+        let lock = fixture.dir().join(OWNER_LOCK_FILE);
+        let orphaned = OwnerInfo {
+            owner_id: "own_orphaned".into(),
+            pid: std::process::id(),
+            started_at_unix_ms: 1,
+            state_schema_version: STATE_SCHEMA_VERSION,
+            lock_kind: LockKind::Flock,
+        };
+        std::fs::write(&lock, serde_json::to_vec(&orphaned).unwrap()).unwrap();
+
+        let controller = fixture.open();
+        assert_eq!(controller.owner().lock_kind, LockKind::Flock);
+        assert_ne!(controller.owner().owner_id, orphaned.owner_id);
+        assert_eq!(read_owner(&lock).as_ref(), Some(controller.owner()));
+    }
+
+    // probe13: 16 threads x 1200 rounds of concurrent acquire. The r3 probe
+    // saw two live owners and a confirmed write disappear with them.
+    #[test]
+    fn probe13_concurrent_acquire_never_yields_two_live_owners() {
+        const THREADS: usize = 16;
+        const ROUNDS: usize = 1200;
+        let fixture = Fixture::new("owner-probe13");
+        let lock = fixture.dir().join(OWNER_LOCK_FILE);
+        let confirmed_writes = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    for _ in 0..ROUNDS {
+                        match fixture.try_open() {
+                            Ok(controller) => {
+                                // One confirmed write per owner: a rejected
+                                // create is audited and persisted before the
+                                // error returns. Retention keeps the state
+                                // file small; next_sequence still counts
+                                // every applied write.
+                                let mut controller = controller.with_audit_retention_events(1);
+                                assert!(
+                                    create(&mut controller, "tenant_a", "idem-1", "exec_1", "migration_1")
+                                        .is_err()
+                                );
+                                confirmed_writes.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Err(ControllerError::Conflict { .. }) => {}
+                            Err(error) => panic!("unexpected {error}"),
+                        }
+                    }
+                });
+            }
+        });
+
+        assert_eq!(
+            peak_live_owners(&lock),
+            1,
+            "two instances held the directory at the same time"
+        );
+        assert!(confirmed_writes.load(Ordering::SeqCst) > 0);
+        let reopened = fixture.open();
+        assert_eq!(
+            reopened.state.next_sequence,
+            1 + confirmed_writes.load(Ordering::SeqCst),
+            "a confirmed write was lost"
+        );
+    }
+
+    // r3: a holder killed with SIGKILL must not wedge the directory. The kernel
+    // drops the flock with the descriptor, so the next open owns the directory
+    // without any takeover path.
+    #[test]
+    #[cfg(unix)]
+    fn lock_is_released_when_the_holder_is_killed() {
+        let fixture = Fixture::new("owner-kill");
+        let ready = fixture.dir().join("holder-ready");
+        let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::owner_lock_holder_helper", "--ignored"])
+            .env("EVOREMOTE_HOLDER_STATE", &fixture.path)
+            .env("EVOREMOTE_HOLDER_READY", &ready)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !ready.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "holder never took the lock"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let held = read_owner(&fixture.dir().join(OWNER_LOCK_FILE)).unwrap();
+        assert_ne!(held.pid, std::process::id());
+        assert!(matches!(
+            fixture.try_open(),
+            Err(ControllerError::Conflict { existing }) if existing == held
+        ));
+
+        holder.kill().unwrap();
+        assert!(!holder.wait().unwrap().success());
+
+        let reopened = fixture.open();
+        assert_ne!(reopened.owner().owner_id, held.owner_id);
+        assert_eq!(reopened.owner().lock_kind, LockKind::Flock);
+    }
+
+    #[test]
+    #[ignore = "spawned by lock_is_released_when_the_holder_is_killed"]
+    fn owner_lock_holder_helper() {
+        let (Ok(state), Ok(ready)) = (
+            std::env::var("EVOREMOTE_HOLDER_STATE"),
+            std::env::var("EVOREMOTE_HOLDER_READY"),
+        ) else {
+            return;
+        };
+        let controller = Controller::open(state).unwrap();
+        std::fs::write(ready, controller.owner().owner_id.clone()).unwrap();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
         }
     }
 
