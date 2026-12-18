@@ -1,0 +1,11 @@
+session in API list      : 1
+API session info id      : ses_d76cca200ffe9CSICBu2bq2XLN
+API location.directory   : /tmp/evoremote-p0/gap1d/src-b
+API message count        : 46
+API export messages      : 46
+API export session id    : ses_d76cca200ffe9CSICBu2bq2XLN
+CLI export messages      : 46
+route 4 db vs CLI export : PASS
+route 4 db vs API export : PASS
+API export vs CLI export : IDENTICAL
+db cross-check           : session_rows=1 session_message_rows=46 session_part_rows=22 

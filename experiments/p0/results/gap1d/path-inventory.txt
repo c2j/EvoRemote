@@ -1,0 +1,142 @@
+==============================================================================
+gap1d path-reference inventory (every occurrence, no sampling)
+source dir        : /tmp/evoremote-p0/gap1d/src-a (forms ['/private/tmp/evoremote-p0/gap1d/src-a', '/tmp/evoremote-p0/gap1d/src-a'])
+source moved dir  : /tmp/evoremote-p0/gap1d/src-a-moved
+target dir        : /tmp/evoremote-p0/gap1d/src-b (forms ['/private/tmp/evoremote-p0/gap1d/src-b', '/tmp/evoremote-p0/gap1d/src-b'])
+imported messages : first 19 of the target export
+==============================================================================
+
+--- source export ---
+  session id : ses_d76cca200ffe9CSICBu2bq2XLN
+  location   : {"directory": "/private/tmp/evoremote-p0/gap1d/src-a"}
+  subpath    : None
+  projectID  : 2857eb03add45dda36fa9dca21b5010a3e587425
+
+--- source messages ---
+  messages   : 19
+  tool calls : {'edit': 1, 'grep': 1, 'read': 3, 'shell': 5, 'write': 5}
+  references : 117 total  {'abs-source': 8, 'bare-file': 37, 'rel': 72}
+    abs-source (8):
+        narrative         message.text                     x4
+        tool-output       tool.state.content.text          x4
+    rel (72):
+        narrative         message.text                     x32
+        reasoning         message.text                     x14
+        tool-output       tool.state.content.text          x11
+        tool-output       tool.state.metadata.*            x4
+        tool-param        tool.state.input.command         x4
+        tool-param        tool.state.input.path            x7
+    bare-file (37):
+        narrative         message.text                     x18
+        reasoning         message.text                     x10
+        tool-output       tool.state.content.text          x4
+        tool-param        tool.state.input.command         x3
+        tool-param        tool.state.input.path            x2
+
+--- source info ---
+  messages   : 0
+  tool calls : {}
+  references : 1 total  {'abs-source': 1}
+    abs-source (1):
+        location          info.location.directory          x1
+
+--- target export ---
+  session id : ses_d76cca200ffe9CSICBu2bq2XLN
+  location   : {"directory": "/tmp/evoremote-p0/gap1d/src-b"}
+  subpath    : ../../../../../tmp/evoremote-p0/gap1d/src-b
+  projectID  : 7ba7a6cc51b10aff21d8cef3f080ea36250e349d
+
+--- target messages imported from source ---
+  messages   : 19
+  tool calls : {'edit': 1, 'grep': 1, 'read': 3, 'shell': 5, 'write': 5}
+  references : 117 total  {'abs-source': 8, 'bare-file': 37, 'rel': 72}
+    abs-source (8):
+        narrative         message.text                     x4
+        tool-output       tool.state.content.text          x4
+    rel (72):
+        narrative         message.text                     x32
+        reasoning         message.text                     x14
+        tool-output       tool.state.content.text          x11
+        tool-output       tool.state.metadata.*            x4
+        tool-param        tool.state.input.command         x4
+        tool-param        tool.state.input.path            x7
+    bare-file (37):
+        narrative         message.text                     x18
+        reasoning         message.text                     x10
+        tool-output       tool.state.content.text          x4
+        tool-param        tool.state.input.command         x3
+        tool-param        tool.state.input.path            x2
+
+--- target messages produced after the import ---
+  messages   : 27
+  tool calls : {'read': 1, 'shell': 2}
+  references : 181 total  {'abs-source': 48, 'abs-target': 12, 'bare-file': 53, 'rel': 68}
+    abs-source (48):
+        narrative         message.text                     x27
+        reasoning         message.text                     x1
+        tool-output       tool.state.content.text          x10
+        tool-param        tool.state.input.command         x10
+    abs-target (12):
+        narrative         message.text                     x6
+        reasoning         message.text                     x2
+        tool-output       tool.state.content.text          x2
+        tool-output       tool.state.other                 x2
+    rel (68):
+        narrative         message.text                     x41
+        reasoning         message.text                     x13
+        tool-output       tool.state.content.text          x6
+        tool-output       tool.state.other                 x1
+        tool-param        tool.state.input.command         x6
+        tool-param        tool.state.input.path            x1
+    bare-file (53):
+        narrative         message.text                     x35
+        reasoning         message.text                     x10
+        tool-output       tool.state.content.text          x4
+        tool-param        tool.state.input.command         x4
+
+--- target info ---
+  messages   : 0
+  tool calls : {}
+  references : 2 total  {'abs-target': 1, 'rel-traversal': 1}
+    abs-target (1):
+        location          info.location.directory          x1
+    rel-traversal (1):
+        location          info.subpath                     x1
+
+per-occurrence rows written to /Users/c2j/orca/workspaces/EvoRemote/p0-deepen/experiments/p0/results/gap1d/path-inventory.tsv
+
+==============================================================================
+what import did to each reference class
+==============================================================================
+source messages                  : 19
+target messages                  : 46 (imported 19, new 27)
+source ids kept in target        : 19/19
+source message references surviving verbatim in the imported messages : 117/117
+source message references not found verbatim in the imported messages : 0
+source info references (compared field by field below) : 1
+target-side new message references (produced after the import) : 181
+info.location.directory         : /private/tmp/evoremote-p0/gap1d/src-a -> /tmp/evoremote-p0/gap1d/src-b (REWRITTEN)
+info.projectID                  : 2857eb03add45dda36fa9dca21b5010a3e587425 -> 7ba7a6cc51b10aff21d8cef3f080ea36250e349d (REPLACED)
+info.subpath                    : None -> ../../../../../tmp/evoremote-p0/gap1d/src-b
+
+==============================================================================
+resolution of every distinct source token (measured on the filesystem)
+==============================================================================
+class          token                                                abs  tgt  src  moved fields
+abs-source     /private/tmp/evoremote-p0/gap1d/src-a                no   na   na   na    info.location.directory
+abs-source     /private/tmp/evoremote-p0/gap1d/src-a/README.txt     no   na   na   na    message.text, tool.state.content.text
+abs-source     /private/tmp/evoremote-p0/gap1d/src-a/data/config.js no   na   na   na    message.text, tool.state.content.text
+abs-source     /private/tmp/evoremote-p0/gap1d/src-a/docs/spec.md   no   na   na   na    message.text, tool.state.content.text
+abs-source     /private/tmp/evoremote-p0/gap1d/src-a/src/handler.py no   na   na   na    message.text, tool.state.content.text
+bare-file      README.txt                                           na   no   no   yes   message.text, tool.state.content.text, tool.state.input.command, tool.state.input.path
+bare-file      handler.py                                           na   no   no   no    message.text
+bare-file      summary.txt                                          na   no   no   yes   message.text, tool.state.content.text, tool.state.input.command, tool.state.input.path
+rel            data/config.json                                     na   no   no   yes   message.text, tool.state.content.text, tool.state.input.command, tool.state.input.path
+rel            docs/spec.md                                         na   no   no   yes   message.text, tool.state.content.text, tool.state.input.command, tool.state.input.path
+rel            src/handler.py                                       na   no   no   yes   message.text, tool.state.content.text, tool.state.input.command, tool.state.input.path, tool.state.metadata.*
+
+==============================================================================
+tool-state tokens (param / embedded content / output), imported slice only
+==============================================================================
+distinct source tool-state tokens : 9
+missing or reduced after import   : 0

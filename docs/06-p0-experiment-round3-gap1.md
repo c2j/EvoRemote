@@ -168,3 +168,7 @@
 2. **陈旧服务污染取证（已修）**：第一次运行在持久性阶段崩溃，遗留了一个监听 45771 的服务；重跑时该端口仍被占用，而其存储目录已被重跑清空，导致 API 检查返回 `Storage couldn't be read or written`——这是 harness 缺陷，不是持久性结论。已停止该遗留进程（仅本实验自有进程），为两个脚本增加端口占用守卫与 EXIT trap，并由 `gap1c-api-persistence.sh`（无模型调用）重新取证，结果见上表。
 3. **计数口径修正**：T5 的自动计数最初按行统计（把整段回答压成一行后得到 1/1/1/0），已改为按出现次数统计并重算为 `REL-OK=0 REL-MISSING=3 ABS-OK=3 ABS-MISSING=0`；原始回答同时保留在 `results/gap1c/continuity-checks.txt`。
 4. **未验证项（与首轮相同）**：跨主机/容器中的非空模型 session 续接；未投递 inbox；目标端同 id session 冲突；`--sanitize` 对模型 session 的影响。
+
+## 第四轮（缺口 1 深度验证）
+
+见 `docs/07-p0-experiment-round4.md`：L1 消息保真 / L2 单轮事实复述 / L3 多轮依赖回答成立，**L4 工具与工作区状态连续性不成立**；路径引用 117/117 逐字保留、0 处改写，源工作区移走后全部失效；持久性四路成立（新增 SQLite schema 级校验）。`resume_session` 仍为 **false**。本轮同时修正了本文件「路径引用清单」的一处分类口径：`info.subpath`（`../../../../../tmp/...`）应记为 `rel-traversal`，第三轮分析器将其计入了 `abs-target`（只影响目标端分类，不影响"源引用 0 处被改写"的结论）。

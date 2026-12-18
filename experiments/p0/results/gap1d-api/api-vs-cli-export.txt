@@ -1,0 +1,4 @@
+api messages sha : 473768671dfd7fa384e19e5cfbcaa86a199cdc12
+cli messages sha : 473768671dfd7fa384e19e5cfbcaa86a199cdc12
+api info sha     : f46c8f1dafc1f5a937d069f30648d2fed4e9d011
+cli info sha     : f46c8f1dafc1f5a937d069f30648d2fed4e9d011

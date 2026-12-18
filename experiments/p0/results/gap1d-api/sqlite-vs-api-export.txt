@@ -1,0 +1,33 @@
+========================================================================
+route 4: sqlite schema-level message integrity
+db         : /tmp/evoremote-p0/gap1d/home-dst/.local/share/opencode/opencode.db
+export     : /Users/c2j/orca/workspaces/EvoRemote/p0-deepen/experiments/p0/results/gap1d-api/api-export.json
+session id : ses_d76cca200ffe9CSICBu2bq2XLN
+========================================================================
+session row          : present
+  project_id        : 7ba7a6cc51b10aff21d8cef3f080ea36250e349d
+  directory         : /tmp/evoremote-p0/gap1d/src-b
+  path              : ../../../../../tmp/evoremote-p0/gap1d/src-b
+  version           : 2.5.1
+  model             : {"id":"glm-5.3-flash","providerID":"zai-coding","variant":"default"}
+  agent             : None
+  title             : Scaffolding files with embedded keys
+  time_created      : 1797598174728
+export messages      : 46
+db message rows      : 46
+ids only in export   : 0 []
+ids only in db       : 0 []
+seq range            : 1..146 (unique=True, gaps=19; informational, seq is not required to be dense)
+part rows            : 22 across 11 message(s)
+orphan part rows     : 0
+part rows w/ foreign session_id : 0
+messages with non-contiguous ordinals : 0
+messages identical to export (canonical json) : 46/46
+messages with BOTH inline content and part rows : 0 []
+imported ids        : 19
+imported messages that also have part rows : 0
+new assistant messages without part rows   : 0
+imported messages with inline content      : 11/19
+db order == export order : yes
+
+VERDICT: PASS

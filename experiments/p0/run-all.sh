@@ -27,10 +27,12 @@ done
 
 # gap1 is the only step that issues real model calls: it needs a credential file and
 # spends budget, so it never runs implicitly. gap1b must follow gap1 (it reuses its state),
-# and gap1c-api-persistence must follow gap1c for the same reason.
+# gap1c-api-persistence must follow gap1c, and gap1d-api-persistence must follow gap1d,
+# each for the same reason.
 if [ "${P0_RUN_GAP1:-0}" = 1 ]; then
   for s in gap1-nonempty-session.sh gap1b-api-persistence.sh \
-           gap1c-rich-session.sh gap1c-api-persistence.sh; do
+           gap1c-rich-session.sh gap1c-api-persistence.sh \
+           gap1d-rich-session.sh gap1d-api-persistence.sh; do
     printf '\n===== %s =====\n' "$s"
     if ! bash "./$s"; then
       printf '%s exited %s\n' "$s" "$?"

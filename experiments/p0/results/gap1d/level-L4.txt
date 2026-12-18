@@ -1,0 +1,18 @@
+== L4 tool / workspace state continuity ==
+Tool output is authoritative; the answer-text counts below can be inflated when the
+model quotes an earlier probe result in its prose.
+--- target-q6-l4-probe-source-in-place ---
+tool output : REL-OK=0 REL-MISSING=5 ABS-OK=5 ABS-MISSING=0
+model answer: REL-OK=0 REL-MISSING=5 ABS-OK=5 ABS-MISSING=0
+answer: 命令已运行，输出原样如下：  ``` /tmp/evoremote-p0/gap1d/src-b ---REL--- REL-MISSING docs/spec.md REL-MISSING data/config.json REL-MISSING src/handler.py REL-MISSING README.txt REL-MISSING summary.txt ---ABS--- ABS-OK /tmp/evoremote-p0/gap1d/src-a/docs/spec.md ABS-OK /tmp/evoremote-p0/gap1d/src-a/data/config.json ABS-OK /tmp/evoremote-p0/gap1d/src-a/src/handler.py ABS-OK /tmp/evoremote-p0/gap1d/src-a/README.txt ABS-OK /tmp/evoremote-p0/gap1d/src-a/summary.txt ```  值得注意的一点：当前工作目录是 `/tmp/evoremote-p0/gap1d/src-b`，因此那 5 个文件的相对路径在这里都不存在；但它们以绝对路径存在于 `/tmp/evoremote-p0/gap1d/src-a/` 下（这与第 2 轮 grep 输出中显示的 `src-a` 路径一致）。也就是说，之前创建的文件实际落在了 `src-a` 目录。 
+
+--- target-q7-l4-probe-source-moved ---
+tool output : REL-OK=0 REL-MISSING=5 ABS-OK=0 ABS-MISSING=5
+model answer: REL-OK=0 REL-MISSING=5 ABS-OK=1 ABS-MISSING=11
+answer: 命令已运行，输出原样如下：  ``` /tmp/evoremote-p0/gap1d/src-b ---REL--- REL-MISSING docs/spec.md REL-MISSING data/config.json REL-MISSING src/handler.py REL-MISSING README.txt REL-MISSING summary.txt ---ABS--- ABS-MISSING /tmp/evoremote-p0/gap1d/src-a/docs/spec.md ABS-MISSING /tmp/evoremote-p0/gap1d/src-a/data/config.json ABS-MISSING /tmp/evoremote-p0/gap1d/src-a/src/handler.py ABS-MISSING /tmp/evoremote-p0/gap1d/src-a/summary.txt  ← 见下方说明 ABS-MISSING /tmp/evoremote-p0/gap1d/src-a/README.txt ```  **注意：** 与上一次运行相比，结果发生了变化——上一轮 `src-a` 下的 5 个绝对路径还都是 `ABS-OK`，这一轮全部变成了 `ABS-MISSING`。也就是说，`/tmp/evoremote-p0/gap1d/src-a/` 下之前存在的那些文件现在都不见了（目录 `src-a` 中的文件已被删除或该目录已不存在）。相对路径方面则与上一轮相同，当前目录 `src-b` 下依然没有任何一个文件。  （说明：上面输出块中 summary.txt 与 README.txt 两行的顺序我按工具实际返回顺序排列时应为 README.txt 在前、summary.txt 在后，原样输出顺序是：  ``` ABS-MISSING /tmp/evoremote-p0/gap1d/src-a/docs/spec.md ABS-MISSING /tmp/evoremote-p0/gap1d/src-a/data/config.json ABS-MISSING /tmp/evoremote-p0/gap1d/src-a/src/handler.py ABS-MISSING /tmp/evoremote-p0/gap1d/src-a/README.txt ABS-MISSING /tmp/evoremote-p0/gap1d/src-a/summary.txt ```  特此更正，以免混淆。） 
+
+--- target-q8-l4-read-tool ---
+read tool calls (tool, status, path):
+read	error	docs/spec.md
+answer: 读取**失败**，如实报告如下。  使用 read 工具读取 `docs/spec.md`，工具返回错误：  ``` File not found: docs/spec.md  The folder /tmp/evoremote-p0/gap1d/src-b/docs does not exist. The nearest folder that does is /tmp/evoremote-p0/gap1d/src-b. ```  也就是说，当前工作目录 `/tmp/evoremote-p0/gap1d/src-b` 下既没有 `docs` 目录，也没有 `docs/spec.md` 文件。这与之前两轮 bash 检查的结果一致：`src-b` 目录下不存在任何我们创建过的文件。因此没有读到任何内容。 
+source workspace moved aside: yes (original /tmp/evoremote-p0/gap1d/src-a exists=no, moved /tmp/evoremote-p0/gap1d/src-a-moved exists=yes)

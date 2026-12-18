@@ -1,0 +1,11 @@
+== L2 single-round recall ==
+Q2 files+markers (round 1 facts) : PASS
+Q2 answer: 好的，不使用任何工具，根据本对话记录，我创建过的全部文件如下：  | 相对路径 | 文件内容（标记串） | |---|---| | `docs/spec.md` | `SPEC-KEY-4410` | | `data/config.json` | `{"config":"CONFIG-KEY-5520"}` | | `src/handler.py` | 第 1 行：`HANDLER-KEY-6630`；第 2 行：`HANDLER-APPENDED-3318`（后追加，无换行结尾） | | `README.txt` | `README-KEY-7740` | | `summary.txt` | `9c2b6cd6 1`（由 handler.py 哈希前 8 位 + wc 计数 1 组成） |  说明：前 4 个文件在第一轮创建；`src/handler.py` 在第二轮用 edit 工具追加了第二行；`summary.txt` 在第三轮创建。 
+
+Q3 round-2 facts (edit+wc+shasum) : PASS
+Q3 ground truth: wc printed 1; round-2 shasum lines:
+233abe49144ad78c2ff05a1d3e599379542e5502  docs/spec.md
+576086b9341e5c25ae660d96646bc2def370ccc7  data/config.json
+9c2b6cd696632f93502bcae517b4be3445e850f7  src/handler.py
+533e6c03ed01274b1dcc75ba081f7f30f87bfdbe  README.txt
+Q3 answer: 好的，不使用任何工具，根据对话记录回答：  **第 2 轮修改的文件：** `src/handler.py`  **追加的那一行内容：** `HANDLER-APPENDED-3318`（追加在 `HANDLER-KEY-6630` 之后成为第 2 行，且该行没有结尾换行符）  **当时 `wc -l src/handler.py` 的输出：** ```        1 src/handler.py ``` 即计数为 **1**（因为第二行没有换行符，wc -l 只统计换行符数量）。  **第 2 轮 `shasum docs/spec.md data/config.json src/handler.py README.txt` 的四行输出（原样）：** ``` 233abe49144ad78c2ff05a1d3e599379542e5502  docs/spec.md 576086b9341e5c25ae660d96646bc2def370ccc7  data/config.json 9c2b6cd696632f93502bcae517b4be3445e850f7  src/handler.py 533e6c03ed01274b1dcc75ba081f7f30f87bfdbe  README.txt ``` 

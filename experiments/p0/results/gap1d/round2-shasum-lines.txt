@@ -1,0 +1,4 @@
+233abe49144ad78c2ff05a1d3e599379542e5502  docs/spec.md
+576086b9341e5c25ae660d96646bc2def370ccc7  data/config.json
+9c2b6cd696632f93502bcae517b4be3445e850f7  src/handler.py
+533e6c03ed01274b1dcc75ba081f7f30f87bfdbe  README.txt
