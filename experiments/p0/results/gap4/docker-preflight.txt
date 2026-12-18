@@ -1,0 +1,2 @@
+docker client: Docker version 29.9.2, build a82e528
+daemon: reachable (server 29.9.2)

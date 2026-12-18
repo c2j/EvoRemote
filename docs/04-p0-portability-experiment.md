@@ -31,3 +31,7 @@ P0 仍需在不伪造 Agent 状态的条件下完成：
 5. 验证停止源端写者、工具/子进程退出和未知外部效果处理。
 
 在以上证据完成前，OpenCode profile 的 `resume_session` 必须保持 false；EvoRemote 不启用跨主机迁移。可继续实现与 Agent 无关的包校验、控制面和测试基础，但不将其标记为端到端交接完成。
+
+## 第二轮记录
+
+第二轮（2026-12-18，分支 `c2j/p0-experiment`）在不做模型调用的前提下执行了缺口 2、3、4、5，缺口 1 仍阻塞。结论与证据见 `docs/05-p0-experiment-round2.md`，脚本见 `experiments/p0/`，产物见 `experiments/p0/results/`。本文件首轮的结论不变：`resume_session` 保持 false。

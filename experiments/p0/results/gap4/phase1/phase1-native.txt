@@ -1,0 +1,16 @@
+--- pty helper / native downloads present? ---
+/state/home/.cache/opencode/bin/opencode-pty/0.6.0-7a0f3fa51d79d068/opencode-pty
+--- data dir ---
+total 896
+drwxr-xr-x 8 root root    256 Dec 18 06:46 .
+drwxr-xr-x 3 root root     96 Dec 18 06:46 ..
+drwxr-xr-x 3 root root     96 Dec 18 06:46 log
+-rw------- 1 root root   4096 Dec 18 06:46 opencode.db
+-rw------- 1 root root  32768 Dec 18 06:46 opencode.db-shm
+-rw------- 1 root root 828152 Dec 18 06:46 opencode.db-wal
+drwxr-xr-x 2 root root     64 Dec 18 06:46 repos
+drwxr-xr-x 3 root root     96 Dec 18 06:46 shell
+--- shell output files ---
+/state/home/.local/share/opencode/shell/bf309ff466f7bcd6b1ca4751d16d42627dbac2ee/sh_287e6b3420017JycGAUu2mjXTr.out
+/state/home/.local/share/opencode/shell/bf309ff466f7bcd6b1ca4751d16d42627dbac2ee/sh_287e6af1b001n3AIwXQz8gYbqx.out
+/state/home/.local/share/opencode/shell/bf309ff466f7bcd6b1ca4751d16d42627dbac2ee/sh_287e6b12e001tnfHra2imzHr1I.out

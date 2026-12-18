@@ -1,0 +1,6 @@
+# runtime downloads / native dependency fetches observed in the isolated run
+# bin directories
+total 0
+drwxr-xr-x@ 3 c2j  wheel  96 Dec 18 14:17 .
+drwxr-xr-x@ 3 c2j  wheel  96 Dec 18 14:17 ..
+drwx------@ 3 c2j  wheel  96 Dec 18 14:17 opencode-pty

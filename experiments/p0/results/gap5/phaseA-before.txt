@@ -1,0 +1,2 @@
+lines_before_remove=9
+writer_command=/bin/bash -c for i in $(seq 1 1200); do echo $i >> graceful.txt; sleep 0.25; done

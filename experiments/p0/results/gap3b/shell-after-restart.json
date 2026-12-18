@@ -1,0 +1,1 @@
+{"id":"msg_287e6c402002XFaVR05SwmRj5C","metadata":{"background":true},"time":{"created":1797576377346,"completed":1797576377349},"type":"shell","shellID":"sh_287e6c3bf002zg5iD6KFZSQIeb","command":"echo \"after_restart=${P0_FAKE_SESSION_SECRET:-<unset>}\"","status":"exited","exit":0,"output":{"output":"after_restart=<unset>\n","cursor":22,"size":22,"truncated":false}}

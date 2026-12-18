@@ -1,0 +1,1 @@
+{"id":"msg_287e0cdc1002U6Z12gmDaKnrbR","metadata":{"background":true},"time":{"created":1797575986625,"completed":1797575986628},"type":"shell","shellID":"sh_287e0cdbf001WhRqjE38Q21FqE","command":"cat /tmp/evoremote-p0/gap2/src-a/a.txt","status":"exited","exit":0,"output":{"output":"alpha-content\n","cursor":14,"size":14,"truncated":false}}

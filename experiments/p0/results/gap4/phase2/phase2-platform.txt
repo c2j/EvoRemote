@@ -1,0 +1,34 @@
+=== gap4 container phase 2 ===
+--- identity / platform ---
+uid=0(root) gid=0(root) groups=0(root)
+Linux abdcc795607c 7.0.14-linuxkit #1 SMP PREEMPT Fri Oct 30 13:45:20 UTC 2026 aarch64 GNU/Linux
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+VERSION="12 (bookworm)"
+--- opencode binary ---
+-rwxr-xr-x 1 root root 267832312 Dec 18 06:46 /state/bin/opencode
+elf header (first 20 bytes):  7f 45 4c 46 02 01 01 00 00 00 00 00 00 00 00 00
+ 02 00 b7 00
+--- ldd ---
+	linux-vdso.so.1 (0x0000ffffa24dc000)
+	libc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000ffffa22f0000)
+	/lib/ld-linux-aarch64.so.1 (0x0000ffffa24a0000)
+	libpthread.so.0 => /lib/aarch64-linux-gnu/libpthread.so.0 (0x0000ffffa22c0000)
+	libdl.so.2 => /lib/aarch64-linux-gnu/libdl.so.2 (0x0000ffffa2290000)
+	libm.so.6 => /lib/aarch64-linux-gnu/libm.so.6 (0x0000ffffa21e0000)
+--- version ---
+opencode v2.5.1
+--- unprivileged execution check (uid 1000) ---
+opencode v2.5.1
+--- environment ---
+HOME=/state/home
+PATH=/state/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+--- workspace ---
+total 8
+drwxrwxrwx 3 root root   96 Dec 18 06:45 .
+drwxr-xr-x 1 root root 4096 Dec 18 06:46 ..
+-rw-r--r-- 1 root root   14 Dec 18 06:45 a.txt
+--- source directory present in container? ---
+source dir ABSENT: /tmp/evoremote-p0/gap4/src-a
+--- export payload shapes ---
+wrapped   : {"data":{"info":{"id":"ses_d7819c4b8ffewwp5MEv9sKZhkj","projectID":"7cf8b406c7785359c19ab8727fd31d8497ecfbcc","cost":0,"
+unwrapped : {  "info": {    "id": "ses_d7819c4b8ffewwp5MEv9sKZhkj",    "projectID": "7cf8b406c7785359c19ab8727fd31d8497ecfbcc", 

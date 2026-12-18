@@ -1,0 +1,2 @@
+--- shell: pwd (does execution follow the imported location?) ---
+shell-pwd-exit=0

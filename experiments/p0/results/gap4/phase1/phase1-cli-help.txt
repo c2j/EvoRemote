@@ -1,0 +1,26 @@
+--- opencode session import --help ---
+DESCRIPTION
+  Import session data from a JSON file or URL
+
+USAGE
+  opencode session import [flags] <file>
+
+ARGUMENTS
+  file string    JSON file or URL to import
+
+FLAGS
+  --directory string    Directory in which to import the session
+
+--- opencode session export --help ---
+DESCRIPTION
+  Export session data as JSON
+
+USAGE
+  opencode session export [flags] [<session>]
+
+ARGUMENTS
+  session string    Session ID to export (optional)
+
+FLAGS
+  --sanitize    Redact sensitive transcript and file data
+

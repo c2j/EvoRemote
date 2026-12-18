@@ -1,0 +1,68 @@
+{
+  "info": {
+    "id": "ses_d7819c4b8ffewwp5MEv9sKZhkj",
+    "projectID": "7cf8b406c7785359c19ab8727fd31d8497ecfbcc",
+    "cost": 0,
+    "tokens": {
+      "input": 0,
+      "output": 0,
+      "reasoning": 0,
+      "cache": {
+        "read": 0,
+        "write": 0
+      }
+    },
+    "time": {
+      "created": 1797576342346,
+      "updated": 1797576342722
+    },
+    "title": "gap4-source",
+    "location": {
+      "directory": "/private/tmp/evoremote-p0/gap4/src-a"
+    }
+  },
+  "messages": [
+    {
+      "id": "msg_287e63c890026PvCP6uWfbmJu2",
+      "metadata": {
+        "background": true
+      },
+      "time": {
+        "created": 1797576342665,
+        "completed": 1797576342667
+      },
+      "type": "shell",
+      "shellID": "sh_287e63c46002b2CTAllHWaJo75",
+      "command": "pwd",
+      "status": "exited",
+      "exit": 0,
+      "output": {
+        "output": "/tmp/evoremote-p0/gap4/src-a\n",
+        "cursor": 29,
+        "size": 29,
+        "truncated": false
+      }
+    },
+    {
+      "id": "msg_287e63cbe002BQAjJiVcowfsAv",
+      "metadata": {
+        "background": true
+      },
+      "time": {
+        "created": 1797576342718,
+        "completed": 1797576342721
+      },
+      "type": "shell",
+      "shellID": "sh_287e63cbc0014rYPLtc5FwhRPh",
+      "command": "cat /tmp/evoremote-p0/gap4/src-a/a.txt",
+      "status": "exited",
+      "exit": 0,
+      "output": {
+        "output": "alpha-content\n",
+        "cursor": 14,
+        "size": 14,
+        "truncated": false
+      }
+    }
+  ]
+}

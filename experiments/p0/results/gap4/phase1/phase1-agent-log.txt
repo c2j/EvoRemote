@@ -1,0 +1,61 @@
+--- agent log (last 60 lines) ---
+timestamp=2026-12-18T06:46:12.500Z level=INFO run=31644e8b message="watcher started" path=/state/home/.config/opencode/skill type=file backend=node ignores=0 role=server
+timestamp=2026-12-18T06:46:12.500Z level=INFO run=31644e8b message="watcher subscribe" path=/state/home/.config/opencode/skills type=file ignores=0
+timestamp=2026-12-18T06:46:12.500Z level=INFO run=31644e8b message="watcher started" path=/state/home/.config/opencode/skills type=file backend=node ignores=0 role=server
+timestamp=2026-12-18T06:46:12.508Z level=INFO run=31644e8b message=event event.id=evt_287e6b11c001vzu6yE1hCbYwSE event.created=1797576372508 event.type=provider.updated event.location.directory=/workspace event.location.workspaceID=undefined event.data={} http.span=201 role=server
+timestamp=2026-12-18T06:46:12.509Z level=INFO run=31644e8b message=event event.id=evt_287e6b11d001jmm79Ayo6JVqse event.created=1797576372509 event.type=model.updated event.location.directory=/workspace event.location.workspaceID=undefined event.data={} http.span=202 role=server
+timestamp=2026-12-18T06:46:12.511Z level=INFO run=31644e8b message=event event.id=evt_287e6b11f001gQcw0tgwDUPKXB event.created=1797576372511 event.type=agent.updated event.location.directory=/workspace event.location.workspaceID=undefined event.data={} http.span=204 role=server
+timestamp=2026-12-18T06:46:12.511Z level=INFO run=31644e8b message=event event.id=evt_287e6b11f002554hVvZqEEiy9r event.created=1797576372511 event.type=command.updated event.location.directory=/workspace event.location.workspaceID=undefined event.data={} http.span=204 role=server
+timestamp=2026-12-18T06:46:12.602Z level=INFO run=31644e8b message="shutdown started" signal=SIGTERM role=cli
+timestamp=2026-12-18T06:46:12.602Z level=INFO run=31644e8b message="watcher stopped" path=/state/home/.config/opencode/skill type=file role=server
+timestamp=2026-12-18T06:46:12.602Z level=INFO run=31644e8b message="watcher stopped" path=/state/home/.config/opencode/skills type=file role=server
+timestamp=2026-12-18T06:46:12.603Z level=INFO run=31644e8b message="watcher stopped" path=/workspace/CLAUDE.md type=file role=server
+timestamp=2026-12-18T06:46:12.604Z level=INFO run=31644e8b message="watcher stopped" path=/workspace/AGENTS.md type=file role=server
+timestamp=2026-12-18T06:46:12.604Z level=INFO run=31644e8b message="watcher stopped" path=/state/home/.config/opencode/AGENTS.md type=file role=server
+timestamp=2026-12-18T06:46:12.616Z level=INFO run=31644e8b message="watcher stopped" path=/etc type=entries http.span=309 role=server
+timestamp=2026-12-18T06:46:12.616Z level=INFO run=31644e8b message="watcher stopped" path=/ type=entries http.span=309 role=server
+timestamp=2026-12-18T06:46:12.616Z level=INFO run=31644e8b message="watcher stopped" path=/workspace type=entries http.span=309 role=server
+timestamp=2026-12-18T06:46:12.616Z level=INFO run=31644e8b message="watcher stopped" path=/state/home type=entries http.span=309 role=server
+timestamp=2026-12-18T06:46:12.617Z level=INFO run=31644e8b message="watcher stopped" path=/state/home/.config/opencode type=directory http.span=310 role=server
+timestamp=2026-12-18T06:46:12.691Z level=INFO run=339f47cd message="cli starting" version=2.5.1 channel=latest local=false args="[\"api\",\"--standalone\",\"POST\",\"/api/session/ses_d7819c4b8ffewwp5MEv9sKZhkj/shell\",\"--data\",\"{\\\"command\\\":\\\"cat /tmp/evoremote-p0/gap4/src-a/a.txt\\\"}\"]" role=cli
+timestamp=2026-12-18T06:46:12.747Z level=INFO run=bc7319e2 message="cli starting" version=2.5.1 channel=latest local=false args="[\"serve\",\"--stdio\",\"--port\",\"0\"]" role=cli
+timestamp=2026-12-18T06:46:12.867Z level=INFO run=bc7319e2 message="watcher subscribe" path=/state/home/.config/opencode type=directory ignores=6 http.span=22 role=server
+timestamp=2026-12-18T06:46:12.869Z level=INFO run=bc7319e2 message="watcher subscribe" path=/etc type=entries ignores=0 http.span=24 role=server
+timestamp=2026-12-18T06:46:12.869Z level=INFO run=bc7319e2 message="watcher started" path=/etc type=entries backend=node ignores=0 http.span=24 role=server
+timestamp=2026-12-18T06:46:12.869Z level=INFO run=bc7319e2 message="watcher subscribe" path=/ type=entries ignores=0 http.span=24 role=server
+timestamp=2026-12-18T06:46:12.869Z level=INFO run=bc7319e2 message="watcher started" path=/ type=entries backend=node ignores=0 http.span=24 role=server
+timestamp=2026-12-18T06:46:12.869Z level=INFO run=bc7319e2 message="watcher subscribe" path=/workspace type=entries ignores=0 http.span=24 role=server
+timestamp=2026-12-18T06:46:12.869Z level=INFO run=bc7319e2 message="watcher started" path=/workspace type=entries backend=node ignores=0 http.span=24 role=server
+timestamp=2026-12-18T06:46:12.869Z level=INFO run=bc7319e2 message="watcher subscribe" path=/state/home type=entries ignores=0 http.span=24 role=server
+timestamp=2026-12-18T06:46:12.869Z level=INFO run=bc7319e2 message="watcher started" path=/state/home type=entries backend=node ignores=0 http.span=24 role=server
+timestamp=2026-12-18T06:46:12.878Z level=INFO run=bc7319e2 message="watcher started" path=/state/home/.config/opencode type=directory backend=inotify ignores=6 http.span=33 role=server
+timestamp=2026-12-18T06:46:12.881Z level=INFO run=bc7319e2 message="location services booted" directory=/workspace workspaceID=undefined durationMs=20 http.span=36 role=server
+timestamp=2026-12-18T06:46:13.010Z level=INFO run=bc7319e2 message="watcher subscribe" path=/state/home/.config/opencode/AGENTS.md type=file ignores=0
+timestamp=2026-12-18T06:46:13.011Z level=INFO run=bc7319e2 message="watcher started" path=/state/home/.config/opencode/AGENTS.md type=file backend=node ignores=0 role=server
+timestamp=2026-12-18T06:46:13.011Z level=INFO run=bc7319e2 message="watcher subscribe" path=/state/home/.claude/CLAUDE.md type=file ignores=0
+timestamp=2026-12-18T06:46:13.011Z level=INFO run=bc7319e2 message="watcher subscribe" path=/workspace/AGENTS.md type=file ignores=0
+timestamp=2026-12-18T06:46:13.011Z level=INFO run=bc7319e2 message="watcher started" path=/workspace/AGENTS.md type=file backend=node ignores=0 role=server
+timestamp=2026-12-18T06:46:13.011Z level=INFO run=bc7319e2 message="watcher subscribe" path=/workspace/CLAUDE.md type=file ignores=0
+timestamp=2026-12-18T06:46:13.011Z level=INFO run=bc7319e2 message="watcher started" path=/workspace/CLAUDE.md type=file backend=node ignores=0 role=server
+timestamp=2026-12-18T06:46:13.017Z level=INFO run=bc7319e2 message="watcher subscribe" path=/state/home/.config/opencode/skill type=file ignores=0
+timestamp=2026-12-18T06:46:13.017Z level=INFO run=bc7319e2 message="watcher started" path=/state/home/.config/opencode/skill type=file backend=node ignores=0 role=server
+timestamp=2026-12-18T06:46:13.018Z level=INFO run=bc7319e2 message="watcher subscribe" path=/state/home/.config/opencode/skills type=file ignores=0
+timestamp=2026-12-18T06:46:13.018Z level=INFO run=bc7319e2 message="watcher started" path=/state/home/.config/opencode/skills type=file backend=node ignores=0 role=server
+timestamp=2026-12-18T06:46:13.025Z level=INFO run=bc7319e2 message=event event.id=evt_287e6b321001n3nqxxv0xvdz4y event.created=1797576373025 event.type=provider.updated event.location.directory=/workspace event.location.workspaceID=undefined event.data={} http.span=180 role=server
+timestamp=2026-12-18T06:46:13.026Z level=INFO run=bc7319e2 message=event event.id=evt_287e6b322001fB1uN0kR3pJKmM event.created=1797576373026 event.type=model.updated event.location.directory=/workspace event.location.workspaceID=undefined event.data={} http.span=181 role=server
+timestamp=2026-12-18T06:46:13.028Z level=INFO run=bc7319e2 message=event event.id=evt_287e6b324001y05QVQqxmct8Dw event.created=1797576373028 event.type=agent.updated event.location.directory=/workspace event.location.workspaceID=undefined event.data={} http.span=183 role=server
+timestamp=2026-12-18T06:46:13.028Z level=INFO run=bc7319e2 message=event event.id=evt_287e6b324002LQer2vYIfXAKHY event.created=1797576373028 event.type=command.updated event.location.directory=/workspace event.location.workspaceID=undefined event.data={} http.span=183 role=server
+timestamp=2026-12-18T06:46:13.140Z level=INFO run=bc7319e2 message="shutdown started" signal=SIGTERM role=cli
+timestamp=2026-12-18T06:46:13.140Z level=INFO run=bc7319e2 message="watcher stopped" path=/state/home/.config/opencode/skill type=file role=server
+timestamp=2026-12-18T06:46:13.140Z level=INFO run=bc7319e2 message="watcher stopped" path=/state/home/.config/opencode/skills type=file role=server
+timestamp=2026-12-18T06:46:13.141Z level=INFO run=bc7319e2 message="watcher stopped" path=/workspace/CLAUDE.md type=file role=server
+timestamp=2026-12-18T06:46:13.141Z level=INFO run=bc7319e2 message="watcher stopped" path=/workspace/AGENTS.md type=file role=server
+timestamp=2026-12-18T06:46:13.141Z level=INFO run=bc7319e2 message="watcher stopped" path=/state/home/.config/opencode/AGENTS.md type=file role=server
+timestamp=2026-12-18T06:46:13.145Z level=INFO run=bc7319e2 message="watcher stopped" path=/etc type=entries http.span=300 role=server
+timestamp=2026-12-18T06:46:13.145Z level=INFO run=bc7319e2 message="watcher stopped" path=/ type=entries http.span=300 role=server
+timestamp=2026-12-18T06:46:13.145Z level=INFO run=bc7319e2 message="watcher stopped" path=/workspace type=entries http.span=300 role=server
+timestamp=2026-12-18T06:46:13.145Z level=INFO run=bc7319e2 message="watcher stopped" path=/state/home type=entries http.span=300 role=server
+timestamp=2026-12-18T06:46:13.146Z level=INFO run=bc7319e2 message="watcher stopped" path=/state/home/.config/opencode type=directory http.span=301 role=server
+timestamp=2026-12-18T06:46:13.215Z level=INFO run=0fe308c3 message="cli starting" version=2.5.1 channel=latest local=false args="[\"api\",\"--standalone\",\"GET\",\"/api/session/ses_d7819c4b8ffewwp5MEv9sKZhkj/message\"]" role=cli
+timestamp=2026-12-18T06:46:13.268Z level=INFO run=87d1c9e8 message="cli starting" version=2.5.1 channel=latest local=false args="[\"serve\",\"--stdio\",\"--port\",\"0\"]" role=cli
+timestamp=2026-12-18T06:46:13.357Z level=INFO run=87d1c9e8 message="shutdown started" signal=SIGTERM role=cli

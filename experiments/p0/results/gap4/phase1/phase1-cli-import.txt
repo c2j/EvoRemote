@@ -1,0 +1,12 @@
+--- attempt 1: CLI import of the raw HTTP export body (wrapped in {"data": ...}) ---
+Error: Failed to import session: Bad Request
+    at <anonymous> (/$bunfs/root/chunk-kw6p8szb.js:2:2418)
+    at cli.session.import (/$bunfs/root/chunk-ac3nydq3.js:7:24446)
+    at cli.session.import (definition) (/$bunfs/root/chunk-kw6p8szb.js:2:1538)
+cli-import-wrapped-exit=1
+--- attempt 2: CLI import of the unwrapped export body ---
+Imported session: ses_d7819c4b8ffewwp5MEv9sKZhkj
+cli-import-unwrapped-exit=0
+--- opencode session list (service) ---
+ses_d7819c4b8ffewwp5MEv9sKZhkj	gap4-source	12/18/2026, 6:46:10 AM
+cli-list-exit=0

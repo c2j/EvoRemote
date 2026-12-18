@@ -1,0 +1,10 @@
+# state file sizes
+total 1552
+drwxr-xr-x@ 8 c2j  wheel     256 Dec 18 14:17 .
+drwxr-xr-x@ 3 c2j  wheel      96 Dec 18 14:17 ..
+drwxr-xr-x@ 3 c2j  wheel      96 Dec 18 14:17 log
+-rw-------@ 1 c2j  wheel    4096 Dec 18 14:17 opencode.db
+-rw-------@ 1 c2j  wheel   32768 Dec 18 14:17 opencode.db-shm
+-rw-------@ 1 c2j  wheel  741632 Dec 18 14:17 opencode.db-wal
+drwxr-xr-x@ 2 c2j  wheel      64 Dec 18 14:17 repos
+drwxr-xr-x@ 3 c2j  wheel      96 Dec 18 14:17 shell
