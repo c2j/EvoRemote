@@ -340,9 +340,11 @@ mars-test)
     TMPDIR=\$HOME/workspace/CODE/EvoRemote/.p0-r7/tmp \
     CARGO_TARGET_DIR=\$HOME/workspace/CODE/EvoRemote/target \
     PATH=\$HOME/.cargo/bin:\$PATH \
-    cargo test --workspace 2>&1 | tail -30; \
-    echo EXIT=\${PIPESTATUS[0]}" >"$OUT/mars-full-test.txt" 2>&1
-  tail -8 "$OUT/mars-full-test.txt"
+    cargo test --workspace > .p0-r7/tmp/mars-full-test.log 2>&1; \
+    rc=\$?; \
+    grep -E '^     Running|^   Doc-tests|^test result:' .p0-r7/tmp/mars-full-test.log; \
+    echo EXIT=\$rc" >"$OUT/mars-full-test.txt" 2>&1
+  tail -12 "$OUT/mars-full-test.txt"
   ;;
 
 *)
