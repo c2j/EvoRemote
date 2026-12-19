@@ -1,0 +1,1 @@
+NOTE: source-side lines rebuilt mechanically from run JSONs after the Mars scp pull overwrote the originals; steps recomputed with jq from source-roundN.json; rc=0 matches the run log (all four rounds rc=0). Mars-side lines are the untouched originals (llm-runs-mars.txt).

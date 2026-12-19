@@ -1,0 +1,13 @@
+2026年 12月 19日 星期六 03:15:19 UTC
+Linux Mars 6.8.0-149-generic #149~22.04.1-Ubuntu SMP PREEMPT_DYNAMIC Wed Oct 28 20:58:45 UTC  x86_64 x86_64 x86_64 GNU/Linux
+PRETTY_NAME="Ubuntu 22.04.5 LTS"
+NAME="Ubuntu"
+kernel=6.8.0-149-generic
+git_head=620ebae8c05013780bc8c58d72f400c948d2d7b3
+620ebae Merge pull request #6 from c2j/c2j/evoremote-p0-container
+cargo 1.97.1 (c980f4866 2026-06-30)
+rustc 1.97.1 (8bab26f4f 2026-07-14)
+nproc=12
+/      /dev/nvme0n1p2 ext4   rw,relatime,errors=remount-ro
+/      /dev/nvme0n1p2 ext4   rw,relatime,errors=remount-ro
+librs_sha256_before=3727d58ee243b4dc458805a185b380d5e3de0da7468034edfdd947182e7c90da

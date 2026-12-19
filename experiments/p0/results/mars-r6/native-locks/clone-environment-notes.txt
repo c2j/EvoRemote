@@ -1,0 +1,24 @@
+Supplementary environment facts for docs/10 section 1 (review 7-r1 item 5).
+
+Sourcing note (honest): the original clone-time output was not archived verbatim as a
+file during the round; the values below are transcribed from the round-6 execution session
+transcript (timestamps 2026-12-19 03:08-03:15 UTC). A fresh re-capture on Mars was attempted
+during this fix round (2026-12-19 ~04:15 UTC) but the host was unreachable at that moment
+("No route to host"), so this file is a transcript-based supplement, not a new measurement.
+
+1. git version on Mars: `git version 2.34.1` (printed by the round-6 setup probe
+   `git --version` over BatchMode SSH; matches docs/10 section 1).
+
+2. Clone retry: the first `git clone --depth 1 https://github.com/c2j/EvoRemote.git`
+   attempt failed with
+   `error: RPC 失败。curl 16 Error in the HTTP2 framing layer`
+   `fatal: 在引用列表之后应该有一个 flush 包`
+   (HTTP/2 framing layer error). The immediate retry
+   `git -c http.version=HTTP/1.1 clone --depth 1 https://github.com/c2j/EvoRemote.git`
+   succeeded on the first attempt and produced HEAD `620ebae8c05013780bc8c58d72f400c948d2d7b3`
+   (a shallow clone). Per-invocation `-c http.version=HTTP/1.1` only; no global git
+   configuration was modified during the round.
+
+3. These two facts therefore remain narrative-level in the archive; the PR#6-equivalent
+   `environment.txt` for the lock rerun (captured on Mars during the round) does contain
+   the kernel/rustc/cargo/git-head facts but not `git --version` or the clone failure.

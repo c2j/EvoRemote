@@ -1,0 +1,10 @@
+round_1_exit=0
+round_2_exit=0
+round_3_exit=0
+round_4_exit=0
+round_5_exit=0
+round_6_exit=0
+round_7_exit=0
+round_8_exit=0
+round_9_exit=0
+round_10_exit=0

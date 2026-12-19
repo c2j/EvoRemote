@@ -1,0 +1,6 @@
+[03:19:38] mars-r6-source: source-round1 rc=0 steps=3 cumulative_runs=1/12
+[03:19:38] mars-r6-source: source session ses_d73b030d7ffezfcbbZCeWa5z8o
+[03:19:50] mars-r6-source: source-round2 rc=0 steps=3 cumulative_runs=2/12
+[03:19:57] mars-r6-source: source-round3 rc=0 steps=3 cumulative_runs=3/12
+[03:20:07] mars-r6-source: source-round4 rc=0 steps=1 cumulative_runs=4/12
+[03:20:08] mars-r6-source: done, runs used 4/12

@@ -1,0 +1,5 @@
+level  question(s)                                   verdict
+L1     mechanical fidelity + first-instruction probe  ESTABLISHED
+L2     Q2 round-1 facts=PASS, Q3 round-2 facts=PASS                ESTABLISHED
+L3     Q4 summary chain=PASS, Q5 control+chain=PASS               ESTABLISHED
+L4     cross-host (no move step): rel_ok=0 abs_ok=0 read=error     NOT ESTABLISHED
