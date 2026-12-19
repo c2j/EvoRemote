@@ -1,0 +1,18 @@
+base=/hostbind/fsprobe
+fstype=UNKNOWN (0x6a656a63)
+fs_bsize=1048576 fs_namemax=255
+dev=50 ino=33371 hardlink_ok=True nlink=1
+inode_before=33372 inode_new_while_fd_open=33373 inode_reused_while_fd_open=no
+inode_new_after_close=33374 inode_reused_after_close=no
+mtime_ns_samples=[1797634169788732115, 1797634169796160222, 1797634169801203126, 1797634169805118075, 1797634169810234646]
+mtime_ns_deltas=[7428107, 5042904, 3914949, 5116571]
+mtime_distinct_within_5ms=yes
+case_insensitive=yes
+flock_second_errno=11 expected_EWOULDBLOCK=11
+flock_works=True
+flock_is_per_inode_new_path_locks=True
+flock_xproc_holder_created=acquired
+flock_xproc_precreated=blocked:11
+rename_overwrite_ok=True
+chmod_0600_mode=0o600
+dir_fsync_ok=True

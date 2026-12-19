@@ -1,0 +1,6 @@
+image=evoremote-rust:bookworm
+id=sha256:caace265752c68baf9e4f981cc5ac9c62134d566b26733ef338ab7d494d54779 arch=arm64 os=linux created=2026-12-18T22:31:38.058966676Z
+rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+VERSION_ID="12"

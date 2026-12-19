@@ -1,0 +1,3 @@
+TMPDIR=/hostbind/tmp
+tmpdir_fstype=UNKNOWN (0x6a656a63)
+remaining_fixture_dirs=27

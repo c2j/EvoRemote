@@ -1,0 +1,62 @@
+--- host cargo test --workspace ---
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.07s
+     Running unittests src/lib.rs (target/debug/build/evoremote-controller/10a48f53f1d2fd70/out/evoremote_controller-10a48f53f1d2fd70)
+
+running 23 tests
+test tests::flock_record_without_a_holder_is_replaced_without_a_pid_probe ... ok
+test tests::lock_is_released_when_the_holder_is_killed ... ok
+test tests::an_external_lock_replacement_is_detected_like_a_deletion ... ok
+test tests::a_lost_lock_stays_lost_even_when_the_original_inode_returns ... ok
+test tests::owner_lock_holder_helper ... ignored, spawned by lock_is_released_when_the_holder_is_killed
+test tests::concurrent_second_instance_gets_conflict_and_confirmed_writes_survive ... ok
+test tests::external_lock_deletion_stops_the_stale_holder_and_keeps_the_new_owners_writes ... ok
+test tests::failed_persist_leaves_memory_and_disk_unchanged ... ok
+test tests::audit_log_is_capped_and_sequence_stays_monotonic ... ok
+test tests::idempotent_replay_precedes_gate_and_fingerprint_is_internal ... ok
+test tests::migration_ids_are_tenant_scoped_without_existence_oracle ... ok
+test tests::stale_lock_is_taken_over_but_live_or_unreadable_locks_are_not ... ok
+test tests::commit_abort_and_generic_transition_share_one_table ... ok
+test tests::one_active_migration_per_execution_and_records_expire ... ok
+test tests::escalations_resolve_without_handing_back_a_released_source ... ok
+test tests::portability_gate_uses_controller_profiles_and_load_session_alone_is_insufficient ... ok
+test tests::stale_state_version_is_rejected_without_side_effects ... ok
+test tests::rejected_creates_are_audited ... ok
+test tests::temp_writes_stay_in_private_scratch_and_files_are_owner_only ... ok
+test tests::rejected_transitions_are_audited_durably_and_per_tenant ... ok
+test tests::state_survives_reopen_and_rejects_tampered_files ... ok
+test tests::validator_rejects_inconsistent_review_origin_and_audit_order ... ok
+test tests::probe13_concurrent_acquire_never_yields_two_live_owners ... ok
+
+test result: ok. 22 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 5.94s
+
+     Running unittests src/lib.rs (target/debug/build/evoremote-protocol/3a5c137371004767/out/evoremote_protocol-3a5c137371004767)
+
+running 10 tests
+test tests::review_origin_is_tracked_across_escalations ... ok
+test tests::released_source_is_never_aborted_on_any_path ... ok
+test tests::every_reachable_non_terminal_state_has_an_exit ... ok
+test tests::transition_table_is_exhaustively_pinned ... ok
+test tests::digest_validation_rejects_tags_case_and_placeholders ... ok
+test tests::ids_reject_empty_oversized_and_unsafe_values ... ok
+test tests::handoff_body_rejects_evidence_tenant_and_unknown_fields ... ok
+test tests::wire_request_round_trips_with_state_version_and_idempotency_fields ... ok
+test tests::control_request_rejects_tenant_injection_bad_version_and_empty_ids ... ok
+test tests::event_envelope_round_trips_and_rejects_unknown_fields_and_versions ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+   Doc-tests evoremote_controller
+
+running 2 tests
+test crates/evoremote-controller/src/lib.rs - Controller (line 351) - compile fail ... ok
+test crates/evoremote-controller/src/lib.rs - Controller (line 356) - compile fail ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+
+   Doc-tests evoremote_protocol
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+host_cargo_test_workspace_exit=0

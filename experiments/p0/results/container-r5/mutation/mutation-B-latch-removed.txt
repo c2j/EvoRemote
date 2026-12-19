@@ -1,0 +1,103 @@
+--- mutation B: needs-review latch removed (detection kept) ---
+mutated_lib_sha256=390b4ea4b5d677e0e41ba9916e74a1421da2aed87265c34f759d5271a672f2d1
+   Compiling evoremote-controller v0.1.0 (/work/src/crates/evoremote-controller)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.36s
+     Running unittests src/lib.rs (/work/target/debug/build/evoremote-controller/c9937e6887348caa/out/evoremote_controller-c9937e6887348caa)
+
+running 3 tests
+test tests::external_lock_deletion_stops_the_stale_holder_and_keeps_the_new_owners_writes ... FAILED
+test tests::an_external_lock_replacement_is_detected_like_a_deletion ... FAILED
+test tests::a_lost_lock_stays_lost_even_when_the_original_inode_returns ... FAILED
+
+failures:
+
+---- tests::external_lock_deletion_stops_the_stale_holder_and_keeps_the_new_owners_writes stdout ----
+
+thread 'tests::external_lock_deletion_stops_the_stale_holder_and_keeps_the_new_owners_writes' (1456) panicked at crates/evoremote-controller/src/lib.rs:1979:9:
+assertion failed: stale.needs_review()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::an_external_lock_replacement_is_detected_like_a_deletion stdout ----
+
+thread 'tests::an_external_lock_replacement_is_detected_like_a_deletion' (1455) panicked at crates/evoremote-controller/src/lib.rs:2056:9:
+assertion failed: stale.needs_review()
+
+---- tests::a_lost_lock_stays_lost_even_when_the_original_inode_returns stdout ----
+
+thread 'tests::a_lost_lock_stays_lost_even_when_the_original_inode_returns' (1454) panicked at crates/evoremote-controller/src/lib.rs:2091:9:
+assertion failed: matches!(stale.transition(&principal("tenant_a"), &confirmed.migration_id,
+    confirmed.state_version, Quiescing, "stale retry"),
+    Err(ControllerError::OwnerLockReplaced))
+
+
+failures:
+    tests::a_lost_lock_stays_lost_even_when_the_original_inode_returns
+    tests::an_external_lock_replacement_is_detected_like_a_deletion
+    tests::external_lock_deletion_stops_the_stale_holder_and_keeps_the_new_owners_writes
+
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.03s
+
+error: test failed, to rerun pass `-p evoremote-controller --lib`
+mutationB_targeted_exit=101
+   Compiling evoremote-controller v0.1.0 (/work/src/crates/evoremote-controller)
+warning: unused imports: `MigrationId` and `TenantId`
+  --> crates/evoremote-controller/tests/i2probes.rs:9:80
+   |
+ 9 |     AuthenticatedPrincipal, CreateHandoffBody, ExecutionOwner, IdempotencyKey, MigrationId,
+   |                                                                                ^^^^^^^^^^^
+10 |     MigrationPhase, OwnerKind, PortabilityGate, TenantId, UserId,
+   |                                                 ^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable `a_writes` is assigned to, but never used
+   --> crates/evoremote-controller/tests/i2probes.rs:327:13
+    |
+327 |         let mut a_writes = 0u64;
+    |             ^^^^^^^^^^^^
+    |
+    = note: consider using `_a_writes` instead
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `a_writes` is never read
+   --> crates/evoremote-controller/tests/i2probes.rs:340:21
+    |
+340 |                     a_writes += 1;
+    |                     ^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+350 |                     a_writes += 1;
+    |                     ------------- `a_writes` is overwritten here before the previous value is read
+    |
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `a_writes` is never read
+   --> crates/evoremote-controller/tests/i2probes.rs:350:21
+    |
+350 |                     a_writes += 1;
+    |                     ^^^^^^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+
+warning: `evoremote-controller` (test "i2probes") generated 4 warnings (run `cargo fix --test "i2probes" -p evoremote-controller` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.31s
+     Running tests/i2probes.rs (/work/target/debug/build/evoremote-controller/ebc11754e695f4ba/out/i2probes-ebc11754e695f4ba)
+
+running 1 test
+test probe1_rejected_persist_semantics ... FAILED
+
+failures:
+
+---- probe1_rejected_persist_semantics stdout ----
+
+thread 'probe1_rejected_persist_semantics' (1660) panicked at crates/evoremote-controller/tests/i2probes.rs:114:5:
+assertion failed: a.needs_review()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    probe1_rejected_persist_semantics
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p evoremote-controller --test i2probes`
+mutationB_probe1_exit=101

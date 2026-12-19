@@ -1,0 +1,65 @@
+--- cargo test -p evoremote-controller --test i2probes -- --test-threads=1 ---
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling serde_core v1.0.230
+   Compiling zmij v1.0.23
+   Compiling serde_json v1.0.157
+   Compiling serde v1.0.230
+   Compiling libc v0.2.191
+   Compiling syn v3.0.10
+   Compiling serde_derive v1.0.230
+   Compiling evoremote-protocol v0.1.0 (/hostbind/src/crates/evoremote-protocol)
+   Compiling evoremote-controller v0.1.0 (/hostbind/src/crates/evoremote-controller)
+warning: unused imports: `MigrationId` and `TenantId`
+  --> crates/evoremote-controller/tests/i2probes.rs:9:80
+   |
+ 9 |     AuthenticatedPrincipal, CreateHandoffBody, ExecutionOwner, IdempotencyKey, MigrationId,
+   |                                                                                ^^^^^^^^^^^
+10 |     MigrationPhase, OwnerKind, PortabilityGate, TenantId, UserId,
+   |                                                 ^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable `a_writes` is assigned to, but never used
+   --> crates/evoremote-controller/tests/i2probes.rs:327:13
+    |
+327 |         let mut a_writes = 0u64;
+    |             ^^^^^^^^^^^^
+    |
+    = note: consider using `_a_writes` instead
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `a_writes` is never read
+   --> crates/evoremote-controller/tests/i2probes.rs:340:21
+    |
+340 |                     a_writes += 1;
+    |                     ^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+350 |                     a_writes += 1;
+    |                     ------------- `a_writes` is overwritten here before the previous value is read
+    |
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `a_writes` is never read
+   --> crates/evoremote-controller/tests/i2probes.rs:350:21
+    |
+350 |                     a_writes += 1;
+    |                     ^^^^^^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+
+warning: `evoremote-controller` (test "i2probes") generated 4 warnings (run `cargo fix --test "i2probes" -p evoremote-controller` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.07s
+     Running tests/i2probes.rs (/hostbind/target/debug/build/evoremote-controller/ebc11754e695f4ba/out/i2probes-ebc11754e695f4ba)
+
+running 5 tests
+test probe1_rejected_persist_semantics ... ok
+test probe2_latched_holder_drop_is_harmless ... ok
+test probe3_lock_record_kind_semantics ... ok
+test probe4_residual_window_stress ... ok
+test probe5_open_time_replacement_detection ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.90s
+
+i2probes_exit=0
+i2probes_elapsed_s=8

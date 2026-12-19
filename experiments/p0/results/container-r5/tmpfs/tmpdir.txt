@@ -1,0 +1,3 @@
+TMPDIR=/mnt/tmpfs/tmp
+tmpdir_fstype=tmpfs
+remaining_fixture_dirs=31
