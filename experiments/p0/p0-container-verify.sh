@@ -13,7 +13,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 REPO="$(pwd)"
-OUT="$REPO/experiments/p0/results/container-r5"
+OUT="${P0_CONTAINER_OUT:-$REPO/experiments/p0/results/container-r5}"
 W="${P0_CONTAINER_WORK:-/tmp/evoremote-p0-container-r5}"
 IMAGE="${P0_CONTAINER_IMAGE:-evoremote-rust:bookworm}"
 
@@ -72,10 +72,17 @@ run_mode() {
   log_line "mode=$mode exit=$rc"
 }
 
-run_mode overlay
-run_mode tmpfs --tmpfs /mnt/tmpfs:rw,exec,size=2g
-run_mode bind
-run_mode mutation
+MODES=("$@")
+if [ ${#MODES[@]} -eq 0 ]; then
+  MODES=(overlay tmpfs bind mutation)
+fi
+for mode in "${MODES[@]}"; do
+  case "$mode" in
+    tmpfs) run_mode tmpfs --tmpfs /mnt/tmpfs:rw,exec,size=2g ;;
+    overlay|bind|mutation) run_mode "$mode" ;;
+    *) echo "unknown mode: $mode" >&2; exit 2 ;;
+  esac
+done
 
 log_line "collecting top-level summary"
 {
@@ -84,21 +91,26 @@ log_line "collecting top-level summary"
     echo "--- host (macOS APFS) ---"
     grep -E '^(test result:|host_cargo_test_workspace_exit=)' "$OUT/host-cargo-test-workspace.txt"
   fi
-  for mode in overlay tmpfs bind; do
+  for mode in "${MODES[@]}"; do
+    [ "$mode" = mutation ] && continue
     echo "--- $mode ---"
     [ -f "$OUT/$mode/env.txt" ] && grep -E '^(mode=|rustc=|cargo=)' "$OUT/$mode/env.txt"
     [ -f "$OUT/$mode/tmpdir.txt" ] && cat "$OUT/$mode/tmpdir.txt"
+    [ -f "$OUT/$mode/fs-semantics.txt" ] && \
+      grep -E '^(fstype=|flock_works=|flock_is_per_inode_new_path_locks=|flock_xproc_holder_created=|flock_xproc_precreated=|flock_storm_selfcheck=|flock_storm_workers=|flock_storm_iters=|flock_storm_holder_ok=|flock_storm_holder_fail=|flock_storm_legit_winner=|flock_storm_spurious=|flock_storm_probe_held=|flock_storm_join_timeout=|flock_storm_worker_fails=|flock_storm_worker_acq=|flock_storm_worker_err=|flock_storm_reacquire_fail=|flock_storm_other=|flock_storm_ok=)' "$OUT/$mode/fs-semantics.txt"
     [ -f "$OUT/$mode/cargo-test-workspace.txt" ] && \
       grep -E '^(test result:|cargo_test_workspace_exit=|cargo_test_workspace_elapsed_s=)' "$OUT/$mode/cargo-test-workspace.txt"
     [ -f "$OUT/$mode/i2probes.txt" ] && \
       grep -E '^(test result:|i2probes_exit=|i2probes_elapsed_s=)' "$OUT/$mode/i2probes.txt"
   done
-  echo "--- mutation ---"
-  cat "$OUT/mutation/summary.txt" 2>/dev/null
-  for f in baseline mutation-A-recheck-removed mutation-A-restored mutation-B-latch-removed mutation-B-restored; do
-    echo "[$f]"
-    grep -E '^(test result:|.*_exit=)' "$OUT/mutation/$f.txt" 2>/dev/null
-  done
+  if [ -f "$OUT/mutation/summary.txt" ]; then
+    echo "--- mutation ---"
+    cat "$OUT/mutation/summary.txt"
+    for f in baseline mutation-A-recheck-removed mutation-A-restored mutation-B-latch-removed mutation-B-restored; do
+      echo "[$f]"
+      grep -E '^(test result:|.*_exit=)' "$OUT/mutation/$f.txt" 2>/dev/null
+    done
+  fi
 } >"$OUT/summary.txt" 2>&1
 
 log_line "done; results in $OUT"

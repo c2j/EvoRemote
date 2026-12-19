@@ -1,0 +1,33 @@
+base=/work/fsprobe
+fstype=overlayfs
+fs_bsize=4096 fs_namemax=255
+dev=65 ino=2233978 hardlink_ok=True nlink=1
+inode_before=2233979 inode_new_while_fd_open=2233980 inode_reused_while_fd_open=no
+inode_new_after_close=2233979 inode_reused_after_close=yes
+mtime_ns_samples=[1797648385408867375, 1797648385410196542, 1797648385411452042, 1797648385412582417, 1797648385413736334]
+mtime_ns_deltas=[1329167, 1255500, 1130375, 1153917]
+mtime_distinct_within_5ms=yes
+case_insensitive=no
+flock_second_errno=11 expected_EWOULDBLOCK=11
+flock_works=True
+flock_is_per_inode_new_path_locks=True
+flock_xproc_holder_created=blocked:11
+flock_xproc_precreated=blocked:11
+rename_overwrite_ok=True
+chmod_0600_mode=0o600
+dir_fsync_ok=True
+flock_storm_selfcheck=passed
+flock_storm_workers=16
+flock_storm_iters=1200
+flock_storm_holder_ok=393
+flock_storm_holder_fail=807
+flock_storm_legit_winner=807
+flock_storm_spurious=0
+flock_storm_probe_held=0
+flock_storm_join_timeout=0
+flock_storm_worker_fails=161298
+flock_storm_worker_acq=16338
+flock_storm_worker_err=0
+flock_storm_reacquire_fail=4086
+flock_storm_other=0
+flock_storm_ok=yes

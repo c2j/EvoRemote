@@ -163,7 +163,7 @@ fi
 # --- filesystem semantics probe on the filesystem under test ------------------
 mkdir -p "$BASE/fsprobe"
 python3 - "$BASE/fsprobe" >"$OUT/fs-semantics.txt" <<'PY'
-import errno, fcntl, os, subprocess, sys
+import errno, fcntl, os, subprocess, sys, threading, time
 base = sys.argv[1]
 
 def fstype(path):
@@ -314,6 +314,170 @@ except OSError as e:
     dir_fsync_ok = False; print(f"dir_fsync_errno={e.errno}")
 os.close(dfd)
 print(f"dir_fsync_ok={dir_fsync_ok}")
+
+# --- flock contention storm (F1 / F2): holder + 16 failing-flock workers + close->relock ---
+# Strict, non-false-positive accounting: the holder is required to own the lock at the
+# start of every round; any worker acquisition in the release/reacquire window marks the
+# holder failure as legitimate contention. Only a failure with zero worker acquisitions
+# (confirmed after the storm is quiesced) and a free lock on an independent probe fd is
+# counted as a spurious EWOULDBLOCK.
+def storm_verdict(snap, acq_now, joined, acq_after, lock_free):
+    if acq_now != snap:
+        return "legit_immediate"
+    if not joined:
+        return "join_timeout"
+    if acq_after != snap:
+        return "legit_join"
+    if lock_free:
+        return "spurious"
+    return "probe_held"
+
+self_cases = [
+    (storm_verdict(10, 11, True, 11, True), "legit_immediate"),
+    (storm_verdict(10, 10, True, 11, True), "legit_join"),
+    (storm_verdict(10, 10, False, 10, True), "join_timeout"),
+    (storm_verdict(10, 10, True, 10, False), "probe_held"),
+    (storm_verdict(10, 10, True, 10, True), "spurious"),
+]
+storm_selfcheck = "passed" if all(got == want for got, want in self_cases) else "FAILED"
+print(f"flock_storm_selfcheck={storm_selfcheck}")
+
+STORM_WORKERS = 16
+STORM_ITERS = 1200
+sp = os.path.join(base, "storm.lock")
+if os.path.exists(sp):
+    os.unlink(sp)
+cur = os.open(sp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+fcntl.flock(cur, fcntl.LOCK_EX | fcntl.LOCK_NB)
+mu = threading.Lock()
+st = {"acq": 0, "fail": 0, "err": 0, "attempts": 0}
+
+def start_storm():
+    stop_ev = threading.Event()
+    def worker():
+        la = lf = le = 0
+        while not stop_ev.is_set():
+            try:
+                f = os.open(sp, os.O_RDWR)
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    with mu:
+                        st["acq"] += 1
+                    la += 1
+                    fcntl.flock(f, fcntl.LOCK_UN)
+                except OSError as e:
+                    if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+                        lf += 1
+                    else:
+                        le += 1
+                finally:
+                    os.close(f)
+            except OSError:
+                le += 1
+        with mu:
+            st["fail"] += lf
+            st["err"] += le
+            st["attempts"] += la + lf + le
+    workers = [threading.Thread(target=worker, daemon=True) for _ in range(STORM_WORKERS)]
+    for t in workers:
+        t.start()
+    deadline = time.time() + 2
+    while time.time() < deadline:
+        with mu:
+            n = st["attempts"] + st["fail"]
+        if n >= 200:
+            break
+        time.sleep(0.0005)
+    return stop_ev, workers
+
+def stop_storm(stop_ev, workers):
+    stop_ev.set()
+    for t in workers:
+        t.join(timeout=5)
+    return all(not t.is_alive() for t in workers)
+
+stop_ev, workers = start_storm()
+storm_ok = storm_fail = storm_legit = storm_legit_join = storm_spurious = 0
+storm_probe_held = storm_join_timeout = storm_other = storm_reacq = 0
+for it in range(STORM_ITERS):
+    with mu:
+        snap = st["acq"]
+    os.close(cur)
+    cur = os.open(sp, os.O_RDWR)
+    try:
+        fcntl.flock(cur, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        storm_ok += 1
+        continue
+    except OSError as e:
+        if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
+            storm_other += 1
+            print(f"flock_storm_unexpected_errno={e.errno}")
+            break
+    storm_fail += 1
+    with mu:
+        acq_now = st["acq"]
+    if acq_now != snap:
+        verdict = storm_verdict(snap, acq_now, True, acq_now, False)
+        storm_legit += 1
+    else:
+        joined = stop_storm(stop_ev, workers)
+        if not joined:
+            verdict = storm_verdict(snap, acq_now, False, acq_now, False)
+            storm_join_timeout += 1
+        else:
+            with mu:
+                acq_after = st["acq"]
+            if acq_after != snap:
+                verdict = storm_verdict(snap, acq_now, True, acq_after, False)
+                storm_legit_join += 1
+            else:
+                pf = os.open(sp, os.O_RDWR)
+                try:
+                    fcntl.flock(pf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock_free = True
+                    fcntl.flock(pf, fcntl.LOCK_UN)
+                except OSError as e2:
+                    if e2.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+                        lock_free = False
+                        storm_probe_held += 1
+                    else:
+                        lock_free = False
+                        storm_other += 1
+                finally:
+                    os.close(pf)
+                verdict = storm_verdict(snap, acq_now, True, acq_after, lock_free)
+                if verdict == "spurious":
+                    storm_spurious += 1
+                    print(f"flock_storm_spurious_iter={it} errno=11 acq_delta=0 lock_free=True")
+        stop_ev, workers = start_storm()
+    # Restore the invariant: the holder holds the lock before the next clean close->relock.
+    while True:
+        try:
+            fcntl.flock(cur, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError as e:
+            if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
+                storm_other += 1
+                print(f"flock_storm_reacquire_errno={e.errno}")
+                break
+            storm_reacq += 1
+            time.sleep(0)
+stop_storm(stop_ev, workers)
+os.close(cur)
+print(f"flock_storm_workers={STORM_WORKERS}")
+print(f"flock_storm_iters={STORM_ITERS}")
+print(f"flock_storm_holder_ok={storm_ok}")
+print(f"flock_storm_holder_fail={storm_fail}")
+print(f"flock_storm_legit_winner={storm_legit + storm_legit_join}")
+print(f"flock_storm_spurious={storm_spurious}")
+print(f"flock_storm_probe_held={storm_probe_held}")
+print(f"flock_storm_join_timeout={storm_join_timeout}")
+print(f"flock_storm_worker_fails={st['fail']}")
+print(f"flock_storm_worker_acq={st['acq']}")
+print(f"flock_storm_worker_err={st['err']}")
+print(f"flock_storm_reacquire_fail={storm_reacq}")
+print(f"flock_storm_other={storm_other}")
+print(f"flock_storm_ok={'yes' if storm_selfcheck == 'passed' and storm_spurious == 0 and storm_other == 0 else 'no'}")
 PY
 
 # --- stage the repository on the filesystem under test -------------------------

@@ -1,0 +1,10 @@
+date_utc=2026-12-19T02:46:15Z
+host_uname=Darwin ChendeMacBook-Air.local 27.2.0 Darwin Kernel Version 27.2.0: Wed Oct 14 23:47:07 PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_T8132 arm64
+host_arch=arm64
+host_rustc=rustc 1.100.0 (0ef1bc386 2026-11-09)
+host_cargo=cargo 1.100.0 (3acc79c0c 2026-11-05)
+docker_client=Docker version 29.9.2, build a82e528
+docker_server=29.9.2
+repo_head=81665f952b10cf697d698df6d63d95e2bb0f552a
+repo_branch=c2j/evoremote-p0-container
+docker_desktop_fs=overlayfs

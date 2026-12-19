@@ -1,0 +1,44 @@
+=== container-r5 run summary ===
+--- host (macOS APFS) ---
+test result: ok. 22 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 5.94s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+host_cargo_test_workspace_exit=0
+--- overlay ---
+mode=overlay base=/work
+rustc=rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo=cargo 1.100.1 (3acc79c0c 2026-11-05)
+TMPDIR=/work/tmp
+tmpdir_fstype=overlayfs
+remaining_fixture_dirs=31
+fstype=overlayfs
+flock_works=True
+flock_is_per_inode_new_path_locks=True
+flock_xproc_holder_created=blocked:11
+flock_xproc_precreated=blocked:11
+flock_storm_selfcheck=passed
+flock_storm_workers=16
+flock_storm_iters=1200
+flock_storm_holder_ok=393
+flock_storm_holder_fail=807
+flock_storm_legit_winner=807
+flock_storm_spurious=0
+flock_storm_probe_held=0
+flock_storm_join_timeout=0
+flock_storm_worker_fails=161298
+flock_storm_worker_acq=16338
+flock_storm_worker_err=0
+flock_storm_reacquire_fail=4086
+flock_storm_other=0
+flock_storm_ok=yes
+test result: ok. 22 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.33s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.43s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+cargo_test_workspace_exit=0
+cargo_test_workspace_elapsed_s=24
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.85s
+i2probes_exit=0
+i2probes_elapsed_s=11

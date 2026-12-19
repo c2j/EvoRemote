@@ -1,0 +1,35 @@
+=== negative control: extracted fs-semantics probe on native macOS APFS ===
+run1 flock_storm_selfcheck=passed
+run1 flock_storm_workers=16
+run1 flock_storm_iters=1200
+run1 flock_storm_holder_ok=394
+run1 flock_storm_holder_fail=806
+run1 flock_storm_legit_winner=806
+run1 flock_storm_spurious=0
+run1 flock_storm_probe_held=0
+run1 flock_storm_worker_fails=207631
+run1 flock_storm_worker_acq=19382
+run1 flock_storm_worker_err=0
+run1 flock_storm_ok=yes
+run2 flock_storm_selfcheck=passed
+run2 flock_storm_workers=16
+run2 flock_storm_iters=1200
+run2 flock_storm_holder_ok=376
+run2 flock_storm_holder_fail=824
+run2 flock_storm_legit_winner=824
+run2 flock_storm_spurious=0
+run2 flock_storm_probe_held=0
+run2 flock_storm_worker_fails=207552
+run2 flock_storm_worker_acq=19055
+run2 flock_storm_worker_err=0
+run2 flock_storm_ok=yes
+=== mutation: ignore legitimate winner accounting (naive failure probe) ===
+mutated flock_storm_selfcheck=FAILED
+mutated flock_storm_holder_ok=314
+mutated flock_storm_holder_fail=886
+mutated flock_storm_legit_winner=886
+mutated flock_storm_spurious=0
+mutated flock_storm_probe_held=0
+mutated flock_storm_worker_fails=201298
+mutated flock_storm_worker_acq=17918
+mutated flock_storm_ok=no
