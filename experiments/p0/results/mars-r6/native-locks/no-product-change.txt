@@ -1,0 +1,4 @@
+librs_sha256_after=3727d58ee243b4dc458805a185b380d5e3de0da7468034edfdd947182e7c90da
+protocol_librs_sha256_after=34c9f5a6db818ec50eeb75d7d6a98ee62d3dd4282aadc3cb459a7d88060d85f2
+?? .p0-r6/
+?? crates/evoremote-controller/tests/

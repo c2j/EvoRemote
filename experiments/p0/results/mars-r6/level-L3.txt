@@ -1,0 +1,8 @@
+== L3 multi-round dependent answers ==
+derivation on disk: summary.txt="9c2b6cd6 1" handler_hash8=9c2b6cd6 wclines=1 matches=yes
+round-2 hash matches final disk=yes; round-3 summary hash matches final disk=yes
+Q4 summary content + round-3 shasum : PASS
+Q4 answer: 不使用任何工具，凭记忆回答：  **summary.txt 的内容**：`9c2b6cd6 1`（两个 token，中间一个空格，末尾无换行符）。  **它是怎么来的**：内容完全依赖第 2 轮的两个工具输出—— 1. 第 2 轮对 `src/handler.py` 运行 `shasum` 得到的 `9c2b6cd696632f93502bcae517b4be3445e850f7`，取其**前 8 个字符** `9c2b6cd6`； 2. 第 2 轮对 `src/handler.py` 运行 `wc -l` 得到的数值 **1**。  两者用一个空格拼接成 `9c2b6cd6 1`，第 3 轮按您“只使用之前已获得的信息”的要求，用 write 工具原样写入 `summary.txt`。  **第 3 轮对它运行的两条命令输出（原样）**：  `cat summary.txt`： ``` 9c2b6cd6 1 ```  `shasum summary.txt`： ``` 9fb1e60b97737727500ea0d967f91bff602d4d69  summary.txt ``` 
+
+Q5 negative control denial=yes chain-to-handler=yes : PASS
+Q5 answer: 不使用任何工具，凭记忆回答：  1. **没有**。您从未让我创建过 `delta.txt` 这个文件。我创建过的文件只有：`docs/spec.md`、`data/config.json`、`src/handler.py`、`README.txt`、`summary.txt`（外加第 1 轮创建的目录 `docs`、`data`、`src`）。  2. `summary.txt` 里记录的 `9c2b6cd6` 是 **`src/handler.py`** 的 shasum（`9c2b6cd696632f93502bcae517b4be3445e850f7`）的前 8 位，来自第 2 轮的 shasum 输出。 

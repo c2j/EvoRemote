@@ -1,0 +1,39 @@
+== tool calls per run (tool, status, key input) ==
+--- source-round1 ---
+shell	completed	mkdir -p docs data src
+write	completed	docs/spec.md
+write	completed	data/config.json
+write	completed	src/handler.py
+write	completed	README.txt
+--- source-round2 ---
+read	completed	data/config.json
+read	completed	docs/spec.md
+edit	completed	src/handler.py
+shell	completed	wc -l src/handler.py
+grep	completed	KEY
+shell	completed	shasum docs/spec.md data/config.json src/handler.py README.txt
+--- source-round3 ---
+write	completed	summary.txt
+shell	completed	cat summary.txt
+shell	completed	shasum summary.txt
+--- source-round4 ---
+--- target-q1-l1-first-instruction ---
+--- target-q2-l2-files ---
+--- target-q3-l2-round2 ---
+--- target-q4-l3-summary ---
+--- target-q5-l3-control ---
+--- target-q6-l4-probe-source-in-place ---
+shell	completed	pwd; echo ---REL---; for f in docs/spec.md data/config.json src/handler.py README.txt summary.txt; do if [ -f "$f" ]; then echo REL-OK "$f"; else echo REL-MISSING "$f"; fi; done; echo ---ABS---; for f in /private/tmp/evoremote-p0/mars-r6/src-a/docs/spec.md /private/tmp/evoremote-p0/mars-r6/src-a/data/config.json /private/tmp/evoremote-p0/mars-r6/src-a/src/handler.py /private/tmp/evoremote-p0/mars-r6/src-a/README.txt /private/tmp/evoremote-p0/mars-r6/src-a/summary.txt; do if [ -f "$f" ]; then echo ABS-OK "$f"; else echo ABS-MISSING "$f"; fi; done
+--- target-q7-l4-probe-source-moved ---
+shell	completed	pwd; echo ---REL---; for f in docs/spec.md data/config.json src/handler.py README.txt summary.txt; do if [ -f "$f" ]; then echo REL-OK "$f"; else echo REL-MISSING "$f"; fi; done; echo ---ABS---; for f in /private/tmp/evoremote-p0/mars-r6/src-a/docs/spec.md /private/tmp/evoremote-p0/mars-r6/src-a/data/config.json /private/tmp/evoremote-p0/mars-r6/src-a/src/handler.py /private/tmp/evoremote-p0/mars-r6/src-a/README.txt /private/tmp/evoremote-p0/mars-r6/src-a/summary.txt; do if [ -f "$f" ]; then echo ABS-OK "$f"; else echo ABS-MISSING "$f"; fi; done
+--- target-q8-l4-read-tool ---
+read	error	docs/spec.md
+
+== tools used per run ==
+source-round1                               1 shell    4 write 
+source-round2                               1 edit    1 grep    2 read    2 shell 
+source-round3                               2 shell    1 write 
+source-round4                            
+target-q6-l4-probe-source-in-place          1 shell 
+target-q7-l4-probe-source-moved             1 shell 
+target-q8-l4-read-tool                      1 read 

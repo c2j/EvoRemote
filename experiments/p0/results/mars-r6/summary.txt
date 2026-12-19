@@ -1,0 +1,43 @@
+opencode version        : opencode v2.5.1
+model                   : zai-coding/glm-5.3-flash
+base url                : https://open.bigmodel.cn/api/coding/paas/v4
+budget (cap)            : 500
+model calls used (counter) : 0
+observable step_finish  : 21
+tokens (all runs)       : {"input":30071,"output":3661,"reasoning":2770,"cache_read":160704}
+per-run (label rc steps):
+  source-round1 0 3
+  source-round2 0 3
+  source-round3 0 3
+  source-round4 0 1
+  target-q1-l1-first-instruction 0 1
+  target-q2-l2-files 0 1
+  target-q3-l2-round2 0 1
+  target-q4-l3-summary 0 1
+  target-q5-l3-control 0 1
+  target-q6-l4-probe-source-in-place 0 2
+  target-q7-l4-probe-source-moved 0 2
+  target-q8-l4-read-tool 0 2
+cli runs (label rc)     :
+  source-session-list 0
+  source-export 0
+  target-import 0
+  target-session-list-after-import 0
+  target-session-list-final 0
+  target-export 0
+import exit             : 0
+imported in fresh list  : 1
+imported via HTTP API   : 1
+imported msgs identical : yes
+sqlite route 4 verdict  : PASS
+source messages         : 18
+target messages         : 45
+db rows                 : session_rows=1 session_message_rows=45 session_part_rows=22 
+source moved aside      : no (/tmp/evoremote-p0/mars-r6/src-a)
+budget stop marker      : none
+
+level  question(s)                                   verdict
+L1     mechanical fidelity + first-instruction probe  ESTABLISHED
+L2     Q2 round-1 facts=PASS, Q3 round-2 facts=PASS                ESTABLISHED
+L3     Q4 summary chain=PASS, Q5 control+chain=PASS               ESTABLISHED
+L4     after move: rel_ok=0 abs_ok=0 read=error     NOT ESTABLISHED

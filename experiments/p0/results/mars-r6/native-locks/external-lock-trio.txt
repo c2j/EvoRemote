@@ -1,0 +1,21 @@
+--- external lock deletion trio (docs/08 §5) ---
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.02s
+     Running unittests src/lib.rs (.p0-r6/target/debug/deps/evoremote_controller-4a11a4a73b1e4bb3)
+
+running 2 tests
+test tests::an_external_lock_replacement_is_detected_like_a_deletion ... ok
+test tests::external_lock_deletion_stops_the_stale_holder_and_keeps_the_new_owners_writes ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 21 filtered out; finished in 0.03s
+
+external_lock_trio_exit=0
+--- a_lost_lock_stays_lost_even_when_the_original_inode_returns ---
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running unittests src/lib.rs (.p0-r6/target/debug/deps/evoremote_controller-4a11a4a73b1e4bb3)
+
+running 1 test
+test tests::a_lost_lock_stays_lost_even_when_the_original_inode_returns ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 22 filtered out; finished in 0.01s
+
+third_owner_lock_test_exit=0

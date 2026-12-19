@@ -1,0 +1,10 @@
+[03:21:02] target: import exit=0, present in fresh process list=1
+[03:21:07] target: target-q1-l1-first-instruction rc=0 steps=1 cumulative_runs=1/8
+[03:21:12] target: target-q2-l2-files rc=0 steps=1 cumulative_runs=2/8
+[03:21:17] target: target-q3-l2-round2 rc=0 steps=1 cumulative_runs=3/8
+[03:21:22] target: target-q4-l3-summary rc=0 steps=1 cumulative_runs=4/8
+[03:21:25] target: target-q5-l3-control rc=0 steps=1 cumulative_runs=5/8
+[03:21:36] target: target-q6-l4-probe-source-in-place rc=0 steps=2 cumulative_runs=6/8
+[03:21:42] target: target-q7-l4-probe-source-moved rc=0 steps=2 cumulative_runs=7/8
+[03:21:47] target: target-q8-l4-read-tool rc=0 steps=2 cumulative_runs=8/8
+[03:21:49] target: done, runs used 8/8

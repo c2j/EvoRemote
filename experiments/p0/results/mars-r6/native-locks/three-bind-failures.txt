@@ -1,0 +1,12 @@
+--- 3 bind-mode failures, explicit rerun on native ext4 ---
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running unittests src/lib.rs (.p0-r6/target/debug/deps/evoremote_controller-4a11a4a73b1e4bb3)
+
+running 3 tests
+test tests::lock_is_released_when_the_holder_is_killed ... ok
+test tests::concurrent_second_instance_gets_conflict_and_confirmed_writes_survive ... ok
+test tests::probe13_concurrent_acquire_never_yields_two_live_owners ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.42s
+
+three_bind_failures_exit=0

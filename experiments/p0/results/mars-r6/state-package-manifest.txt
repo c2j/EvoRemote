@@ -1,0 +1,17 @@
+package_file=export-source.json
+package_sha256=2b197b174cc489de0b974023b62782f7be83e5abb8c2c5716ddc70ff17d82838
+package_bytes=33320
+session_id=ses_d73b030d7ffezfcbbZCeWa5z8o
+message_count=18
+source_home=/tmp/evoremote-p0/mars-r6/home-src
+source_workspace=/tmp/evoremote-p0/mars-r6/src-a
+source_workspace_tree:
+  ./README.txt
+  ./data/config.json
+  ./docs/spec.md
+  ./src/handler.py
+  ./summary.txt
+opencode=opencode v2.5.1
+model=zai-coding/glm-5.3-flash
+base_url_configured=env-ref-only
+created_utc=2026-12-19T03:20:08Z

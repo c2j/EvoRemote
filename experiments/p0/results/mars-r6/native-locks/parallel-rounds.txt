@@ -1,0 +1,320 @@
+--- round 1: cargo test -p evoremote-controller --lib -- --test-threads=16 (fresh TMPDIR) ---
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running unittests src/lib.rs (.p0-r6/target/debug/deps/evoremote_controller-4a11a4a73b1e4bb3)
+
+running 23 tests
+test tests::owner_lock_holder_helper ... ignored, spawned by lock_is_released_when_the_holder_is_killed
+test tests::flock_record_without_a_holder_is_replaced_without_a_pid_probe ... ok
+test tests::lock_is_released_when_the_holder_is_killed ... ok
+test tests::stale_lock_is_taken_over_but_live_or_unreadable_locks_are_not ... ok
+test tests::a_lost_lock_stays_lost_even_when_the_original_inode_returns ... ok
+test tests::concurrent_second_instance_gets_conflict_and_confirmed_writes_survive ... ok
+test tests::an_external_lock_replacement_is_detected_like_a_deletion ... ok
+test tests::external_lock_deletion_stops_the_stale_holder_and_keeps_the_new_owners_writes ... ok
+test tests::migration_ids_are_tenant_scoped_without_existence_oracle ... ok
+test tests::audit_log_is_capped_and_sequence_stays_monotonic ... ok
+test tests::rejected_transitions_are_audited_durably_and_per_tenant ... ok
+test tests::failed_persist_leaves_memory_and_disk_unchanged ... ok
+test tests::portability_gate_uses_controller_profiles_and_load_session_alone_is_insufficient ... ok
+test tests::stale_state_version_is_rejected_without_side_effects ... ok
+test tests::idempotent_replay_precedes_gate_and_fingerprint_is_internal ... ok
+test tests::rejected_creates_are_audited ... ok
+test tests::one_active_migration_per_execution_and_records_expire ... ok
+test tests::temp_writes_stay_in_private_scratch_and_files_are_owner_only ... ok
+test tests::state_survives_reopen_and_rejects_tampered_files ... ok
+test tests::commit_abort_and_generic_transition_share_one_table ... ok
+test tests::validator_rejects_inconsistent_review_origin_and_audit_order ... ok
+test tests::escalations_resolve_without_handing_back_a_released_source ... ok
+test tests::probe13_concurrent_acquire_never_yields_two_live_owners ... ok
+
+test result: ok. 22 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+round_1_exit=0
+--- round 2: cargo test -p evoremote-controller --lib -- --test-threads=16 (fresh TMPDIR) ---
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running unittests src/lib.rs (.p0-r6/target/debug/deps/evoremote_controller-4a11a4a73b1e4bb3)
+
+running 23 tests
+test tests::owner_lock_holder_helper ... ignored, spawned by lock_is_released_when_the_holder_is_killed
+test tests::flock_record_without_a_holder_is_replaced_without_a_pid_probe ... ok
+test tests::lock_is_released_when_the_holder_is_killed ... ok
+test tests::stale_lock_is_taken_over_but_live_or_unreadable_locks_are_not ... ok
+test tests::a_lost_lock_stays_lost_even_when_the_original_inode_returns ... ok
+test tests::an_external_lock_replacement_is_detected_like_a_deletion ... ok
+test tests::concurrent_second_instance_gets_conflict_and_confirmed_writes_survive ... ok
+test tests::external_lock_deletion_stops_the_stale_holder_and_keeps_the_new_owners_writes ... ok
+test tests::rejected_creates_are_audited ... ok
+test tests::migration_ids_are_tenant_scoped_without_existence_oracle ... ok
+test tests::portability_gate_uses_controller_profiles_and_load_session_alone_is_insufficient ... ok
+test tests::failed_persist_leaves_memory_and_disk_unchanged ... ok
+test tests::audit_log_is_capped_and_sequence_stays_monotonic ... ok
+test tests::rejected_transitions_are_audited_durably_and_per_tenant ... ok
+test tests::one_active_migration_per_execution_and_records_expire ... ok
+test tests::idempotent_replay_precedes_gate_and_fingerprint_is_internal ... ok
+test tests::stale_state_version_is_rejected_without_side_effects ... ok
+test tests::state_survives_reopen_and_rejects_tampered_files ... ok
+test tests::temp_writes_stay_in_private_scratch_and_files_are_owner_only ... ok
+test tests::commit_abort_and_generic_transition_share_one_table ... ok
+test tests::escalations_resolve_without_handing_back_a_released_source ... ok
+test tests::probe13_concurrent_acquire_never_yields_two_live_owners ... ok
+test tests::validator_rejects_inconsistent_review_origin_and_audit_order ... ok
+
+test result: ok. 22 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+round_2_exit=0
+--- round 3: cargo test -p evoremote-controller --lib -- --test-threads=16 (fresh TMPDIR) ---
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running unittests src/lib.rs (.p0-r6/target/debug/deps/evoremote_controller-4a11a4a73b1e4bb3)
+
+running 23 tests
+test tests::owner_lock_holder_helper ... ignored, spawned by lock_is_released_when_the_holder_is_killed
+test tests::flock_record_without_a_holder_is_replaced_without_a_pid_probe ... ok
+test tests::lock_is_released_when_the_holder_is_killed ... ok
+test tests::stale_lock_is_taken_over_but_live_or_unreadable_locks_are_not ... ok
+test tests::an_external_lock_replacement_is_detected_like_a_deletion ... ok
+test tests::a_lost_lock_stays_lost_even_when_the_original_inode_returns ... ok
+test tests::concurrent_second_instance_gets_conflict_and_confirmed_writes_survive ... ok
+test tests::migration_ids_are_tenant_scoped_without_existence_oracle ... ok
+test tests::external_lock_deletion_stops_the_stale_holder_and_keeps_the_new_owners_writes ... ok
+test tests::failed_persist_leaves_memory_and_disk_unchanged ... ok
+test tests::rejected_creates_are_audited ... ok
+test tests::rejected_transitions_are_audited_durably_and_per_tenant ... ok
+test tests::idempotent_replay_precedes_gate_and_fingerprint_is_internal ... ok
+test tests::portability_gate_uses_controller_profiles_and_load_session_alone_is_insufficient ... ok
+test tests::audit_log_is_capped_and_sequence_stays_monotonic ... ok
+test tests::stale_state_version_is_rejected_without_side_effects ... ok
+test tests::one_active_migration_per_execution_and_records_expire ... ok
+test tests::temp_writes_stay_in_private_scratch_and_files_are_owner_only ... ok
+test tests::state_survives_reopen_and_rejects_tampered_files ... ok
+test tests::commit_abort_and_generic_transition_share_one_table ... ok
+test tests::escalations_resolve_without_handing_back_a_released_source ... ok
+test tests::validator_rejects_inconsistent_review_origin_and_audit_order ... ok
+test tests::probe13_concurrent_acquire_never_yields_two_live_owners ... ok
+
+test result: ok. 22 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.26s
+
+round_3_exit=0
+--- round 4: cargo test -p evoremote-controller --lib -- --test-threads=16 (fresh TMPDIR) ---
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running unittests src/lib.rs (.p0-r6/target/debug/deps/evoremote_controller-4a11a4a73b1e4bb3)
+
+running 23 tests
+test tests::owner_lock_holder_helper ... ignored, spawned by lock_is_released_when_the_holder_is_killed
+test tests::flock_record_without_a_holder_is_replaced_without_a_pid_probe ... ok
+test tests::lock_is_released_when_the_holder_is_killed ... ok
+test tests::stale_lock_is_taken_over_but_live_or_unreadable_locks_are_not ... ok
+test tests::an_external_lock_replacement_is_detected_like_a_deletion ... ok
+test tests::a_lost_lock_stays_lost_even_when_the_original_inode_returns ... ok
+test tests::concurrent_second_instance_gets_conflict_and_confirmed_writes_survive ... ok
+test tests::external_lock_deletion_stops_the_stale_holder_and_keeps_the_new_owners_writes ... ok
+test tests::rejected_creates_are_audited ... ok
+test tests::rejected_transitions_are_audited_durably_and_per_tenant ... ok
+test tests::audit_log_is_capped_and_sequence_stays_monotonic ... ok
+test tests::migration_ids_are_tenant_scoped_without_existence_oracle ... ok
+test tests::portability_gate_uses_controller_profiles_and_load_session_alone_is_insufficient ... ok
+test tests::failed_persist_leaves_memory_and_disk_unchanged ... ok
+test tests::stale_state_version_is_rejected_without_side_effects ... ok
+test tests::idempotent_replay_precedes_gate_and_fingerprint_is_internal ... ok
+test tests::one_active_migration_per_execution_and_records_expire ... ok
+test tests::temp_writes_stay_in_private_scratch_and_files_are_owner_only ... ok
+test tests::state_survives_reopen_and_rejects_tampered_files ... ok
+test tests::commit_abort_and_generic_transition_share_one_table ... ok
+test tests::escalations_resolve_without_handing_back_a_released_source ... ok
+test tests::validator_rejects_inconsistent_review_origin_and_audit_order ... ok
+test tests::probe13_concurrent_acquire_never_yields_two_live_owners ... ok
+
+test result: ok. 22 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.35s
+
+round_4_exit=0
+--- round 5: cargo test -p evoremote-controller --lib -- --test-threads=16 (fresh TMPDIR) ---
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running unittests src/lib.rs (.p0-r6/target/debug/deps/evoremote_controller-4a11a4a73b1e4bb3)
+
+running 23 tests
+test tests::owner_lock_holder_helper ... ignored, spawned by lock_is_released_when_the_holder_is_killed
+test tests::flock_record_without_a_holder_is_replaced_without_a_pid_probe ... ok
+test tests::lock_is_released_when_the_holder_is_killed ... ok
+test tests::stale_lock_is_taken_over_but_live_or_unreadable_locks_are_not ... ok
+test tests::an_external_lock_replacement_is_detected_like_a_deletion ... ok
+test tests::a_lost_lock_stays_lost_even_when_the_original_inode_returns ... ok
+test tests::concurrent_second_instance_gets_conflict_and_confirmed_writes_survive ... ok
+test tests::portability_gate_uses_controller_profiles_and_load_session_alone_is_insufficient ... ok
+test tests::external_lock_deletion_stops_the_stale_holder_and_keeps_the_new_owners_writes ... ok
+test tests::failed_persist_leaves_memory_and_disk_unchanged ... ok
+test tests::migration_ids_are_tenant_scoped_without_existence_oracle ... ok
+test tests::rejected_transitions_are_audited_durably_and_per_tenant ... ok
+test tests::rejected_creates_are_audited ... ok
+test tests::stale_state_version_is_rejected_without_side_effects ... ok
+test tests::audit_log_is_capped_and_sequence_stays_monotonic ... ok
+test tests::one_active_migration_per_execution_and_records_expire ... ok
+test tests::idempotent_replay_precedes_gate_and_fingerprint_is_internal ... ok
+test tests::temp_writes_stay_in_private_scratch_and_files_are_owner_only ... ok
+test tests::state_survives_reopen_and_rejects_tampered_files ... ok
+test tests::commit_abort_and_generic_transition_share_one_table ... ok
+test tests::escalations_resolve_without_handing_back_a_released_source ... ok
+test tests::validator_rejects_inconsistent_review_origin_and_audit_order ... ok
+test tests::probe13_concurrent_acquire_never_yields_two_live_owners ... ok
+
+test result: ok. 22 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.25s
+
+round_5_exit=0
+--- round 6: cargo test -p evoremote-controller --lib -- --test-threads=16 (fresh TMPDIR) ---
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running unittests src/lib.rs (.p0-r6/target/debug/deps/evoremote_controller-4a11a4a73b1e4bb3)
+
+running 23 tests
+test tests::owner_lock_holder_helper ... ignored, spawned by lock_is_released_when_the_holder_is_killed
+test tests::flock_record_without_a_holder_is_replaced_without_a_pid_probe ... ok
+test tests::lock_is_released_when_the_holder_is_killed ... ok
+test tests::stale_lock_is_taken_over_but_live_or_unreadable_locks_are_not ... ok
+test tests::a_lost_lock_stays_lost_even_when_the_original_inode_returns ... ok
+test tests::an_external_lock_replacement_is_detected_like_a_deletion ... ok
+test tests::failed_persist_leaves_memory_and_disk_unchanged ... ok
+test tests::concurrent_second_instance_gets_conflict_and_confirmed_writes_survive ... ok
+test tests::external_lock_deletion_stops_the_stale_holder_and_keeps_the_new_owners_writes ... ok
+test tests::one_active_migration_per_execution_and_records_expire ... ok
+test tests::portability_gate_uses_controller_profiles_and_load_session_alone_is_insufficient ... ok
+test tests::migration_ids_are_tenant_scoped_without_existence_oracle ... ok
+test tests::rejected_transitions_are_audited_durably_and_per_tenant ... ok
+test tests::audit_log_is_capped_and_sequence_stays_monotonic ... ok
+test tests::stale_state_version_is_rejected_without_side_effects ... ok
+test tests::rejected_creates_are_audited ... ok
+test tests::idempotent_replay_precedes_gate_and_fingerprint_is_internal ... ok
+test tests::temp_writes_stay_in_private_scratch_and_files_are_owner_only ... ok
+test tests::state_survives_reopen_and_rejects_tampered_files ... ok
+test tests::commit_abort_and_generic_transition_share_one_table ... ok
+test tests::escalations_resolve_without_handing_back_a_released_source ... ok
+test tests::validator_rejects_inconsistent_review_origin_and_audit_order ... ok
+test tests::probe13_concurrent_acquire_never_yields_two_live_owners ... ok
+
+test result: ok. 22 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
+round_6_exit=0
+--- round 7: cargo test -p evoremote-controller --lib -- --test-threads=16 (fresh TMPDIR) ---
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running unittests src/lib.rs (.p0-r6/target/debug/deps/evoremote_controller-4a11a4a73b1e4bb3)
+
+running 23 tests
+test tests::owner_lock_holder_helper ... ignored, spawned by lock_is_released_when_the_holder_is_killed
+test tests::flock_record_without_a_holder_is_replaced_without_a_pid_probe ... ok
+test tests::lock_is_released_when_the_holder_is_killed ... ok
+test tests::stale_lock_is_taken_over_but_live_or_unreadable_locks_are_not ... ok
+test tests::a_lost_lock_stays_lost_even_when_the_original_inode_returns ... ok
+test tests::an_external_lock_replacement_is_detected_like_a_deletion ... ok
+test tests::concurrent_second_instance_gets_conflict_and_confirmed_writes_survive ... ok
+test tests::external_lock_deletion_stops_the_stale_holder_and_keeps_the_new_owners_writes ... ok
+test tests::failed_persist_leaves_memory_and_disk_unchanged ... ok
+test tests::migration_ids_are_tenant_scoped_without_existence_oracle ... ok
+test tests::portability_gate_uses_controller_profiles_and_load_session_alone_is_insufficient ... ok
+test tests::rejected_transitions_are_audited_durably_and_per_tenant ... ok
+test tests::audit_log_is_capped_and_sequence_stays_monotonic ... ok
+test tests::rejected_creates_are_audited ... ok
+test tests::idempotent_replay_precedes_gate_and_fingerprint_is_internal ... ok
+test tests::stale_state_version_is_rejected_without_side_effects ... ok
+test tests::one_active_migration_per_execution_and_records_expire ... ok
+test tests::temp_writes_stay_in_private_scratch_and_files_are_owner_only ... ok
+test tests::state_survives_reopen_and_rejects_tampered_files ... ok
+test tests::commit_abort_and_generic_transition_share_one_table ... ok
+test tests::escalations_resolve_without_handing_back_a_released_source ... ok
+test tests::validator_rejects_inconsistent_review_origin_and_audit_order ... ok
+test tests::probe13_concurrent_acquire_never_yields_two_live_owners ... ok
+
+test result: ok. 22 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
+round_7_exit=0
+--- round 8: cargo test -p evoremote-controller --lib -- --test-threads=16 (fresh TMPDIR) ---
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running unittests src/lib.rs (.p0-r6/target/debug/deps/evoremote_controller-4a11a4a73b1e4bb3)
+
+running 23 tests
+test tests::owner_lock_holder_helper ... ignored, spawned by lock_is_released_when_the_holder_is_killed
+test tests::flock_record_without_a_holder_is_replaced_without_a_pid_probe ... ok
+test tests::lock_is_released_when_the_holder_is_killed ... ok
+test tests::stale_lock_is_taken_over_but_live_or_unreadable_locks_are_not ... ok
+test tests::a_lost_lock_stays_lost_even_when_the_original_inode_returns ... ok
+test tests::an_external_lock_replacement_is_detected_like_a_deletion ... ok
+test tests::concurrent_second_instance_gets_conflict_and_confirmed_writes_survive ... ok
+test tests::failed_persist_leaves_memory_and_disk_unchanged ... ok
+test tests::migration_ids_are_tenant_scoped_without_existence_oracle ... ok
+test tests::portability_gate_uses_controller_profiles_and_load_session_alone_is_insufficient ... ok
+test tests::external_lock_deletion_stops_the_stale_holder_and_keeps_the_new_owners_writes ... ok
+test tests::audit_log_is_capped_and_sequence_stays_monotonic ... ok
+test tests::rejected_transitions_are_audited_durably_and_per_tenant ... ok
+test tests::rejected_creates_are_audited ... ok
+test tests::one_active_migration_per_execution_and_records_expire ... ok
+test tests::idempotent_replay_precedes_gate_and_fingerprint_is_internal ... ok
+test tests::stale_state_version_is_rejected_without_side_effects ... ok
+test tests::temp_writes_stay_in_private_scratch_and_files_are_owner_only ... ok
+test tests::commit_abort_and_generic_transition_share_one_table ... ok
+test tests::state_survives_reopen_and_rejects_tampered_files ... ok
+test tests::escalations_resolve_without_handing_back_a_released_source ... ok
+test tests::validator_rejects_inconsistent_review_origin_and_audit_order ... ok
+test tests::probe13_concurrent_acquire_never_yields_two_live_owners ... ok
+
+test result: ok. 22 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.26s
+
+round_8_exit=0
+--- round 9: cargo test -p evoremote-controller --lib -- --test-threads=16 (fresh TMPDIR) ---
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running unittests src/lib.rs (.p0-r6/target/debug/deps/evoremote_controller-4a11a4a73b1e4bb3)
+
+running 23 tests
+test tests::owner_lock_holder_helper ... ignored, spawned by lock_is_released_when_the_holder_is_killed
+test tests::flock_record_without_a_holder_is_replaced_without_a_pid_probe ... ok
+test tests::lock_is_released_when_the_holder_is_killed ... ok
+test tests::stale_lock_is_taken_over_but_live_or_unreadable_locks_are_not ... ok
+test tests::an_external_lock_replacement_is_detected_like_a_deletion ... ok
+test tests::a_lost_lock_stays_lost_even_when_the_original_inode_returns ... ok
+test tests::migration_ids_are_tenant_scoped_without_existence_oracle ... ok
+test tests::concurrent_second_instance_gets_conflict_and_confirmed_writes_survive ... ok
+test tests::audit_log_is_capped_and_sequence_stays_monotonic ... ok
+test tests::external_lock_deletion_stops_the_stale_holder_and_keeps_the_new_owners_writes ... ok
+test tests::rejected_creates_are_audited ... ok
+test tests::one_active_migration_per_execution_and_records_expire ... ok
+test tests::idempotent_replay_precedes_gate_and_fingerprint_is_internal ... ok
+test tests::portability_gate_uses_controller_profiles_and_load_session_alone_is_insufficient ... ok
+test tests::rejected_transitions_are_audited_durably_and_per_tenant ... ok
+test tests::failed_persist_leaves_memory_and_disk_unchanged ... ok
+test tests::stale_state_version_is_rejected_without_side_effects ... ok
+test tests::state_survives_reopen_and_rejects_tampered_files ... ok
+test tests::temp_writes_stay_in_private_scratch_and_files_are_owner_only ... ok
+test tests::commit_abort_and_generic_transition_share_one_table ... ok
+test tests::escalations_resolve_without_handing_back_a_released_source ... ok
+test tests::validator_rejects_inconsistent_review_origin_and_audit_order ... ok
+test tests::probe13_concurrent_acquire_never_yields_two_live_owners ... ok
+
+test result: ok. 22 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.32s
+
+round_9_exit=0
+--- round 10: cargo test -p evoremote-controller --lib -- --test-threads=16 (fresh TMPDIR) ---
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running unittests src/lib.rs (.p0-r6/target/debug/deps/evoremote_controller-4a11a4a73b1e4bb3)
+
+running 23 tests
+test tests::owner_lock_holder_helper ... ignored, spawned by lock_is_released_when_the_holder_is_killed
+test tests::flock_record_without_a_holder_is_replaced_without_a_pid_probe ... ok
+test tests::lock_is_released_when_the_holder_is_killed ... ok
+test tests::stale_lock_is_taken_over_but_live_or_unreadable_locks_are_not ... ok
+test tests::an_external_lock_replacement_is_detected_like_a_deletion ... ok
+test tests::a_lost_lock_stays_lost_even_when_the_original_inode_returns ... ok
+test tests::migration_ids_are_tenant_scoped_without_existence_oracle ... ok
+test tests::concurrent_second_instance_gets_conflict_and_confirmed_writes_survive ... ok
+test tests::failed_persist_leaves_memory_and_disk_unchanged ... ok
+test tests::stale_state_version_is_rejected_without_side_effects ... ok
+test tests::rejected_transitions_are_audited_durably_and_per_tenant ... ok
+test tests::external_lock_deletion_stops_the_stale_holder_and_keeps_the_new_owners_writes ... ok
+test tests::rejected_creates_are_audited ... ok
+test tests::idempotent_replay_precedes_gate_and_fingerprint_is_internal ... ok
+test tests::portability_gate_uses_controller_profiles_and_load_session_alone_is_insufficient ... ok
+test tests::audit_log_is_capped_and_sequence_stays_monotonic ... ok
+test tests::one_active_migration_per_execution_and_records_expire ... ok
+test tests::state_survives_reopen_and_rejects_tampered_files ... ok
+test tests::temp_writes_stay_in_private_scratch_and_files_are_owner_only ... ok
+test tests::commit_abort_and_generic_transition_share_one_table ... ok
+test tests::escalations_resolve_without_handing_back_a_released_source ... ok
+test tests::validator_rejects_inconsistent_review_origin_and_audit_order ... ok
+test tests::probe13_concurrent_acquire_never_yields_two_live_owners ... ok
+
+test result: ok. 22 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.34s
+
+round_10_exit=0

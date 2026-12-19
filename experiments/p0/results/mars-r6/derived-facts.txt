@@ -1,0 +1,12 @@
+source_dir_used=/tmp/evoremote-p0/mars-r6/src-a
+source_was_moved=no
+round2_handler_hash=9c2b6cd696632f93502bcae517b4be3445e850f7
+round2_handler_hash8=9c2b6cd6
+round2_wclines=1
+round3_summary_hash=9fb1e60b97737727500ea0d967f91bff602d4d69
+summary_content=9c2b6cd6 1
+summary_matches_derivation=yes
+round2_hash_matches_final_disk=yes
+round3_hash_matches_final_disk=yes
+disk_handler_hash=9c2b6cd696632f93502bcae517b4be3445e850f7
+disk_summary_hash=9fb1e60b97737727500ea0d967f91bff602d4d69
