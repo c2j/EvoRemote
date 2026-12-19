@@ -1,7 +1,7 @@
      Running unittests src/lib.rs (target/debug/deps/evoremote_controller-996273a0159165b2)
-test result: ok. 54 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.38s
+test result: ok. 54 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.28s
      Running tests/i2probes.rs (target/debug/deps/i2probes-a82309c8ad0f1ad2)
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.44s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.39s
      Running unittests src/lib.rs (target/debug/deps/evoremote_protocol-f713e70afc0fbff1)
 test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
    Doc-tests evoremote_controller
