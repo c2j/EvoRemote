@@ -14,8 +14,8 @@
 | PR#5 issue2-r1 五探针（i2probes） | 成立（5/5） | §3.3；`native-locks/i2probes.txt` |
 | 全量 `cargo test --workspace`（原生 ext4） | 成立（39 passed / 0 failed / 1 ignored） | §3.4；`native-locks/cargo-test-workspace.txt` |
 | mainline 内核并行稳定性（10 轮 × `--test-threads=16`） | 成立（10/10 exit 0；linuxkit spawn 窗口失败未复现） | §3.5；`native-locks/parallel-rounds*.txt` |
-| fs-semantics 争用风暴探针（mainline，docs/09 §7.1 待办 1） | 成立（spurious=0、legit_winner=970、selfcheck=passed） | §4.2；`native-locks/fs-semantics-ext4.txt` |
-| F1 反向异常（双写者/双 owner，docs/09 §7.1 待办 2） | 在 probe13 覆盖范围内未复现（10 轮并行 + 显式重跑均无双 owner） | §4.3 |
+| fs-semantics 争用风暴探针（mainline，docs/09 §7.1 待办 1） | 成立（spurious=0、legit_winner=970、selfcheck=passed）；**待办 1 部分闭合**（缺 mainline 阴性/阳性对照，见 §4.2） | §4.2；`native-locks/fs-semantics-ext4.txt` |
+| F1 反向异常（双写者/双 owner，docs/09 §7.1 待办 2） | 在 probe13 覆盖范围内未复现（10 轮并行 + 显式重跑均无双 owner）；**待办 2 未关闭**（§4.3） | §4.3 |
 | 跨主机 L1 消息保真 | **成立**（导入切片 jq -S 逐字节一致） | §5.3；`level-L1.txt` |
 | 跨主机 L2 单轮复述 | **成立**（Q2/Q3 PASS） | §5.3；`level-L2.txt` |
 | 跨主机 L3 多轮依赖回答 | **成立**（Q4/Q5 PASS） | §5.3；`level-L3.txt` |
@@ -34,7 +34,7 @@
 | 文件系统 | APFS + `/tmp`（隔离根沿用 `/tmp/evoremote-p0`，PR#4 同款） | **ext4**（`/dev/nvme0n1p2`，`/tmp` 与 `/` 同盘 ext4，无独立 tmpfs） |
 | rustc / cargo | —（本轮 Rust 侧仅在 Mars 运行） | 1.97.1 / 1.97.1（rustup stable；与容器轮 1.100.x 不同版本，如实记录） |
 | opencode | v2.5.1 | v2.5.1（`/usr/local/bin/opencode`） |
-| git | 2.x | 2.34.1；GitHub 可达（首轮 clone 遇 HTTP/2 framing 错误，按次 `-c http.version=HTTP/1.1` 重试成功，未改全局配置） |
+| git | 2.x | 2.34.1；GitHub 可达（首轮 clone 遇 HTTP/2 framing 错误，按次 `-c http.version=HTTP/1.1` 重试成功，未改全局配置；此两项为会话转录补录，来源与限制见 `native-locks/clone-environment-notes.txt`） |
 | clone | 本地 worktree HEAD `620ebae` | `~/workspace/CODE/EvoRemote` 浅克隆，HEAD `620ebae8c05013780bc8c58d72f400c948d2d7b3`，与本地一致 |
 
 ## 2. provider 确认（任务步骤 1 的 blocked 判定）
@@ -75,7 +75,7 @@
 
 零产品改动核对：`lib.rs` sha256 运行前后均为 `3727d58ee243b4dc458805a185b380d5e3de0da7468034edfdd947182e7c90da`（与 PR#6 §5 记录一致）；`git status --porcelain` 仅 `.p0-r6/` 与 `crates/evoremote-controller/tests/`（i2probes 副本）未跟踪项。
 
-## 4. 文件系统语义对照与 docs/09 §7.1 待办关闭
+## 4. 文件系统语义对照与 docs/09 §7.1 待办进展（部分闭合）
 
 ### 4.1 fs-semantics 对照（同一探针：Mars ext4 vs PR#6 容器三态）
 
@@ -92,11 +92,13 @@
 
 ### 4.2 flock 争用风暴（严格探针，docs/09 §6.4 设计原样）
 
-16 worker 线程失败尝试风暴 + 持有者 1200 轮 close→relock（含合法胜者审计 / join 后复查 / 独立 probe fd 三重防误报）：`flock_storm_spurious=0`、`flock_storm_legit_winner=970`、`flock_storm_selfcheck=passed`、`flock_storm_ok=yes`。**docs/09 §7.1 待办 1 的“mainline 内核复跑风暴探针”已在本轮完成**（单主机单日一次运行，非穷尽性证明，见 §4.4）。
+16 worker 线程失败尝试风暴 + 持有者 1200 轮 close→relock（含合法胜者审计 / join 后复查 / 独立 probe fd 三重防误报）：`flock_storm_spurious=0`、`flock_storm_legit_winner=970`、`flock_storm_selfcheck=passed`、`flock_storm_ok=yes`。
+
+**对 docs/09 §7.1 待办 1 的定位：部分闭合，非完成**。已完成的子项：mainline 内核原生 ext4 上全量 workspace 测试、5 个 i2probes、10 轮并行套件、fs-semantics 争用风暴探针（与 `p0-container-inner.sh` heredoc 逐字节同源，含内置 selfcheck）。**尚未完成的子项（如实列出）**：docs/09 §6.4/§7.1 要求的 mainline 探针**阴性/阳性对照**（探针判定分支变异验证、合成合法胜者注入等）未在 mainline 主机执行——本轮只有探针内置 selfcheck 作为防误报证据；`p0-container-verify.sh` 的全模式（overlay/tmpfs/bind/mutation）记录未在 Mars 上产生（本轮直接运行等价组件而非经 verify 脚本，Mars 亦无 Docker 环境）。该待办维持“部分闭合/待复验”状态，完成度以 docs/09 §7.1 原文子项为准。
 
 ### 4.3 F1 反向异常（双写者/双 owner，docs/09 §7.1 待办 2）
 
-在 probe13 的覆盖范围内（16 线程并发取锁 × 多轮，断言任一时刻至多一个存活 owner）：显式重跑 + 10 轮并行套件均无“两实例同时持锁”。**未做超出既有探针形状的专项更强验证**——该待办按本轮证据只能标记为“probe13 形状下未复现”，不能宣布穷尽关闭。
+在 probe13 的覆盖范围内（16 线程并发取锁 × 多轮，断言任一时刻至多一个存活 owner）：显式重跑 + 10 轮并行套件均无“两实例同时持锁”。**未做超出既有探针形状的专项更强验证**——docs/09 §7.1 待办 2 在本轮**未关闭**：按本轮证据只能标记为“probe13 形状下未复现”，不能宣布穷尽关闭。
 
 ### 4.4 结论与边界
 
@@ -106,11 +108,11 @@
 
 ### 5.1 协议与预算
 
-完全复用 PR#4 gap1d 协议（提示词逐字节相同）：源端 macOS 隔离 HOME 4 轮（R1 建 5 文件×3 子目录含标记串 → R2 read/edit/shasum/wc/grep → R3 仅凭前文工具输出派生 `summary.txt` → R4 禁工具复述）；状态包 = `opencode session export --standalone` 的 JSON（**不含 opencode.db\*、shell 输出、日志、凭据**）；Mars 隔离 HOME 导入后跑 Q1–Q8（Q6/Q7 为同一磁盘探针命令的两次运行，Q8 为 read 工具探针）。跨主机轮**无 move-aside 步骤**：macOS 源路径从 Mars 天然不可达，Q6 起即处于 PR#4 需人工制造的“源不可达”条件。
+完全复用 PR#4 gap1d 协议（提示词逐字节相同）：源端 macOS 隔离 HOME 4 轮（R1 建 4 文件——docs/spec.md、data/config.json、src/handler.py、README.txt，分布于 3 子目录 + 根，均含 KEY 标记串 → R2 read/edit/shasum/wc/grep → R3 仅凭前文工具输出派生 `summary.txt`（全 session 共 5 文件）→ R4 禁工具复述）；状态包 = `opencode session export --standalone` 的 JSON（**不含 opencode.db\*、shell 输出、日志、凭据**）；Mars 隔离 HOME 导入后跑 Q1–Q8（Q6/Q7 为同一磁盘探针命令的两次运行，Q8 为 read 工具探针）。跨主机轮**无 move-aside 步骤**：macOS 源路径从 Mars 天然不可达，Q6 起即处于 PR#4 需人工制造的“源不可达”条件。
 
 预算口径（如实）：以 `opencode run` 调用为计数单位——构造 4 / 上限 12，总额 **12 / 20**（源 4 + 目标 8），未触发 BUDGET-STOP。可观测 `step_finish` 21 次；按 PR#4 的保守计数器口径（steps+1，含不可见的标题生成请求）折算约 33——与 PR#4 自身“run 数 12（源 4 轮 + 目标 8 问）→ 计数器 34”同一比例关系。tokens 合计 input 30071 / output 3661 / reasoning 2770 / cache.read 160704，`cost=0`。
 
-源 session：`ses_d73b030d7ffezfcbbZCeWa5z8o`，18 条消息，15 次工具调用（write×5、shell×5、read×2、edit×1、grep×1）。
+源 session：`ses_d73b030d7ffezfcbbZCeWa5z8o`，18 条消息，**14 次工具调用**（按轮 R1:5 / R2:6 / R3:3 / R4:0；按工具 write×5、shell×5、read×2、edit×1、grep×1；与 `export-source.json`、`tool-evidence.txt` 及 source-round 事件流逐一核对一致）。
 
 ### 5.2 状态包传输与秘密
 
@@ -134,7 +136,7 @@
 | 1 新进程 CLI list | session 在列表（1） |
 | 2 新进程 CLI export | 45 条消息（18 导入 + 27 新增） |
 | 3 HTTP API（Mars 上新起 `opencode serve`，隔离 HOME） | `/api/session` 含该 session；`/api/session/<id>/message` 45 条；`/api/experimental/.../export?sanitize=false` 45 条；**API 导出与 CLI 导出的 messages 与 info 经 `jq -S` 规范化后 sha 完全一致**（`api-vs-cli-export.txt`） |
-| 4 SQLite schema 级 | **PASS ×2**（Mars 上对 CLI 导出与 API 导出各验一次；本地对拉回的 `opencode.db(+wal/shm)` 独立复验再次 PASS）：45/46…45 条消息与导出逐条一致、孤儿 part 0、id 不匹配 0、无内容双存 |
+| 4 SQLite schema 级 | **PASS ×3**（Mars 上对 CLI 导出与 API 导出各验一次；本地对拉回的 `opencode.db(+wal/shm)` 独立复验第三次 PASS）：45/45 条消息与导出逐条一致、孤儿 part 0、id 不匹配 0、无内容双存 |
 
 存储形态不对称与 PR#4 一致（跨主机复现）：导入 18 条 **0 part 行**、内容内联在消息行；新增 27 条为空内联数组 + **22 条 part 行分布在 11 条 assistant 消息上**（`session_v2.path` 与 `info.subpath` 同值）。
 
@@ -170,6 +172,7 @@
 4. **被跟踪文件 `experiments/p0/results/run.log` 被追加**（lib.sh log 落点）：追加行另存 `run-log-appendix-source-side.txt` 后 `git checkout --` 还原，树内无跟踪文件改动。
 5. **rustc 版本差异**：Mars stable 1.97.1 vs 容器轮 1.100.x vs 本机 1.100.0；本轮全部测试在 1.97.1 下通过，如实记录。
 6. **P0_ROOT 口径**：源端隔离根落在环境变量既有的 `/tmp/evoremote-p0`（PR#4 同款根），未使用计划中的 opencode 临时目录；隔离断言（XDG 全部在根内）全程生效。
+7. **7-r1 复审修正（RequestChanges，全部为归档文本/证据一致性，零产品改动）**：工具调用计数 15→14（按轮 5+6+3+0，与 `export-source.json`/`tool-evidence.txt`/事件流核对）；R1 文件数 5→4（`summary.txt` 系 R3 派生，全 session 共 5 文件）；§4 标题与 §4.2/§4.3 改为“待办 1 部分闭合（缺 mainline 阴性/阳性对照）、待办 2 未关闭”；`summary.txt` 预算字段按 12/20 口径重新生成（复用 `gap1d-evidence.sh`，`$W/llm-calls.count=12`、`LLM_CALL_BUDGET=20`，计数单位为本轮的 `opencode run` 次数，权威口径见 §5.1；说明见 `generated-artifacts-postprocess.txt`）；`levels.txt`/`summary.txt` 的 L4 行 "after move" 标签改为 "cross-host (no move step)"（本轮无 move 步骤，修改为机械 sed 并留痕）；§5.4 SQLite 记为 PASS ×3、"45/46…45" 笔误改 45/45；§1 git 版本/HTTP/2 重试补录 `clone-environment-notes.txt`。
 
 ## 7. 未验证项与边界（沿用 + 新增）
 

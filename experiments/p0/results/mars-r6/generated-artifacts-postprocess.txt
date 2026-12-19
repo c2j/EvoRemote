@@ -1,0 +1,45 @@
+Post-processing record for generated evidence artifacts (round 6, review 7-r1 fixes).
+
+What was re-generated and why
+-----------------------------
+`summary.txt` (and every other evidence file) was regenerated mechanically by re-running
+`experiments/p0/gap1d-evidence.sh` (zero model calls, deterministic inputs) with these
+round-6-specific inputs, so the budget fields match the round's authoritative accounting
+(docs/10 section 5.1) instead of the script's PR#4-era defaults:
+
+- `W=/tmp/evoremote-p0/mars-r6` with `$W/llm-calls.count` = `12`
+  (round-6 unit: `opencode run` invocations; 4 source + 8 target; see `llm-runs.txt` and
+  `llm-runs-provenance.txt`)
+- `P0_LLM_CREDENTIALS=/tmp/evoremote-p0/mars-r6/cred-cap20.env` — a scratch copy of
+  `/tmp/llm-credentials.env` (0600, outside the repo, same key material) with
+  `LLM_CALL_BUDGET="20"` so the script's `budget (cap)` line reads 20
+- `OUT=experiments/p0/results/mars-r6`
+
+Verification of the regeneration: `git diff` against the previously committed evidence
+showed exactly one changed file (`summary.txt`) with exactly two changed lines:
+`budget (cap): 500 -> 20` and `model calls used (counter): 0 -> 12`. All other generated
+files (levels.txt, level-L1..L4.txt, path-inventory.*, derived-facts.txt, tool-evidence.txt,
+imported-src/dst-messages.json, secret-scan.txt, sqlite-integrity.*) were byte-identical.
+
+Unit semantics (explicit, to avoid a hidden mismatch)
+-----------------------------------------------------
+The `model calls used (counter)` field of the gap1d summary originally counted in the
+PR#4 convention (observable `step_finish` steps + 1 per run, including the invisible
+title-generation request). For round 6 the populated value `12` is in the task's unit:
+`opencode run` invocations (construction 4/12, total 12/20). Under the PR#4-style
+steps+1 convention the same session would read ~33 — the same relationship as PR#4's own
+"12 runs -> counter 34" (docs/07). The authoritative budget record for round 6 is
+docs/10 section 5.1 and `llm-runs.txt`; this summary field is populated for continuity
+with the PR#4 report format only.
+
+Manual annotation applied after regeneration (mechanical sed, disclosed)
+------------------------------------------------------------------------
+The generated `levels.txt` and `summary.txt` hardcode the label "after move:" on the L4
+line (a leftover of the gap1d same-host move-aside design). Round 6 has no move-aside step
+(docs/10 section 5.1), so after regeneration the following sed was applied to both files:
+
+    sed -i '' 's/after move:/cross-host (no move step):/' levels.txt summary.txt
+
+Result: `L4     cross-host (no move step): rel_ok=0 abs_ok=0 read=error     NOT ESTABLISHED`
+in both files; zero occurrences of the old label remain. No other generated content was
+hand-edited.
