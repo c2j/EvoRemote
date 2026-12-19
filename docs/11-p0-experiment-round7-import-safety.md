@@ -1,7 +1,7 @@
 # P0 第 7 轮：导入安全与 L4 关闭——适配器上线的跨主机复跑
 
 - 日期：2026-12-19。
-- 基线：分支 `c2j/p0-round6-import-safety` 已 rebase 到 `bafb395`（PR#7 的 7-r1 归档修正之上；main `620ebae` + docs/10 合入 + 本轮产品改动），Mars clone `~/workspace/CODE/EvoRemote` 同分支（head 见 `experiments/p0/results/mars-r7/mars-clone-head.txt`）。
+- 基线：分支 `c2j/p0-round6-import-safety` 已 rebase 到 `bafb395`（PR#7 的 7-r1 归档修正之上；main `620ebae` + docs/10 合入 + 本轮产品改动），Mars clone `~/workspace/CODE/EvoRemote` 同分支（head 见 `experiments/p0/results/mars-r7/mars-clone-head.txt`，含重录时间与原因：r2 复审时从 `371fd7e` 同步到 `4579639`，差异仅 3 个 evidence 文件）。
 - 性质：**产品改动 + 跨主机验证轮**。产品改动面 = `crates/evoremote-controller`（新增 `src/session_portability.rs`、`examples/session_migrate.rs` 驱动、lib.rs 挂载模块声明、Cargo.toml/Cargo.lock 增 sha2 依赖）；`evoremote-protocol` 未动。实验脚本 = `experiments/p0/mars-r7.sh`（源端/push/取证/mars-test）、`experiments/p0/mars-r7-target.sh`（目标端独立脚本）、`experiments/p0/mars-r7-mutation.sh`（变异验证）。
 - 前置：docs/07（PR#4 判定表的适配器义务）、docs/10（第 6 轮：跨主机 L4 不成立、124/124 路径引用零改写）。
 - 关闭的缺口（docs/10 §5.5/§5.3）：①路径引用结构化迁移（124/124 零改写 → 显式映射改写 + 结构化标注）；②导入安全（session id 冲突静默、subpath 穿越）；③工具产物携带（L4 全 MISSING 的根因）。
