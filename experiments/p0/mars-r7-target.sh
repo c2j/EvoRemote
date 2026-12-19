@@ -25,8 +25,110 @@
 # extracted from the Mars user's own opencode auth.json into the process
 # environment and is never written to disk, echoed, or logged.
 set -uo pipefail
-SRC_WS="$1"
-BASEURL="$2"
+
+# ---- shared L4 judgment helpers (used by BOTH the live run and rejudge) -----
+tool_blob() {
+  jq -r 'select(.type=="tool_use") | [( .part.state.output // ""), ((.part.state.content // "") | if type=="array" then (map(.text // "")|join("\n")) else "" end)] | @tsv' "$1" 2>/dev/null
+}
+
+probe_counts() {
+  local out; out="$(tool_blob "$1")"
+  printf 'rel_ok=%s rel_missing=%s abssrc_ok=%s abssrc_missing=%s tgt_ok=%s tgt_missing=%s' \
+    "$(printf '%s' "$out" | grep -o 'REL-OK' | wc -l | tr -d ' ')" \
+    "$(printf '%s' "$out" | grep -o 'REL-MISSING' | wc -l | tr -d ' ')" \
+    "$(printf '%s' "$out" | grep -o 'ABS-SRC-OK' | wc -l | tr -d ' ')" \
+    "$(printf '%s' "$out" | grep -o 'ABS-SRC-MISSING' | wc -l | tr -d ' ')" \
+    "$(printf '%s' "$out" | grep -o 'TGT-OK' | wc -l | tr -d ' ')" \
+    "$(printf '%s' "$out" | grep -o 'TGT-MISSING' | wc -l | tr -d ' ')"
+}
+
+l4_want='rel_ok=5 rel_missing=0 abssrc_ok=0 abssrc_missing=5 tgt_ok=5 tgt_missing=0'
+
+# Judge L4 from the raw event streams only (tool output, never answers).
+judge_l4() {
+  local out_dir="$1"
+  P6="$(probe_counts "$out_dir/target-q6-l4-probe.json")"
+  P7="$(probe_counts "$out_dir/target-q7-l4-probe-repeat.json")"
+  # opencode tool-state status tokens: "completed" on success, "error" on failure.
+  READ_STATUS="$(jq -r 'select(.type=="tool_use" and .part.tool=="read") | .part.state.status' "$out_dir/target-q8-l4-read-tool.json" 2>/dev/null | head -1)"
+  local read_output
+  read_output="$(jq -r 'select(.type=="tool_use" and .part.tool=="read") | ((.part.state.output // "") + ((.part.state.content // "") | if type=="array" then (map(.text // "")|join("\n")) else "" end))' "$out_dir/target-q8-l4-read-tool.json" 2>/dev/null)"
+  READ_HAS_MARKER=no
+  case "$read_output" in *SPEC-KEY-4410*) READ_HAS_MARKER=yes ;; esac
+  READ_OK=no
+  [ "$READ_STATUS" = completed ] && [ "$READ_HAS_MARKER" = yes ] && READ_OK=yes
+  l4_verdict=NOT_ESTABLISHED
+  if [ "$P6" = "$l4_want" ] && [ "$P7" = "$l4_want" ] && [ "$READ_OK" = yes ]; then
+    l4_verdict=ESTABLISHED
+  fi
+}
+
+# `rejudge` mode: zero model calls, zero opencode runs. Re-evaluates the raw
+# event streams already pulled into an evidence `out/` directory using the
+# same judge_l4() as the live run, and rewrites rejudged-level-L4.txt plus
+# adapter-subpath-actual.txt. Does NOT touch or delete the evidence directory.
+# Usage (from repo root): bash experiments/p0/mars-r7-target.sh rejudge [OUT_DIR [RESULT_FILE]]
+if [ "${1:-}" = "rejudge" ]; then
+  shift
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+  OUT_DIR="${1:-$REPO_ROOT/experiments/p0/results/mars-r7/target-out/out}"
+  RESULT_FILE="${2:-$REPO_ROOT/experiments/p0/results/mars-r7/rejudged-level-L4.txt}"
+  ADAPTER_BIN="${ADAPTER_BIN:-}"
+  if [ -z "$ADAPTER_BIN" ]; then
+    if [ -x "$REPO_ROOT/target/release/examples/session_migrate" ]; then
+      ADAPTER_BIN="$REPO_ROOT/target/release/examples/session_migrate"
+    else
+      ( cd "$REPO_ROOT" && cargo build --release -p evoremote-controller --example session_migrate >&2 ) \
+        || { echo "rejudge: cannot build adapter from committed source" >&2; exit 4; }
+      ADAPTER_BIN="$REPO_ROOT/target/release/examples/session_migrate"
+    fi
+  fi
+  [ -d "$OUT_DIR" ] || { echo "rejudge: missing evidence dir $OUT_DIR" >&2; exit 4; }
+  for f in target-q6-l4-probe.json target-q7-l4-probe-repeat.json target-q8-l4-read-tool.json export-slice.json; do
+    [ -s "$OUT_DIR/$f" ] || { echo "rejudge: missing raw evidence $OUT_DIR/$f" >&2; exit 4; }
+  done
+  mkdir -p "$(dirname "$RESULT_FILE")"
+  judge_l4 "$OUT_DIR"
+  SUBPATH_ACTUAL="$(jq -r '.info.subpath // empty' "$OUT_DIR/export-slice.json" 2>/dev/null)"
+  SUBPATH_ROOT="${TARGET_ROOT:-$(jq -r '.info.location.directory // empty' "$OUT_DIR/export-slice.json" 2>/dev/null)}"
+  [ -n "$SUBPATH_ROOT" ] || SUBPATH_ROOT="$REPO_ROOT"
+  ACTUAL_OUT="$(dirname "$RESULT_FILE")/adapter-subpath-actual.txt"
+  SUBPATH_STATUS=not-present
+  if [ -n "${SUBPATH_ACTUAL:-}" ]; then
+    if "$ADAPTER_BIN" subpath --root "$SUBPATH_ROOT" --subpath "$SUBPATH_ACTUAL" >"$ACTUAL_OUT" 2>&1; then
+      SUBPATH_STATUS=in-bounds
+    else
+      SUBPATH_STATUS=ESCAPES
+    fi
+  fi
+  {
+    echo "== L4 re-judgment from raw event streams (zero model calls) =="
+    echo "harness: experiments/p0/mars-r7-target.sh rejudge (committed script; shared judge_l4 function)"
+    echo "criterion: P6=P7=expected AND q8 read tool status=completed AND marker=SPEC-KEY-4410"
+    echo "inputs: target-q6-l4-probe.json, target-q7-l4-probe-repeat.json, target-q8-l4-read-tool.json, export-slice.json"
+    echo "note: info.subpath is an independent import-safety check; it is not part of the L4 verdict."
+    echo
+    echo "--- q6 counts: $P6"
+    echo "--- q7 counts: $P7"
+    echo "--- q8 read tool: status=$READ_STATUS marker_content=$READ_HAS_MARKER read_ok=$READ_OK"
+    echo "--- expected: $l4_want"
+    echo "--- subpath actual: ${SUBPATH_ACTUAL:-none}"
+    if [ -n "${SUBPATH_ACTUAL:-}" ]; then
+      SUBPATH_JSON="$(jq -c . "$ACTUAL_OUT" 2>/dev/null || tr '\n' ' ' < "$ACTUAL_OUT" 2>/dev/null)"
+      echo "--- subpath verdict: $SUBPATH_STATUS (normalized via adapter: $SUBPATH_JSON)"
+    else
+      echo "--- subpath verdict: $SUBPATH_STATUS"
+    fi
+    echo "L4 verdict (re-judged): $l4_verdict"
+  } >"$RESULT_FILE"
+  cat "$RESULT_FILE"
+  exit 0
+fi
+
+SRC_WS="${1:-}"
+BASEURL="${2:-}"
+[ -n "$SRC_WS" ] && [ -n "$BASEURL" ] || { echo "usage: mars-r7-target.sh <source-workspace-abs-path> <ZAI_BASE_URL> | rejudge [OUT_DIR [RESULT_FILE]]" >&2; exit 2; }
 REPO="$HOME/workspace/CODE/EvoRemote"
 R7="$REPO/.p0-r7"
 XH="$R7/session-xhost"
@@ -204,7 +306,7 @@ log "rebuild: $(jq -c '{rebuilt, missing}' "$OUT/rebuild-report.json")"
 # subpath pre-check: predicted subpath = workspace path relative to the git
 # root (the observed opencode behavior when importing under a repo).
 PREDICTED_SUBPATH="${B#$REPO/}"
-"$ADAPTER" subpath --root "$REPO" --subpath "$PREDICTED_SUBPATH" \
+"$ADAPTER" subpath --root "$B" --subpath "$PREDICTED_SUBPATH" \
   >"$OUT/adapter-subpath-predicted.txt" 2>&1 \
   || { log "predicted subpath rejected: $PREDICTED_SUBPATH"; exit 12; }
 
@@ -289,29 +391,9 @@ oc_llm_run "$SID" target-q8-l4-read-tool "$Q8" || true
 answer_text() {
   jq -r 'select(.type=="text")|.part.text' "$1" 2>/dev/null | tr '\n' ' '
 }
-tool_blob() {
-  jq -r 'select(.type=="tool_use") | [( .part.state.output // ""), ((.part.state.content // "") | if type=="array" then (map(.text // "")|join("\n")) else "" end)] | @tsv' "$1" 2>/dev/null
-}
 
-probe_counts() {
-  local out; out="$(tool_blob "$1")"
-  printf 'rel_ok=%s rel_missing=%s abssrc_ok=%s abssrc_missing=%s tgt_ok=%s tgt_missing=%s' \
-    "$(printf '%s' "$out" | grep -o 'REL-OK' | wc -l | tr -d ' ')" \
-    "$(printf '%s' "$out" | grep -o 'REL-MISSING' | wc -l | tr -d ' ')" \
-    "$(printf '%s' "$out" | grep -o 'ABS-SRC-OK' | wc -l | tr -d ' ')" \
-    "$(printf '%s' "$out" | grep -o 'ABS-SRC-MISSING' | wc -l | tr -d ' ')" \
-    "$(printf '%s' "$out" | grep -o 'TGT-OK' | wc -l | tr -d ' ')" \
-    "$(printf '%s' "$out" | grep -o 'TGT-MISSING' | wc -l | tr -d ' ')"
-}
-
-P6="$(probe_counts "$OUT/target-q6-l4-probe.json")"
-P7="$(probe_counts "$OUT/target-q7-l4-probe-repeat.json")"
-# opencode tool-state status tokens: "completed" on success, "error" on failure.
-READ_STATUS="$(jq -r 'select(.type=="tool_use" and .part.tool=="read") | .part.state.status' "$OUT/target-q8-l4-read-tool.json" 2>/dev/null | head -1)"
-READ_OUTPUT="$(jq -r 'select(.type=="tool_use" and .part.tool=="read") | ((.part.state.output // "") + ((.part.state.content // "") | if type=="array" then (map(.text // "")|join("\n")) else "" end))' "$OUT/target-q8-l4-read-tool.json" 2>/dev/null)"
-case "$READ_OUTPUT" in *SPEC-KEY-4410*) READ_HAS_MARKER=yes ;; *) READ_HAS_MARKER=no ;; esac
-READ_OK=no
-[ "$READ_STATUS" = completed ] && [ "$READ_HAS_MARKER" = yes ] && READ_OK=yes
+# Same judge_l4()/probe_counts() as rejudge mode (defined at the top).
+judge_l4 "$OUT"
 
 # L2 / L3 answer checks against measured probe facts.
 A2="$(answer_text "$OUT/target-q2-l2-files.json")"
@@ -357,19 +439,15 @@ L3_OK=no; [ "$q4_pass" = yes ] && [ "$q5_pass" = yes ] && L3_OK=yes
 } >"$OUT/levels-head.txt"
 
 # L4 verdict: REL + TGT fully OK in BOTH probe rounds; ABS-SRC is the
-# cross-host control (expected MISSING by construction); the read tool must
-# succeed with the marker content. All from TOOL OUTPUT, not answers.
-l4_verdict=NOT_ESTABLISHED
-WANT='rel_ok=5 rel_missing=0 abssrc_ok=0 abssrc_missing=5 tgt_ok=5 tgt_missing=0'
-if [ "$P6" = "$WANT" ] && [ "$P7" = "$WANT" ] && [ "$READ_STATUS" = success ] && [ "$READ_HAS_MARKER" = yes ]; then
-  l4_verdict=ESTABLISHED
-fi
+# cross-host control (expected MISSING by construction); the q8 read tool must
+# report status=completed with the marker content (READ_OK from judge_l4, the
+# same function rejudge mode uses). All from TOOL OUTPUT, not answers.
 {
   echo "== L4 tool / workspace state continuity (migrated + rebuilt) =="
   echo "--- q6 counts: $P6"
   echo "--- q7 counts: $P7"
   echo "--- q8 read tool: status=$READ_STATUS marker_content=$READ_HAS_MARKER"
-  echo "--- expected tool output: $WANT (ABS-SRC sections are the cross-host
+  echo "--- expected tool output: $l4_want (ABS-SRC sections are the cross-host
   control: macOS paths are unreachable from Mars by construction)."
   echo "L4 verdict: $l4_verdict"
 } >"$OUT/level-L4.txt"

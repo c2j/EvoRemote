@@ -25,11 +25,11 @@
 
 use evoremote_controller::session_portability::{
     build_artifact_manifest, ensure_session_is_new, migrate_path_references, package_session_id,
-    parse_package, rebuild_artifacts, validate_subpath, AdapterError, ArtifactManifest,
-    PackagePolicy, PathMapping,
+    parse_package, rebuild_artifacts, validate_package_subpath, validate_subpath, AdapterError,
+    ArtifactManifest, PackagePolicy, PathMapping,
 };
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 fn fail(error: &AdapterError) -> ! {
@@ -49,6 +49,24 @@ fn read_file(path: &Path) -> Vec<u8> {
         eprintln!("cannot read {}: {error}", path.display());
         std::process::exit(2);
     })
+}
+
+/// Reads at most `limit` bytes; a larger input is rejected before parsing
+/// so an oversized package or manifest cannot exhaust memory.
+fn read_file_capped(path: &Path, limit: usize, label: &str) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if bytes.len() > limit {
+        return Err(format!(
+            "{label} {} is above the {limit} byte cap",
+            path.display()
+        ));
+    }
+    Ok(bytes)
 }
 
 fn write_file(path: &Path, content: &str) {
@@ -124,7 +142,12 @@ fn main() {
             );
         }
         "session-id" => {
-            let package = read_file(Path::new(&args.require("package")));
+            let package = read_file_capped(
+                Path::new(&args.require("package")),
+                policy.max_package_bytes,
+                "state package",
+            )
+            .unwrap_or_else(|reason| fail(&AdapterError::Package(reason)));
             let package = match parse_package(&package, &policy) {
                 Ok(package) => package,
                 Err(error) => fail(&error),
@@ -133,8 +156,18 @@ fn main() {
             println!("{id}");
         }
         "import-check" => {
-            let package_bytes = read_file(Path::new(&args.require("package")));
-            let manifest_bytes = read_file(Path::new(&args.require("manifest")));
+            let package_bytes = read_file_capped(
+                Path::new(&args.require("package")),
+                policy.max_package_bytes,
+                "state package",
+            )
+            .unwrap_or_else(|reason| fail(&AdapterError::Package(reason)));
+            let manifest_bytes = read_file_capped(
+                Path::new(&args.require("manifest")),
+                policy.max_manifest_bytes,
+                "artifact manifest",
+            )
+            .unwrap_or_else(|reason| fail(&AdapterError::Manifest(reason)));
             let existing_ids_bytes = read_file(Path::new(&args.require("existing-ids")));
             let source_root = PathBuf::from(args.require("source-root"));
             let target_root = PathBuf::from(args.require("target-root"));
@@ -149,11 +182,14 @@ fn main() {
                 Ok(package) => package,
                 Err(error) => fail(&error),
             };
-            let manifest = match ArtifactManifest::parse(&manifest_bytes) {
+            let manifest = match ArtifactManifest::parse(&manifest_bytes, &policy) {
                 Ok(manifest) => manifest,
                 Err(error) => fail(&error),
             };
             if let Err(error) = ensure_session_is_new(&package, &existing_ids) {
+                fail(&error);
+            }
+            if let Err(error) = validate_package_subpath(&package, &target_root, &policy) {
                 fail(&error);
             }
             let mapping = PathMapping {
@@ -184,15 +220,25 @@ fn main() {
             );
         }
         "rebuild" => {
-            let package = read_file(Path::new(&args.require("package")));
-            let manifest_bytes = read_file(Path::new(&args.require("manifest")));
+            let package = read_file_capped(
+                Path::new(&args.require("package")),
+                policy.max_package_bytes,
+                "state package",
+            )
+            .unwrap_or_else(|reason| fail(&AdapterError::Package(reason)));
+            let manifest_bytes = read_file_capped(
+                Path::new(&args.require("manifest")),
+                policy.max_manifest_bytes,
+                "artifact manifest",
+            )
+            .unwrap_or_else(|reason| fail(&AdapterError::Manifest(reason)));
             let workspace = PathBuf::from(args.require("workspace"));
             let out = PathBuf::from(args.require("out"));
             let package = match parse_package(&package, &policy) {
                 Ok(package) => package,
                 Err(error) => fail(&error),
             };
-            let manifest = match ArtifactManifest::parse(&manifest_bytes) {
+            let manifest = match ArtifactManifest::parse(&manifest_bytes, &policy) {
                 Ok(manifest) => manifest,
                 Err(error) => fail(&error),
             };

@@ -51,6 +51,8 @@ use std::path::{Component, Path, PathBuf};
 pub struct PackagePolicy {
     /// Maximum serialized state-package JSON size in bytes.
     pub max_package_bytes: usize,
+    /// Maximum serialized artifact-manifest JSON size in bytes.
+    pub max_manifest_bytes: usize,
     /// Maximum number of messages in a package.
     pub max_messages: usize,
     /// Maximum number of entries in an artifact manifest.
@@ -67,6 +69,7 @@ impl Default for PackagePolicy {
     fn default() -> Self {
         Self {
             max_package_bytes: 64 * 1024 * 1024,
+            max_manifest_bytes: 16 * 1024 * 1024,
             max_messages: 4_096,
             max_artifact_entries: 4_096,
             max_artifact_bytes: 16 * 1024 * 1024,
@@ -165,6 +168,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// One carried artifact: workspace-relative path plus content identity. The
 /// manifest intentionally carries no content bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArtifactEntry {
     /// Workspace-relative, normalized (`/`-separated, no `.`/`..` components).
     pub path: String,
@@ -175,6 +179,7 @@ pub struct ArtifactEntry {
 /// Entries the manifest build refused to carry, with the reason. Recorded
 /// explicitly instead of being dropped silently.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SkippedEntry {
     pub path: String,
     pub reason: String,
@@ -201,12 +206,17 @@ struct ManifestWire {
 
 pub const ARTIFACT_MANIFEST_SCHEMA_VERSION: u32 = 1;
 
-/// Files that must never enter a state package (docs/07 policy: no
-/// `opencode.db*`; the rest are belt-and-braces for the same rule).
-const PACKAGE_DENYLIST: &[&str] = &["opencode.db", "opencode.db-wal", "opencode.db-shm"];
+/// Files that must never enter a state package: the docs/07 policy forbids
+/// every `opencode.db*` file (main database, WAL/SHM, journals, and any
+/// future companion), matched by prefix rather than a fixed shortlist.
+const PACKAGE_DENYLIST_PREFIX: &str = "opencode.db";
 
 fn is_denylisted(file_name: &str) -> bool {
-    PACKAGE_DENYLIST.iter().any(|blocked| file_name == *blocked)
+    file_name.starts_with(PACKAGE_DENYLIST_PREFIX)
+}
+
+fn entry_file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 fn normalize_relative_path(raw: &str) -> Result<PathBuf, String> {
@@ -235,11 +245,20 @@ fn normalize_relative_path(raw: &str) -> Result<PathBuf, String> {
 }
 
 impl ArtifactManifest {
-    /// Parses a manifest produced by [`build_artifact_manifest`]. Unknown
-    /// fields are rejected so a manifest from a newer schema never silently
-    /// loses meaning, and every entry path must be a legal workspace-relative
-    /// path (a manifest is untrusted input).
-    pub fn parse(bytes: &[u8]) -> Result<Self, AdapterError> {
+    /// Parses a manifest produced by [`build_artifact_manifest`] as
+    /// untrusted input under `policy`: manifest size, entry count, per-entry
+    /// byte cap, unknown fields (top-level, entries and skipped), schema
+    /// version, path legality, hash shape and the `opencode.db*` denylist are
+    /// all enforced here. A manifest that violates any rule is rejected
+    /// loudly, never trimmed or silently accepted.
+    pub fn parse(bytes: &[u8], policy: &PackagePolicy) -> Result<Self, AdapterError> {
+        if bytes.len() > policy.max_manifest_bytes {
+            return Err(AdapterError::Manifest(format!(
+                "manifest is {} bytes, above the {} byte cap",
+                bytes.len(),
+                policy.max_manifest_bytes
+            )));
+        }
         let wire: ManifestWire = serde_json::from_slice(bytes)
             .map_err(|error| AdapterError::Manifest(error.to_string()))?;
         let manifest = ArtifactManifest {
@@ -254,6 +273,20 @@ impl ArtifactManifest {
                 manifest.schema_version
             )));
         }
+        if manifest.entries.len() > policy.max_artifact_entries {
+            return Err(AdapterError::Manifest(format!(
+                "manifest has {} entries, above the {} entry cap",
+                manifest.entries.len(),
+                policy.max_artifact_entries
+            )));
+        }
+        if manifest.skipped.len() > policy.max_artifact_entries {
+            return Err(AdapterError::Manifest(format!(
+                "manifest has {} skipped entries, above the {} entry cap",
+                manifest.skipped.len(),
+                policy.max_artifact_entries
+            )));
+        }
         for entry in &manifest.entries {
             if let Err(reason) = normalize_relative_path(&entry.path) {
                 return Err(AdapterError::Manifest(format!(
@@ -261,10 +294,30 @@ impl ArtifactManifest {
                     entry.path
                 )));
             }
+            if is_denylisted(entry_file_name(&entry.path)) {
+                return Err(AdapterError::Manifest(format!(
+                    "entry path {:?} matches the state-package denylist (opencode.db*)",
+                    entry.path
+                )));
+            }
+            if entry.bytes > policy.max_artifact_bytes {
+                return Err(AdapterError::Manifest(format!(
+                    "entry path {:?} is {} bytes, above the {} byte artifact cap",
+                    entry.path, entry.bytes, policy.max_artifact_bytes
+                )));
+            }
             if entry.sha256.len() != 64 || !entry.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
                 return Err(AdapterError::Manifest(format!(
                     "entry path {:?} has a malformed sha256",
                     entry.path
+                )));
+            }
+        }
+        for skipped in &manifest.skipped {
+            if let Err(reason) = normalize_relative_path(&skipped.path) {
+                return Err(AdapterError::Manifest(format!(
+                    "skipped path {:?} is illegal: {reason}",
+                    skipped.path
                 )));
             }
         }
@@ -428,6 +481,31 @@ pub fn ensure_session_is_new(
         return Err(AdapterError::SessionExists(id.to_owned()));
     }
     Ok(())
+}
+
+/// Import-safety check 2 applied to a parsed package: when `info.subpath` is
+/// present it must be a legal in-bounds relative location under `root`.
+/// Absent/null subpath is allowed (returns `Ok(None)`); a non-string value is
+/// rejected. The CLI import-check calls this so the check is not merely
+/// available in the library but actually enforced before migration/import.
+pub fn validate_package_subpath(
+    package: &Value,
+    root: &Path,
+    policy: &PackagePolicy,
+) -> Result<Option<SubpathValidation>, AdapterError> {
+    let document = package.get("data").unwrap_or(package);
+    let info = document.get("info");
+    let subpath = match info.and_then(|info| info.get("subpath")) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(subpath)) => subpath.clone(),
+        Some(other) => {
+            return Err(AdapterError::SubpathInvalid {
+                subpath: other.to_string(),
+                reason: "not a string".into(),
+            });
+        }
+    };
+    validate_subpath(root, &subpath, policy).map(Some)
 }
 
 /// Import-safety check 2: validate an `info.subpath` value against the target
@@ -764,12 +842,12 @@ fn overlapping(spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
 /// URLs first, then traversals, absolute, relative, bare — each pass sees the
 /// text with the previous passes' matches blanked, exactly like
 /// `tokens_of` in analyze_gap1d_paths.py.
-fn tokens_of(text: &str) -> Vec<(String, PathClass)> {
+fn tokens_spanned(text: &str) -> Vec<(usize, usize, String, PathClass)> {
     let mut buffer = text.as_bytes().to_vec();
     let mut out = Vec::new();
     let urls = overlapping(&find_urls(text));
     for (start, end) in &urls {
-        out.push((text[*start..*end].to_owned(), PathClass::Url));
+        out.push((*start, *end, text[*start..*end].to_owned(), PathClass::Url));
     }
     mask(&urls, &mut buffer);
     for (find, class) in [
@@ -784,11 +862,24 @@ fn tokens_of(text: &str) -> Vec<(String, PathClass)> {
         let haystack = String::from_utf8_lossy(&buffer).into_owned();
         let spans = overlapping(&find(&haystack));
         for (start, end) in &spans {
-            out.push((haystack[*start..*end].to_owned(), class));
+            out.push((
+                *start,
+                *end,
+                haystack[*start..*end].to_owned(),
+                class,
+            ));
         }
         mask(&spans, &mut buffer);
     }
     out
+}
+
+#[cfg(test)]
+fn tokens_of(text: &str) -> Vec<(String, PathClass)> {
+    tokens_spanned(text)
+        .into_iter()
+        .map(|(_, _, token, class)| (token, class))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -824,7 +915,8 @@ pub enum PathAction {
     /// A path inside file content or an edit payload: never rewritten, because
     /// those strings are the byte-identity the artifact rebuild verifies.
     KeptDerivationString,
-    /// URL, not a path reference: recorded, untouched, not counted.
+    /// URL, not a path reference: recorded, untouched, counted in the
+    /// separate `urls` summary bucket.
     Url,
 }
 
@@ -896,11 +988,12 @@ pub fn migrate_path_references(
     mapping: &PathMapping,
     manifest: &ArtifactManifest,
 ) -> Result<PathMigrationReport, AdapterError> {
-    let matched_roots = root_alias_set(&mapping.source_root);
-    let target_root_text = mapping.target_root.to_string_lossy().into_owned();
+    let source_root_text = normalize_mapping_root(&mapping.source_root, "source_root")?;
+    let target_root_text = normalize_mapping_root(&mapping.target_root, "target_root")?;
+    let matched_roots = root_alias_set(&mapping.source_root)?;
     let mut report = PathMigrationReport {
         mapping: PathMappingReport {
-            source_root: mapping.source_root.to_string_lossy().into_owned(),
+            source_root: source_root_text,
             target_root: target_root_text.clone(),
             matched_roots: matched_roots.clone(),
         },
@@ -1010,51 +1103,36 @@ fn migrate_value(
             let before = text.clone();
             let derivation = is_derivation_string(&field);
             let role = role_of(&field, part_type.as_deref());
-            let mut after = before.clone();
-            if !derivation {
-                for root in matched_roots {
-                    if root.is_empty() {
-                        continue;
-                    }
-                    after = after.replace(root.as_str(), target_root);
-                }
-            }
-            // Classification runs on the original text, like the analyzer.
-            for (token, class) in tokens_of(&before) {
-                let contains_source = matched_roots.iter().any(|root| token.contains(root.as_str()));
-                let contains_target = token.contains(target_root);
-                let (class, action, rewritten_to) = match class {
-                    PathClass::Url => (class, PathAction::Url, None),
-                    PathClass::RelTraversal => (class, PathAction::KeptTraversal, None),
-                    PathClass::AbsOther | PathClass::AbsSource | PathClass::AbsTarget => {
-                        if derivation {
-                            if contains_source {
-                                report.summary.kept_derivation_strings += 1;
+            let mut edits: Vec<(usize, usize, String)> = Vec::new();
+            // Classification and rewriting share one boundary-aware rule:
+            // a token is a source-root reference only when the root is a
+            // path-segment prefix (`root` alone or `root/...`), never a raw
+            // substring match (`/tmp/src-a2` is not under `/tmp/src-a`).
+            // URLs are a single token span and are never rewritten.
+            for (start, end, token, class) in tokens_spanned(&before) {
+                let matched_source = matched_roots
+                    .iter()
+                    .find(|root| matches_path_root(&token, root));
+                let contains_target = matches_path_root(&token, target_root);
+                let (class, action, rewritten_to) = if !derivation {
+                    match class {
+                        PathClass::Url => (class, PathAction::Url, None),
+                        PathClass::RelTraversal => (class, PathAction::KeptTraversal, None),
+                        PathClass::AbsOther | PathClass::AbsSource | PathClass::AbsTarget => {
+                            if let Some(root) = matched_source {
+                                let rewritten = format!("{target_root}{}", &token[root.len()..]);
+                                (
+                                    PathClass::AbsSource,
+                                    PathAction::Rewritten,
+                                    Some(rewritten),
+                                )
+                            } else if contains_target {
+                                (PathClass::AbsTarget, PathAction::KeptAbsoluteTarget, None)
                             } else {
-                                report.summary.kept_unmapped_absolute += 1;
+                                (PathClass::AbsOther, PathAction::KeptUnmappedAbsolute, None)
                             }
-                            (
-                                class,
-                                PathAction::KeptDerivationString,
-                                None,
-                            )
-                        } else if contains_source {
-                            (
-                                PathClass::AbsSource,
-                                PathAction::Rewritten,
-                                Some(rewrite_token(&token, matched_roots, target_root)),
-                            )
-                        } else if contains_target {
-                            (PathClass::AbsTarget, PathAction::KeptAbsoluteTarget, None)
-                        } else {
-                            (PathClass::AbsOther, PathAction::KeptUnmappedAbsolute, None)
                         }
-                    }
-                    PathClass::Rel => {
-                        if derivation {
-                            report.summary.kept_derivation_strings += 1;
-                            (class, PathAction::KeptDerivationString, None)
-                        } else {
+                        PathClass::Rel => {
                             let resolved = normalize_relative_path(&token)
                                 .map(|path| path.to_string_lossy().replace('\\', "/"))
                                 .unwrap_or_else(|_| token.clone());
@@ -1064,9 +1142,26 @@ fn migrate_value(
                                 (class, PathAction::KeptRelativeNoArtifact, None)
                             }
                         }
+                        PathClass::BareFile => (class, PathAction::KeptBareAmbiguous, None),
                     }
-                    PathClass::BareFile => (class, PathAction::KeptBareAmbiguous, None),
+                } else {
+                    let class = match class {
+                        PathClass::AbsOther | PathClass::AbsSource | PathClass::AbsTarget => {
+                            if matched_source.is_some() {
+                                PathClass::AbsSource
+                            } else if contains_target {
+                                PathClass::AbsTarget
+                            } else {
+                                PathClass::AbsOther
+                            }
+                        }
+                        other => other,
+                    };
+                    (class, PathAction::KeptDerivationString, None)
                 };
+                if let (PathAction::Rewritten, Some(rewritten)) = (action, rewritten_to.as_ref()) {
+                    edits.push((start, end, rewritten.clone()));
+                }
                 match action {
                     PathAction::Url => report.summary.urls += 1,
                     PathAction::Rewritten => report.summary.rewritten += 1,
@@ -1082,7 +1177,9 @@ fn migrate_value(
                     }
                     PathAction::KeptBareAmbiguous => report.summary.kept_bare_ambiguous += 1,
                     PathAction::KeptTraversal => report.summary.kept_traversal += 1,
-                    PathAction::KeptDerivationString => {}
+                    PathAction::KeptDerivationString => {
+                        report.summary.kept_derivation_strings += 1
+                    }
                 }
                 report.occurrences.push(PathOccurrence {
                     message: message_index,
@@ -1097,8 +1194,22 @@ fn migrate_value(
                     rewritten_to,
                 });
             }
-            if after != before {
-                *text = after;
+            if !edits.is_empty() {
+                edits.sort_by_key(|(start, _, _)| *start);
+                let mut after = String::with_capacity(before.len());
+                let mut last = 0usize;
+                for (start, end, rewritten) in edits {
+                    if start < last {
+                        continue;
+                    }
+                    after.push_str(&before[last..start]);
+                    after.push_str(&rewritten);
+                    last = end;
+                }
+                after.push_str(&before[last..]);
+                if after != before {
+                    *text = after;
+                }
             }
             Ok(())
         }
@@ -1187,27 +1298,55 @@ fn is_derivation_string(field: &str) -> bool {
         || field.ends_with(".state.input.newString")
 }
 
+/// A mapping root must be a non-empty, absolute, non-`/` path. An empty or
+/// relative root would turn boundary matching into nonsense (every token or a
+/// substring of every token); the filesystem root would rewrite everything,
+/// so both are rejected loudly before migration starts.
+fn normalize_mapping_root(root: &Path, role: &str) -> Result<String, AdapterError> {
+    let text = root.to_string_lossy();
+    if text.is_empty() {
+        return Err(AdapterError::IllegalPath {
+            path: text.into_owned(),
+            reason: format!("{role} must not be empty"),
+        });
+    }
+    if !root.is_absolute() {
+        return Err(AdapterError::IllegalPath {
+            path: text.into_owned(),
+            reason: format!("{role} must be absolute"),
+        });
+    }
+    let trimmed = text.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(AdapterError::IllegalPath {
+            path: text.into_owned(),
+            reason: format!("{role} must not be the filesystem root"),
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Boundary-aware path-root match: equal to the root, or starts with the root
+/// immediately followed by a `/` path separator. This eliminates prefix
+/// collisions such as `/tmp/src-a` matching `/tmp/src-a2`.
+fn matches_path_root(token: &str, root: &str) -> bool {
+    token.starts_with(root)
+        && (token.len() == root.len() || token.as_bytes().get(root.len()) == Some(&b'/'))
+}
+
 /// Every spelling of `root` that may appear in a transcript: the literal root
 /// plus the macOS `/tmp` ↔ `/private/tmp` aliases, longest first.
-fn root_alias_set(root: &Path) -> Vec<String> {
-    let mut set = vec![root.to_string_lossy().into_owned()];
-    let text = set[0].clone();
-    if let Some(rest) = text.strip_prefix("/private/tmp/") {
+fn root_alias_set(root: &Path) -> Result<Vec<String>, AdapterError> {
+    let literal = normalize_mapping_root(root, "source_root")?;
+    let mut set = vec![literal.clone()];
+    if let Some(rest) = literal.strip_prefix("/private/tmp/") {
         set.push(format!("/tmp/{rest}"));
-    } else if let Some(rest) = text.strip_prefix("/tmp/") {
+    } else if let Some(rest) = literal.strip_prefix("/tmp/") {
         set.push(format!("/private/tmp/{rest}"));
     }
     set.sort_by_key(|item| std::cmp::Reverse(item.len()));
     set.dedup();
-    set
-}
-
-fn rewrite_token(token: &str, roots: &[String], target: &str) -> String {
-    let mut rewritten = token.to_owned();
-    for root in roots {
-        rewritten = rewritten.replace(root.as_str(), target);
-    }
-    rewritten
+    Ok(set)
 }
 
 // ---------------------------------------------------------------------------
@@ -1385,6 +1524,13 @@ pub fn rebuild_artifacts(
     target_workspace: &Path,
     policy: &PackagePolicy,
 ) -> Result<RebuildReport, AdapterError> {
+    if manifest.entries.len() > policy.max_artifact_entries {
+        return Err(AdapterError::Manifest(format!(
+            "manifest has {} entries, above the {} entry cap",
+            manifest.entries.len(),
+            policy.max_artifact_entries
+        )));
+    }
     let target_root_text = target_workspace.to_string_lossy().into_owned();
     let derivation = derive_final_contents(package, target_workspace)?;
     let mut entries = Vec::new();
@@ -1392,7 +1538,24 @@ pub fn rebuild_artifacts(
     let mut missing = 0usize;
     let mut total_bytes = 0u64;
     for entry in &manifest.entries {
-        let failure = if let Some(error) = derivation.errors.get(&entry.path) {
+        // Policy caps are enforced here too, not only at parse time: a
+        // programmatically constructed manifest cannot bypass them.
+        let policy_failure = if is_denylisted(entry_file_name(&entry.path)) {
+            Some(format!(
+                "manifest entry {:?} matches the state-package denylist (opencode.db*); refusing to rebuild",
+                entry.path
+            ))
+        } else if entry.bytes > policy.max_artifact_bytes {
+            Some(format!(
+                "manifest entry {:?} is {} bytes, above the {} byte artifact cap; refusing to rebuild",
+                entry.path, entry.bytes, policy.max_artifact_bytes
+            ))
+        } else {
+            None
+        };
+        let failure = if let Some(reason) = policy_failure {
+            Some(reason)
+        } else if let Some(error) = derivation.errors.get(&entry.path) {
             Some(format!("not rebuildable: {error}"))
         } else {
             match derivation.contents.get(&entry.path) {
@@ -1447,7 +1610,9 @@ pub fn rebuild_artifacts(
                 Err(error) => {
                     entries.push(RebuildOutcome::Missing {
                         path: entry.path.clone(),
-                        reason: format!("write failed and was rolled back: {error}"),
+                        reason: format!(
+                            "write failed and the destination was left unchanged: {error}"
+                        ),
                     });
                     missing += 1;
                 }
@@ -1469,28 +1634,284 @@ pub fn rebuild_artifacts(
     })
 }
 
-/// Writes `bytes` to `workspace/<relative>` and verifies containment: the
-/// canonical path of the written file must stay inside the canonical
-/// workspace, so a pre-existing symlink in the target tree cannot redirect
-/// the rebuild outside it. On any failure the partial file is removed.
+/// Writes `bytes` to `workspace/<relative>` without ever following a symlink
+/// in the destination path. On Unix the write is anchored to directory file
+/// descriptors opened with `O_NOFOLLOW|O_DIRECTORY`, the destination file is
+/// checked with `fstatat(AT_SYMLINK_NOFOLLOW)`, content goes to a fresh
+/// `O_CREAT|O_EXCL|O_NOFOLLOW` temp file in the same directory and is moved
+/// into place with `renameat` (which replaces a directory entry and never
+/// follows a symlink). A final canonical-path check confirms containment. On
+/// any failure the temp file is removed and the destination is untouched —
+/// no write happens through a symlinked destination or parent directory.
+#[cfg(unix)]
+fn write_contained(workspace: &Path, relative: &str, bytes: &[u8]) -> Result<(), AdapterError> {
+    use std::ffi::{CString, OsStr};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let error = |reason: String| AdapterError::Io(std::io::Error::other(reason));
+    let normalized = normalize_relative_path(relative)
+        .map_err(|reason| error(format!("{relative:?}: {reason}")))?;
+    let canonical_workspace = std::fs::canonicalize(workspace)
+        .map_err(|e| error(format!("canonicalize workspace: {e}")))?;
+    let workspace_c = CString::new(canonical_workspace.as_os_str().as_bytes())
+        .map_err(|_| error("workspace path contains NUL".into()))?;
+    let workspace_fd = unsafe {
+        libc::open(
+            workspace_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if workspace_fd < 0 {
+        return Err(error(format!(
+            "open workspace: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let mut dir = unsafe { OwnedFd::from_raw_fd(workspace_fd) };
+
+    let mut parts: Vec<&OsStr> = Vec::new();
+    for component in normalized.components() {
+        match component {
+            Component::Normal(part) => parts.push(part),
+            other => {
+                return Err(error(format!(
+                    "{relative:?}: illegal path component {other:?}"
+                )));
+            }
+        }
+    }
+    let Some((file_name, parent_parts)) = parts.split_last() else {
+        return Err(error(format!("{relative:?}: empty path")));
+    };
+
+    for part in parent_parts {
+        let part_c = CString::new(part.as_bytes())
+            .map_err(|_| error(format!("{relative:?}: path component contains NUL")))?;
+        let open_child = |parent: &OwnedFd| unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                part_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        let mut child_fd = open_child(&dir);
+        if child_fd < 0 {
+            let open_error = std::io::Error::last_os_error();
+            if open_error.raw_os_error() == Some(libc::ENOENT) {
+                let rc = unsafe { libc::mkdirat(dir.as_raw_fd(), part_c.as_ptr(), 0o755) };
+                if rc < 0 {
+                    let mkdir_error = std::io::Error::last_os_error();
+                    if mkdir_error.raw_os_error() != Some(libc::EEXIST) {
+                        return Err(error(format!(
+                            "create directory {part:?}: {mkdir_error}"
+                        )));
+                    }
+                }
+                child_fd = open_child(&dir);
+            }
+            if child_fd < 0 {
+                let open_error = std::io::Error::last_os_error();
+                return Err(error(format!(
+                    "parent component {part:?} is not a real directory inside the workspace \
+                     (symlinks are refused): {open_error}"
+                )));
+            }
+        }
+        dir = unsafe { OwnedFd::from_raw_fd(child_fd) };
+    }
+
+    let name_c = CString::new(file_name.as_bytes())
+        .map_err(|_| error(format!("{relative:?}: file name contains NUL")))?;
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    let stat_rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name_c.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if stat_rc == 0 {
+        let kind = stat.st_mode & libc::S_IFMT;
+        if kind == libc::S_IFLNK {
+            return Err(error(format!(
+                "{relative:?} is a symlink; refusing to write through it"
+            )));
+        }
+        if kind != libc::S_IFREG {
+            return Err(error(format!(
+                "{relative:?} exists and is not a regular file; refusing to replace it"
+            )));
+        }
+    } else {
+        let stat_error = std::io::Error::last_os_error();
+        if stat_error.raw_os_error() != Some(libc::ENOENT) {
+            return Err(error(format!("stat {relative:?}: {stat_error}")));
+        }
+    }
+
+    let mut temp: Option<CString> = None;
+    let mut temp_fd = -1;
+    for _ in 0..16 {
+        let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.subsec_nanos())
+            .unwrap_or(0);
+        let candidate = format!(
+            ".evoremote-tmp-{}-{sequence}-{nanos}",
+            std::process::id()
+        );
+        let candidate_c = CString::new(candidate)
+            .map_err(|_| error("temp name contains NUL".into()))?;
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                candidate_c.as_ptr(),
+                libc::O_WRONLY
+                    | libc::O_CREAT
+                    | libc::O_EXCL
+                    | libc::O_NOFOLLOW
+                    | libc::O_CLOEXEC,
+                0o644,
+            )
+        };
+        if fd >= 0 {
+            temp_fd = fd;
+            temp = Some(candidate_c);
+            break;
+        }
+        let create_error = std::io::Error::last_os_error();
+        if create_error.raw_os_error() != Some(libc::EEXIST) {
+            return Err(error(format!("create temp file: {create_error}")));
+        }
+    }
+    let Some(temp_c) = temp else {
+        return Err(error("could not allocate a unique temp file".into()));
+    };
+    let temp_fd = unsafe { OwnedFd::from_raw_fd(temp_fd) };
+
+    let mut written = 0usize;
+    while written < bytes.len() {
+        let rc = unsafe {
+            libc::write(
+                temp_fd.as_raw_fd(),
+                bytes[written..].as_ptr().cast(),
+                bytes.len() - written,
+            )
+        };
+        if rc < 0 {
+            let write_error = std::io::Error::last_os_error();
+            if write_error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            let _ = unsafe { libc::unlinkat(dir.as_raw_fd(), temp_c.as_ptr(), 0) };
+            return Err(error(format!("write temp file: {write_error}")));
+        }
+        written += rc as usize;
+    }
+    drop(temp_fd);
+
+    let rename_rc = unsafe {
+        libc::renameat(
+            dir.as_raw_fd(),
+            temp_c.as_ptr(),
+            dir.as_raw_fd(),
+            name_c.as_ptr(),
+        )
+    };
+    if rename_rc < 0 {
+        let rename_error = std::io::Error::last_os_error();
+        let _ = unsafe { libc::unlinkat(dir.as_raw_fd(), temp_c.as_ptr(), 0) };
+        return Err(error(format!("rename into place: {rename_error}")));
+    }
+
+    let destination = canonical_workspace.join(&normalized);
+    let canonical_file = match std::fs::canonicalize(&destination) {
+        Ok(path) => path,
+        Err(canonical_error) => {
+            let _ = unsafe { libc::unlinkat(dir.as_raw_fd(), name_c.as_ptr(), 0) };
+            return Err(error(format!(
+                "canonicalize written file {}: {canonical_error}",
+                destination.display()
+            )));
+        }
+    };
+    if !canonical_file.starts_with(&canonical_workspace) {
+        let _ = unsafe { libc::unlinkat(dir.as_raw_fd(), name_c.as_ptr(), 0) };
+        return Err(error(format!(
+            "{relative:?} resolved outside the workspace via a symlink; write rejected"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
 fn write_contained(workspace: &Path, relative: &str, bytes: &[u8]) -> Result<(), AdapterError> {
     let error = |reason: String| AdapterError::Io(std::io::Error::other(reason));
     let normalized = normalize_relative_path(relative)
         .map_err(|reason| error(format!("{relative:?}: {reason}")))?;
-    let destination = workspace.join(&normalized);
-    if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| error(format!("create dirs: {e}")))?;
-    }
-    std::fs::write(&destination, bytes).map_err(|e| error(format!("write: {e}")))?;
-    // Containment: resolve symlinks on both sides and compare prefixes.
     let canonical_workspace = std::fs::canonicalize(workspace)
         .map_err(|e| error(format!("canonicalize workspace: {e}")))?;
-    let canonical_file = std::fs::canonicalize(&destination)
-        .map_err(|e| error(format!("canonicalize {}: {e}", destination.display())))?;
+    let destination = canonical_workspace.join(&normalized);
+    if let Ok(metadata) = std::fs::symlink_metadata(&destination) {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(error(format!(
+                "{relative:?} exists and is not a regular file; refusing to replace it"
+            )));
+        }
+    }
+    let parent = destination
+        .parent()
+        .ok_or_else(|| error(format!("{relative:?}: no parent")))?;
+    std::fs::create_dir_all(parent).map_err(|e| error(format!("create dirs: {e}")))?;
+    let canonical_parent = std::fs::canonicalize(parent)
+        .map_err(|e| error(format!("canonicalize parent: {e}")))?;
+    if !canonical_parent.starts_with(&canonical_workspace) {
+        return Err(error(format!(
+            "{relative:?} parent resolved outside the workspace via a symlink; write rejected"
+        )));
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temp = canonical_parent.join(format!(
+        ".evoremote-tmp-{}-{nanos}",
+        std::process::id()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|e| error(format!("create temp file: {e}")))?;
+    use std::io::Write;
+    if let Err(io_error) = file.write_all(bytes) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error(format!("write temp file: {io_error}")));
+    }
+    drop(file);
+    if let Err(rename_error) = std::fs::rename(&temp, &destination) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error(format!("rename into place: {rename_error}")));
+    }
+    let canonical_file = match std::fs::canonicalize(&destination) {
+        Ok(path) => path,
+        Err(canonical_error) => {
+            let _ = std::fs::remove_file(&destination);
+            return Err(error(format!(
+                "canonicalize written file: {canonical_error}"
+            )));
+        }
+    };
     if !canonical_file.starts_with(&canonical_workspace) {
         let _ = std::fs::remove_file(&destination);
         return Err(error(format!(
-            "{relative:?} resolved outside the workspace via a symlink; rolled back"
+            "{relative:?} resolved outside the workspace via a symlink; write rejected"
         )));
     }
     Ok(())
@@ -1559,7 +1980,7 @@ mod tests {
             assert_eq!(manifest.skipped[0].reason, "symlink not followed");
         }
         // Round trip.
-        let parsed = ArtifactManifest::parse(manifest.to_json_pretty().unwrap().as_bytes()).unwrap();
+        let parsed = ArtifactManifest::parse(manifest.to_json_pretty().unwrap().as_bytes(), &policy()).unwrap();
         assert_eq!(parsed, manifest);
     }
 
@@ -1571,6 +1992,18 @@ mod tests {
             build_artifact_manifest(&ws, &policy()),
             Err(AdapterError::Manifest(reason)) if reason.contains("opencode.db")
         ));
+
+        for denied in ["opencode.db-journal", "opencode.db-any"] {
+            let ws = workspace_with(&[("README.txt", "x")]);
+            std::fs::write(ws.join(denied), b"db").unwrap();
+            assert!(
+                matches!(
+                    build_artifact_manifest(&ws, &policy()),
+                    Err(AdapterError::Manifest(reason)) if reason.contains("opencode.db")
+                ),
+                "{denied} must be refused by the prefix denylist"
+            );
+        }
 
         let ws2 = workspace_with(&[("big.bin", "x")]);
         let mut tight = policy();
@@ -1585,27 +2018,139 @@ mod tests {
     fn manifest_parse_rejects_unknown_fields_bad_paths_and_bad_hashes() {
         let bad = br#"{"schema_version":1,"source_root":"/x","entries":[],"skipped":[],"extra":1}"#;
         assert!(matches!(
-            ArtifactManifest::parse(bad),
+            ArtifactManifest::parse(bad, &policy()),
             Err(AdapterError::Manifest(_))
+        ));
+        let entry_extra = br#"{"schema_version":1,"source_root":"/x","entries":[{"path":"a.txt","sha256":"0000000000000000000000000000000000000000000000000000000000000000","bytes":1,"extra":1}],"skipped":[]}"#;
+        assert!(matches!(
+            ArtifactManifest::parse(entry_extra, &policy()),
+            Err(AdapterError::Manifest(reason)) if reason.contains("unknown field")
+        ));
+        let skipped_extra = br#"{"schema_version":1,"source_root":"/x","entries":[],"skipped":[{"path":"a.txt","reason":"x","extra":1}]}"#;
+        assert!(matches!(
+            ArtifactManifest::parse(skipped_extra, &policy()),
+            Err(AdapterError::Manifest(reason)) if reason.contains("unknown field")
         ));
         let traversal =
             br#"{"schema_version":1,"source_root":"/x","entries":[{"path":"../x","sha256":"aa","bytes":1}],"skipped":[]}"#;
         assert!(matches!(
-            ArtifactManifest::parse(traversal),
+            ArtifactManifest::parse(traversal, &policy()),
             Err(AdapterError::Manifest(reason)) if reason.contains("illegal")
         ));
         let bad_hash =
             br#"{"schema_version":1,"source_root":"/x","entries":[{"path":"a.txt","sha256":"zz","bytes":1}],"skipped":[]}"#;
         assert!(matches!(
-            ArtifactManifest::parse(bad_hash),
+            ArtifactManifest::parse(bad_hash, &policy()),
             Err(AdapterError::Manifest(reason)) if reason.contains("sha256")
         ));
         let wrong_schema =
             br#"{"schema_version":99,"source_root":"/x","entries":[],"skipped":[]}"#;
         assert!(matches!(
-            ArtifactManifest::parse(wrong_schema),
+            ArtifactManifest::parse(wrong_schema, &policy()),
             Err(AdapterError::Manifest(reason)) if reason.contains("schema_version")
         ));
+    }
+
+    #[test]
+    fn manifest_parse_enforces_size_entry_and_artifact_caps() {
+        let hash = sha256_hex(b"x");
+        let too_big_manifest = format!(
+            r#"{{"schema_version":1,"source_root":"/x","entries":[],"skipped":[]}}"#
+        );
+        let mut tiny = policy();
+        tiny.max_manifest_bytes = 10;
+        assert!(matches!(
+            ArtifactManifest::parse(too_big_manifest.as_bytes(), &tiny),
+            Err(AdapterError::Manifest(reason)) if reason.contains("byte cap")
+        ));
+
+        let entries: Vec<_> = (0..3)
+            .map(|i| {
+                json!({
+                    "path": format!("f{i}.txt"),
+                    "sha256": hash,
+                    "bytes": 1
+                })
+            })
+            .collect();
+        let many = serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "source_root": "/x",
+            "entries": entries,
+            "skipped": []
+        }))
+        .unwrap();
+        let mut entry_cap = policy();
+        entry_cap.max_artifact_entries = 2;
+        assert!(matches!(
+            ArtifactManifest::parse(&many, &entry_cap),
+            Err(AdapterError::Manifest(reason)) if reason.contains("entry cap")
+        ));
+
+        let skipped: Vec<_> = (0..3)
+            .map(|i| json!({"path": format!("link{i}"), "reason": "symlink not followed"}))
+            .collect();
+        let many_skipped = serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "source_root": "/x",
+            "entries": [],
+            "skipped": skipped
+        }))
+        .unwrap();
+        assert!(matches!(
+            ArtifactManifest::parse(&many_skipped, &entry_cap),
+            Err(AdapterError::Manifest(reason)) if reason.contains("skipped") && reason.contains("entry cap")
+        ));
+
+        let oversized = serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "source_root": "/x",
+            "entries": [{"path": "big.bin", "sha256": hash, "bytes": 17}],
+            "skipped": []
+        }))
+        .unwrap();
+        let mut byte_cap = policy();
+        byte_cap.max_artifact_bytes = 16;
+        assert!(matches!(
+            ArtifactManifest::parse(&oversized, &byte_cap),
+            Err(AdapterError::Manifest(reason)) if reason.contains("artifact cap")
+        ));
+    }
+
+    #[test]
+    fn manifest_parse_enforces_denylist_prefix_on_entries() {
+        let hash = sha256_hex(b"x");
+        for path in [
+            "opencode.db",
+            "nested/opencode.db-wal",
+            "nested/opencode.db-shm",
+            "opencode.db-journal",
+            "opencode.db-any-future-companion",
+        ] {
+            let manifest = serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "source_root": "/x",
+                "entries": [{"path": path, "sha256": hash, "bytes": 1}],
+                "skipped": []
+            }))
+            .unwrap();
+            assert!(
+                matches!(
+                    ArtifactManifest::parse(&manifest, &policy()),
+                    Err(AdapterError::Manifest(reason)) if reason.contains("opencode.db")
+                ),
+                "path {path:?} must be rejected by manifest parse"
+            );
+        }
+        // A lookalike that does not start with the prefix stays legal.
+        let legal = serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "source_root": "/x",
+            "entries": [{"path": "notes-opencode.db.md", "sha256": hash, "bytes": 1}],
+            "skipped": []
+        }))
+        .unwrap();
+        ArtifactManifest::parse(&legal, &policy()).unwrap();
     }
 
     // -- package parsing / session conflict -----------------------------------
@@ -1717,6 +2262,38 @@ mod tests {
         let hopped = validate_subpath(root, "a/b/../c", &policy()).unwrap();
         assert_eq!(hopped.normalized, "a/c");
         assert_eq!(hopped.traversal_hops, 1);
+    }
+
+    #[test]
+    fn package_subpath_is_validated_from_parsed_package() {
+        let root = Path::new("/home/t/workspace");
+        let clean = json!({
+            "info": {"id": "ses_s1", "subpath": ".p0-r7/session-xhost/src-b"},
+            "messages": []
+        });
+        let validated = validate_package_subpath(&clean, root, &policy())
+            .unwrap()
+            .unwrap();
+        assert_eq!(validated.normalized, ".p0-r7/session-xhost/src-b");
+        assert_eq!(validated.traversal_hops, 0);
+
+        let escaping = json!({
+            "info": {"id": "ses_s2", "subpath": "../../../../../tmp/evil"},
+            "messages": []
+        });
+        let error = validate_package_subpath(&escaping, root, &policy()).unwrap_err();
+        assert_eq!(error.code(), "subpath_escapes_root");
+
+        let absent = json!({"info": {"id": "ses_s3"}, "messages": []});
+        assert!(validate_package_subpath(&absent, root, &policy()).unwrap().is_none());
+
+        let non_string = json!({"info": {"id": "ses_s4", "subpath": 7}, "messages": []});
+        assert_eq!(
+            validate_package_subpath(&non_string, root, &policy())
+                .unwrap_err()
+                .code(),
+            "subpath_invalid"
+        );
     }
 
     // -- tokenizer fidelity (pinned against the analyzer selftest) ------------
@@ -1948,6 +2525,189 @@ mod tests {
         );
     }
 
+    #[test]
+    fn migration_rewrites_with_path_segment_boundaries_only() {
+        let mut package = json!({
+            "info": {"id": "ses_boundary"},
+            "messages": [
+                {"id": "m1", "type": "user", "text":
+                    "source /tmp/src-a/docs/spec.md collision /tmp/src-a2/docs/spec.md target /home/t/src-b/x.md target-prefix /home/t/src-b2/x.md"}
+            ]
+        });
+        let manifest = ArtifactManifest {
+            schema_version: ARTIFACT_MANIFEST_SCHEMA_VERSION,
+            source_root: "/tmp/src-a".into(),
+            entries: vec![],
+            skipped: vec![],
+        };
+        let mapping = PathMapping {
+            source_root: PathBuf::from("/tmp/src-a"),
+            target_root: PathBuf::from("/home/t/src-b"),
+        };
+        let report = migrate_path_references(&mut package, &mapping, &manifest).unwrap();
+        let text = package["messages"][0]["text"].as_str().unwrap();
+        // Exact source path rewritten; `/tmp/src-a2` is NOT a prefix match.
+        assert!(text.contains("/home/t/src-b/docs/spec.md"), "{text}");
+        assert!(text.contains("/tmp/src-a2/docs/spec.md"), "{text}");
+        assert!(!text.contains("/home/t/src-b2/docs/spec.md"), "{text}");
+        assert_eq!(report.summary.rewritten, 1, "{:?}", report.summary);
+        // Target classification uses the same boundary rule: `/home/t/src-b2`
+        // is not under `/home/t/src-b`.
+        let collision = report
+            .occurrences
+            .iter()
+            .find(|o| o.token == "/tmp/src-a2/docs/spec.md")
+            .unwrap();
+        assert_eq!(collision.class, PathClass::AbsOther);
+        assert_eq!(collision.action, PathAction::KeptUnmappedAbsolute);
+        assert!(collision.rewritten_to.is_none());
+        let target = report
+            .occurrences
+            .iter()
+            .find(|o| o.token == "/home/t/src-b/x.md")
+            .unwrap();
+        assert_eq!(target.class, PathClass::AbsTarget);
+        assert_eq!(target.action, PathAction::KeptAbsoluteTarget);
+        let target_prefix = report
+            .occurrences
+            .iter()
+            .find(|o| o.token == "/home/t/src-b2/x.md")
+            .unwrap();
+        assert_eq!(target_prefix.class, PathClass::AbsOther);
+        assert_eq!(target_prefix.action, PathAction::KeptUnmappedAbsolute);
+    }
+
+    #[test]
+    fn migration_never_rewrites_urls_even_when_they_contain_the_source_root() {
+        let mut package = json!({
+            "info": {"id": "ses_url"},
+            "messages": [
+                {"id": "m1", "type": "user", "text":
+                    "open file:///tmp/src-a/docs/spec.md and local /tmp/src-a/docs/spec.md"}
+            ]
+        });
+        let manifest = ArtifactManifest {
+            schema_version: ARTIFACT_MANIFEST_SCHEMA_VERSION,
+            source_root: "/tmp/src-a".into(),
+            entries: vec![],
+            skipped: vec![],
+        };
+        let mapping = PathMapping {
+            source_root: PathBuf::from("/tmp/src-a"),
+            target_root: PathBuf::from("/home/t/src-b"),
+        };
+        let report = migrate_path_references(&mut package, &mapping, &manifest).unwrap();
+        let text = package["messages"][0]["text"].as_str().unwrap();
+        assert!(text.contains("file:///tmp/src-a/docs/spec.md"), "{text}");
+        assert!(text.contains("/home/t/src-b/docs/spec.md"), "{text}");
+        assert_eq!(report.summary.urls, 1, "{:?}", report.summary);
+        assert_eq!(report.summary.rewritten, 1, "{:?}", report.summary);
+        let url = report
+            .occurrences
+            .iter()
+            .find(|o| o.class == PathClass::Url)
+            .unwrap();
+        assert_eq!(url.action, PathAction::Url);
+        assert!(url.rewritten_to.is_none());
+        let local = report
+            .occurrences
+            .iter()
+            .find(|o| o.action == PathAction::Rewritten)
+            .unwrap();
+        assert_eq!(local.rewritten_to.as_deref(), Some("/home/t/src-b/docs/spec.md"));
+    }
+
+    #[test]
+    fn migration_derivation_strings_use_one_bucket_and_never_rewrite() {
+        let content = "paths: /tmp/src-a/docs/spec.md /etc/hosts docs/spec.md ../a/b.md README.txt https://example.com/x/y.md";
+        let mut package = json!({
+            "info": {"id": "ses_derived"},
+            "messages": [
+                {"id": "m1", "type": "assistant", "content": [
+                    {"type": "tool", "name": "write", "state": {"status": "completed",
+                     "input": {"path": "notes/out.md", "content": content}}}
+                ]}
+            ]
+        });
+        let manifest = ArtifactManifest {
+            schema_version: ARTIFACT_MANIFEST_SCHEMA_VERSION,
+            source_root: "/tmp/src-a".into(),
+            entries: vec![],
+            skipped: vec![],
+        };
+        let mapping = PathMapping {
+            source_root: PathBuf::from("/tmp/src-a"),
+            target_root: PathBuf::from("/home/t/src-b"),
+        };
+        let report = migrate_path_references(&mut package, &mapping, &manifest).unwrap();
+        assert_eq!(
+            package["messages"][0]["content"][0]["state"]["input"]["content"],
+            content
+        );
+        let content_occurrences: Vec<_> = report
+            .occurrences
+            .iter()
+            .filter(|o| o.field.ends_with(".state.input.content"))
+            .collect();
+        let classes: Vec<_> = content_occurrences.iter().map(|o| o.class).collect();
+        for class in [
+            PathClass::Url,
+            PathClass::RelTraversal,
+            PathClass::AbsSource,
+            PathClass::AbsOther,
+            PathClass::Rel,
+            PathClass::BareFile,
+        ] {
+            assert!(classes.contains(&class), "missing {class:?} in {classes:?}");
+        }
+        for occurrence in &content_occurrences {
+            assert_eq!(
+                occurrence.action,
+                PathAction::KeptDerivationString,
+                "{occurrence:?}"
+            );
+            assert!(occurrence.rewritten_to.is_none());
+        }
+        assert_eq!(content_occurrences.len(), 6, "{content_occurrences:?}");
+        assert_eq!(report.summary.kept_derivation_strings, 6);
+        // One non-derivation occurrence: the write tool's input.path itself.
+        assert_eq!(report.summary.kept_relative_no_artifact, 1);
+        assert_eq!(report.summary.occurrences, 7);
+        assert_eq!(report.occurrences.len(), 7);
+        assert_eq!(report.summary.rewritten, 0);
+        assert_eq!(report.summary.kept_unmapped_absolute, 0);
+        assert_eq!(report.summary.kept_relative_resolvable, 0);
+        assert_eq!(report.summary.kept_bare_ambiguous, 0);
+        assert_eq!(report.summary.kept_traversal, 0);
+        assert_eq!(report.summary.urls, 0);
+    }
+
+    #[test]
+    fn migration_rejects_empty_relative_and_root_mappings() {
+        let manifest = ArtifactManifest {
+            schema_version: ARTIFACT_MANIFEST_SCHEMA_VERSION,
+            source_root: "/tmp/src-a".into(),
+            entries: vec![],
+            skipped: vec![],
+        };
+        for (source, target) in [
+            ("", "/home/t/src-b"),
+            ("relative/src", "/home/t/src-b"),
+            ("/", "/home/t/src-b"),
+            ("/tmp/src-a", ""),
+            ("/tmp/src-a", "relative/dst"),
+            ("/tmp/src-a", "/"),
+        ] {
+            let mut package = sample_package("ses_map");
+            let mapping = PathMapping {
+                source_root: PathBuf::from(source),
+                target_root: PathBuf::from(target),
+            };
+            let error = migrate_path_references(&mut package, &mapping, &manifest).unwrap_err();
+            assert_eq!(error.code(), "illegal_path", "{source:?} -> {target:?}");
+        }
+    }
+
     // -- artifact rebuild -----------------------------------------------------
 
     fn handler_initial() -> String {
@@ -2083,10 +2843,11 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_containment_rolls_back_symlink_redirects() {
+    fn rebuild_containment_rejects_symlink_redirects_without_writing() {
         let target = workspace_with(&[]);
-        // A symlinked directory inside the workspace pointing outside.
-        let outside = workspace_with(&[]);
+        // A symlinked directory inside the workspace pointing outside, with an
+        // existing victim file outside: the rebuild must refuse before writing.
+        let outside = workspace_with(&[("leak.txt", "ORIGINAL")]);
         std::fs::create_dir_all(target.join("docs")).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, target.join("docs").join("out")).unwrap();
@@ -2108,10 +2869,203 @@ mod tests {
         if cfg!(unix) {
             assert!(matches!(
                 &report.entries[0],
-                RebuildOutcome::Missing { reason, .. } if reason.contains("rolled back")
+                RebuildOutcome::Missing { reason, .. }
+                    if reason.contains("destination was left unchanged")
             ));
-            assert!(!outside.join("leak.txt").exists());
+            assert_eq!(
+                std::fs::read_to_string(outside.join("leak.txt")).unwrap(),
+                "ORIGINAL",
+                "external victim file must not be overwritten or deleted"
+            );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rebuild_refuses_destination_file_symlink_to_existing_victim() {
+        let target = workspace_with(&[]);
+        let outside = workspace_with(&[("victim.txt", "ORIGINAL")]);
+        std::os::unix::fs::symlink(
+            outside.join("victim.txt"),
+            target.join("leak.txt"),
+        )
+        .unwrap();
+        let package = json!({
+            "info": {"id": "ses_link_file"},
+            "messages": [
+                {"id": "m1", "type": "assistant", "content": [
+                    {"type": "tool", "name": "write", "state": {"status": "completed",
+                     "input": {"path": "leak.txt", "content": "OVERWRITE"}}}
+                ]}
+            ]
+        });
+        let source = workspace_with(&[("leak.txt", "OVERWRITE")]);
+        let manifest = build_artifact_manifest(&source, &policy()).unwrap();
+        let report = rebuild_artifacts(&package, &manifest, &target, &policy()).unwrap();
+        assert_eq!(report.rebuilt, 0, "{report:?}");
+        assert_eq!(report.missing, 1);
+        assert!(matches!(
+            &report.entries[0],
+            RebuildOutcome::Missing { reason, .. } if reason.contains("symlink")
+        ));
+        assert_eq!(
+            std::fs::read_to_string(outside.join("victim.txt")).unwrap(),
+            "ORIGINAL"
+        );
+        assert!(std::fs::symlink_metadata(target.join("leak.txt"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rebuild_refuses_parent_dir_symlink_and_preserves_existing_external_file() {
+        let target = workspace_with(&[]);
+        let outside = workspace_with(&[("victim.txt", "ORIGINAL")]);
+        std::os::unix::fs::symlink(&outside, target.join("sub")).unwrap();
+        let package = json!({
+            "info": {"id": "ses_link_parent"},
+            "messages": [
+                {"id": "m1", "type": "assistant", "content": [
+                    {"type": "tool", "name": "write", "state": {"status": "completed",
+                     "input": {"path": "sub/victim.txt", "content": "OVERWRITE"}}}
+                ]}
+            ]
+        });
+        let source = workspace_with(&[("sub/victim.txt", "OVERWRITE")]);
+        let manifest = build_artifact_manifest(&source, &policy()).unwrap();
+        let report = rebuild_artifacts(&package, &manifest, &target, &policy()).unwrap();
+        assert_eq!(report.rebuilt, 0, "{report:?}");
+        assert_eq!(report.missing, 1);
+        assert!(matches!(
+            &report.entries[0],
+            RebuildOutcome::Missing { reason, .. } if reason.contains("symlink")
+        ));
+        assert_eq!(
+            std::fs::read_to_string(outside.join("victim.txt")).unwrap(),
+            "ORIGINAL",
+            "existing external target must survive untouched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_contained_rejects_concurrent_symlink_swap_stress() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let target = workspace_with(&[]);
+        let outside = workspace_with(&[]);
+        std::fs::create_dir_all(target.join("sub")).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let swap_stop = Arc::clone(&stop);
+        let swap_target = target.clone();
+        let swap_outside = outside.clone();
+        let swapper = std::thread::spawn(move || {
+            let mut linked = false;
+            while !swap_stop.load(Ordering::Relaxed) {
+                let slot = swap_target.join("sub");
+                let _ = std::fs::remove_file(&slot);
+                let _ = std::fs::remove_dir_all(&slot);
+                if linked {
+                    let _ = std::fs::create_dir_all(&slot);
+                } else {
+                    let _ = std::os::unix::fs::symlink(&swap_outside, &slot);
+                }
+                linked = !linked;
+                std::thread::yield_now();
+            }
+            let slot = swap_target.join("sub");
+            let _ = std::fs::remove_file(&slot);
+            let _ = std::fs::remove_dir_all(&slot);
+            let _ = std::fs::create_dir_all(&slot);
+        });
+        let mut workers = Vec::new();
+        for _ in 0..16 {
+            let target = target.clone();
+            let outside = outside.clone();
+            workers.push(std::thread::spawn(move || {
+                let mut succeeded = 0usize;
+                let mut rejected = 0usize;
+                for _ in 0..75 {
+                    match write_contained(&target, "sub/leak.txt", b"EVIL") {
+                        Ok(()) => succeeded += 1,
+                        Err(_) => rejected += 1,
+                    }
+                    assert!(
+                        !outside.join("leak.txt").exists(),
+                        "write escaped through a concurrently swapped symlink"
+                    );
+                }
+                (succeeded, rejected)
+            }));
+        }
+        for worker in workers {
+            let _ = worker.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().unwrap();
+        assert!(!outside.join("leak.txt").exists());
+    }
+
+    #[test]
+    fn rebuild_enforces_policy_caps_and_denylist_on_direct_manifests() {
+        let target = workspace_with(&[]);
+        let content = "12345";
+        let hash = sha256_hex(content.as_bytes());
+        let package = json!({
+            "info": {"id": "ses_caps"},
+            "messages": [
+                {"id": "m1", "type": "assistant", "content": [
+                    {"type": "tool", "name": "write", "state": {"status": "completed",
+                     "input": {"path": "big.txt", "content": content}}},
+                    {"type": "tool", "name": "write", "state": {"status": "completed",
+                     "input": {"path": "opencode.db-journal", "content": "db"}}}
+                ]}
+            ]
+        });
+        let manifest = ArtifactManifest {
+            schema_version: ARTIFACT_MANIFEST_SCHEMA_VERSION,
+            source_root: "/x".into(),
+            entries: vec![
+                ArtifactEntry {
+                    path: "big.txt".into(),
+                    sha256: hash,
+                    bytes: content.len() as u64,
+                },
+                ArtifactEntry {
+                    path: "opencode.db-journal".into(),
+                    sha256: sha256_hex(b"db"),
+                    bytes: 2,
+                },
+            ],
+            skipped: vec![],
+        };
+        let mut tight = policy();
+        tight.max_artifact_bytes = 4;
+        let report = rebuild_artifacts(&package, &manifest, &target, &tight).unwrap();
+        assert_eq!(report.rebuilt, 0, "{report:?}");
+        assert_eq!(report.missing, 2);
+        assert!(!target.join("big.txt").exists());
+        assert!(!target.join("opencode.db-journal").exists());
+        assert!(report.entries.iter().any(|entry| matches!(
+            entry,
+            RebuildOutcome::Missing { path, reason }
+                if path == "big.txt" && reason.contains("artifact cap")
+        )));
+        assert!(report.entries.iter().any(|entry| matches!(
+            entry,
+            RebuildOutcome::Missing { path, reason }
+                if path == "opencode.db-journal" && reason.contains("denylist")
+        )));
+
+        let mut entry_cap = policy();
+        entry_cap.max_artifact_entries = 1;
+        assert!(matches!(
+            rebuild_artifacts(&package, &manifest, &target, &entry_cap),
+            Err(AdapterError::Manifest(reason)) if reason.contains("entry cap")
+        ));
     }
 
     #[test]

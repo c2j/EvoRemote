@@ -34,16 +34,26 @@ start_mut() {
 
 expect_red() {
   # expect_red <mutation-id> <test filter...>
-  # Returns 0 only when EVERY named test fails under the mutation.
+  # Returns 0 only when EVERY named test fails under the mutation AND the
+  # failure is a real test failure (cargo printed "test result: FAILED"), not
+  # a compile error or other non-test failure. Logs are archived alongside the
+  # report so the red proof is inspectable, not just a line in the report.
   local id="$1"; shift
   local escaped=0
+  mkdir -p "$OUT/mutation-logs"
   for filter in "$@"; do
-    if cargo test -p evoremote-controller --lib -- "$filter" >/tmp/mutation-$id.log 2>&1; then
+    local safe; safe="$(printf '%s' "$filter" | tr -c 'A-Za-z0-9_-' '_')"
+    local log="/tmp/mutation-$id-$safe.log"
+    if cargo test -p evoremote-controller --lib -- "$filter" >"$log" 2>&1; then
       printf '[%s] test %s: STILL PASSED (mutation NOT caught — FAILURE OF VALIDATION)\n' "$id" "$filter" >>"$REPORT"
       escaped=1
+    elif grep -q 'test result: FAILED' "$log"; then
+      printf '[%s] test %s: RED (mutation caught; test result FAILED)\n' "$id" "$filter" >>"$REPORT"
     else
-      printf '[%s] test %s: RED (mutation caught)\n' "$id" "$filter" >>"$REPORT"
+      printf '[%s] test %s: NON-TEST FAILURE (e.g. compile error) — mutation NOT valid\n' "$id" "$filter" >>"$REPORT"
+      escaped=1
     fi
+    cp "$log" "$OUT/mutation-logs/$id-$safe.log" 2>/dev/null || true
   done
   return $escaped
 }
@@ -95,7 +105,8 @@ else
 fi
 rm -f "$PRISTINE"
 if cargo test -p evoremote-controller --lib >/tmp/mutation-final.log 2>&1; then
-  printf 'final check: suite green after restore (43 passed expected)\n' >>"$REPORT"
+  PASSED_LINE="$(grep -Eo '[0-9]+ passed' /tmp/mutation-final.log | head -1)"
+  printf 'final check: suite green after restore (%s; expected 54 passed + 1 ignored)\n' "${PASSED_LINE:-count-unknown}" >>"$REPORT"
 else
   printf 'final check: SUITE NOT GREEN after restore — FATAL\n' >>"$REPORT"
   exit 99
