@@ -218,9 +218,13 @@ echo "$SID" >"$OUT/target-session-id.txt"
 PRESENT_COUNT="$(jq -r --arg s "$SID" '[.[]? | select(.id==$s)] | length' "$OUT/target-session-list-after-import.out" 2>/dev/null || printf '0')"
 log "import exit=$IMPORT_RC present=$PRESENT_COUNT"
 
-# post-import subpath validation (the value opencode actually recorded).
-SUBPATH_ACTUAL="$(jq -r --arg s "$SID" '[.[]? | select(.id==$s)][0].subpath // empty' "$OUT/target-session-list-after-import.out" 2>/dev/null)"
-SUBPATH_STATUS=not-present
+# post-import subpath validation (the value opencode actually recorded). The
+# `session list` output carries no subpath field; the authoritative value is
+# the imported session's `info.subpath`, taken from a fresh export right here.
+SUBPATH_ACTUAL=""
+oc_cli target-export-slice session export --standalone "$SID"
+cp "$OUT/target-export-slice.out" "$OUT/export-slice.json" 2>/dev/null
+SUBPATH_ACTUAL="$(jq -r '.info.subpath // empty' "$OUT/export-slice.json" 2>/dev/null)"
 if [ -n "${SUBPATH_ACTUAL:-}" ]; then
   if "$ADAPTER" subpath --root "$B" --subpath "$SUBPATH_ACTUAL" \
       >"$OUT/adapter-subpath-actual.txt" 2>&1; then
@@ -228,13 +232,13 @@ if [ -n "${SUBPATH_ACTUAL:-}" ]; then
   else
     SUBPATH_STATUS=ESCAPES
   fi
+else
+  SUBPATH_STATUS=not-present
 fi
 printf 'import_exit=%s\nimported_in_fresh_process_list=%s\nsubpath_actual=%s\nsubpath_status=%s\n' \
   "$IMPORT_RC" "$PRESENT_COUNT" "${SUBPATH_ACTUAL:-none}" "$SUBPATH_STATUS" >"$OUT/import-result.txt"
 
 # ==================== L1' fidelity: imported slice vs migrated package ========
-oc_cli target-export-slice session export --standalone "$SID"
-cp "$OUT/target-export-slice.out" "$OUT/export-slice.json" 2>/dev/null
 jq -r '.messages[].id' "$XH/migrated/import.json" >"$OUT/imported-message-ids.txt"
 jq -R -s -c 'split("\n") | map(select(length > 0))' "$OUT/imported-message-ids.txt" >"$OUT/imported-message-ids.json"
 jq -S -c --slurpfile ids "$OUT/imported-message-ids.json" \
@@ -302,9 +306,12 @@ probe_counts() {
 
 P6="$(probe_counts "$OUT/target-q6-l4-probe.json")"
 P7="$(probe_counts "$OUT/target-q7-l4-probe-repeat.json")"
+# opencode tool-state status tokens: "completed" on success, "error" on failure.
 READ_STATUS="$(jq -r 'select(.type=="tool_use" and .part.tool=="read") | .part.state.status' "$OUT/target-q8-l4-read-tool.json" 2>/dev/null | head -1)"
 READ_OUTPUT="$(jq -r 'select(.type=="tool_use" and .part.tool=="read") | ((.part.state.output // "") + ((.part.state.content // "") | if type=="array" then (map(.text // "")|join("\n")) else "" end))' "$OUT/target-q8-l4-read-tool.json" 2>/dev/null)"
 case "$READ_OUTPUT" in *SPEC-KEY-4410*) READ_HAS_MARKER=yes ;; *) READ_HAS_MARKER=no ;; esac
+READ_OK=no
+[ "$READ_STATUS" = completed ] && [ "$READ_HAS_MARKER" = yes ] && READ_OK=yes
 
 # L2 / L3 answer checks against measured probe facts.
 A2="$(answer_text "$OUT/target-q2-l2-files.json")"

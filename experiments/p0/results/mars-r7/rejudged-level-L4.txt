@@ -1,0 +1,15 @@
+== RE-JUDGMENT (no model calls) ==
+reason: the in-run verdict used two harness literals that do not match opencode's real shapes:
+  (1) read-tool status 'success' vs the actual token 'completed';
+  (2) info.subpath sourced from the 'session list' output, which carries no subpath field (the
+      authoritative value lives in the session export's info.subpath).
+The fix is applied to mars-r7-target.sh; this re-judgment re-evaluates the SAME event
+streams with the corrected logic. The streams themselves are untouched evidence.
+
+--- q6 counts: rel_ok=5 rel_missing=0 abssrc_ok=0 abssrc_missing=5 tgt_ok=5 tgt_missing=0
+--- q7 counts: rel_ok=5 rel_missing=0 abssrc_ok=0 abssrc_missing=5 tgt_ok=5 tgt_missing=0
+--- q8 read tool: status=completed marker_content=yes
+--- expected: rel_ok=5 rel_missing=0 abssrc_ok=0 abssrc_missing=5 tgt_ok=5 tgt_missing=0
+--- subpath actual: .p0-r7/session-xhost/src-b
+--- subpath verdict: in-bounds (normalized via adapter: {"normalized":".p0-r7/session-xhost/src-b","traversal_hops":0})
+L4 verdict (re-judged): ESTABLISHED

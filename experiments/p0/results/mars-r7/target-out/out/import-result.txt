@@ -1,0 +1,8 @@
+import_exit=0
+imported_in_fresh_process_list=1
+subpath_actual=none
+subpath_status=not-present
+api_server_up=yes
+route4_db_vs_cli=PASS
+route4_db_vs_api=PASS
+api_vs_cli=IDENTICAL

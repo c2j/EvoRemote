@@ -1,0 +1,33 @@
+========================================================================
+route 4: sqlite schema-level message integrity
+db         : /home/c2j/workspace/CODE/EvoRemote/.p0-r7/session-xhost/home-dst/.local/share/opencode/opencode.db
+export     : /home/c2j/workspace/CODE/EvoRemote/.p0-r7/session-xhost/out/export-target.json
+session id : ses_d73534685ffeghegAhyqZWkJed
+========================================================================
+session row          : present
+  project_id        : ef372800026f635e5d95510930396cd180479bde
+  directory         : /home/c2j/workspace/CODE/EvoRemote/.p0-r7/session-xhost/src-b
+  path              : .p0-r7/session-xhost/src-b
+  version           : 2.5.1
+  model             : {"id":"glm-5.3-flash","providerID":"zai-coding","variant":"default"}
+  agent             : None
+  title             : docs, data, src key files
+  time_created      : 1797656459643
+export messages      : 45
+db message rows      : 45
+ids only in export   : 0 []
+ids only in db       : 0 []
+seq range            : 1..143 (unique=True, gaps=19; informational, seq is not required to be dense)
+part rows            : 21 across 11 message(s)
+orphan part rows     : 0
+part rows w/ foreign session_id : 0
+messages with non-contiguous ordinals : 0
+messages identical to export (canonical json) : 45/45
+messages with BOTH inline content and part rows : 0 []
+imported ids        : 18
+imported messages that also have part rows : 0
+new assistant messages without part rows   : 0
+imported messages with inline content      : 10/18
+db order == export order : yes
+
+VERDICT: PASS

@@ -1,0 +1,21 @@
+package_file=export-source.json
+package_sha256=ef7462bb9b49f77e86e350a1d9977f7caf9d177123355b0ce282476098ea09e7
+manifest_file=artifact-manifest.json
+manifest_sha256=bed4ed2b83c5749c9a67a7aeae98b34fbe35f38d1936f1305befc932a5fb98c8
+facts_sha256=7b73b1820470398222dc8077aaf68519b7f49f6c76fd1e852ffd2692450585a3
+package_bytes=32512
+session_id=ses_d73534685ffeghegAhyqZWkJed
+message_count=18
+source_home=/tmp/evoremote-p0/mars-r7/home-src
+source_workspace=/tmp/evoremote-p0/mars-r7/src-a
+source_workspace_tree:
+  ./README.txt
+  ./data/config.json
+  ./docs/spec.md
+  ./src/handler.py
+  ./summary.txt
+adapter_source=crates/evoremote-controller/src/session_portability.rs + examples/session_migrate.rs
+opencode=opencode v2.5.1
+model=zai-coding/glm-5.3-flash
+base_url_configured=env-ref-only
+created_utc=2026-12-19T05:01:42Z

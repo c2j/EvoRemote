@@ -1,0 +1,4 @@
+{
+  "normalized": ".p0-r7/session-xhost/src-b",
+  "traversal_hops": 0
+}

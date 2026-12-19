@@ -1,0 +1,15 @@
+{
+  "migration": {
+    "kept_absolute_target": 0,
+    "kept_bare_ambiguous": 35,
+    "kept_derivation_strings": 0,
+    "kept_relative_no_artifact": 0,
+    "kept_relative_resolvable": 70,
+    "kept_traversal": 0,
+    "kept_unmapped_absolute": 0,
+    "occurrences": 113,
+    "rewritten": 8,
+    "urls": 0
+  },
+  "session_id": "ses_d73534685ffeghegAhyqZWkJed"
+}

@@ -1,0 +1,14 @@
+runs_used=8/8
+import_exit=0
+imported_in_fresh_process_list=1
+subpath_actual=none
+subpath_status=not-present
+api_server_up=yes
+route4_db_vs_cli=PASS
+route4_db_vs_api=PASS
+api_vs_cli=IDENTICAL
+level  question(s)                                    verdict
+L1'    imported slice == migrated package (jq -S sha)  ESTABLISHED
+L2     Q2 files/markers=yes, Q3 round2=yes             ESTABLISHED
+L3     Q4 summary chain=yes, Q5 control=yes           ESTABLISHED
+L4 verdict: NOT_ESTABLISHED
