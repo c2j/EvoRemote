@@ -46,6 +46,11 @@
 //!   the caller. The gate binds verifications to that pair, but nothing yet
 //!   proves the connected agent is that pair. Binding profiles to an
 //!   authenticated agent identity is P4 work (docs/03).
+//!
+//! The session portability adapter ([`session_portability`]) implements the
+//! state-package obligations of docs/07 §PR#4: explicit path-reference
+//! migration, import-side session-id/subpath safety, and hash-verified
+//! artifact rebuild. See the module documentation for the exact contract.
 
 use evoremote_protocol::{
     AgentId, AgentVersion, AuthenticatedPrincipal, CreateHandoffBody, IdempotencyKey, MigrationId,
@@ -60,6 +65,8 @@ pub const STATE_SCHEMA_VERSION: u32 = 2;
 pub const DEFAULT_IDEMPOTENCY_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 pub const DEFAULT_AUDIT_RETENTION_EVENTS: usize = 10_000;
 pub const OWNER_LOCK_FILE: &str = "owner.lock";
+
+pub mod session_portability;
 
 /// Persisted controller state. Private: callers can only change it through
 /// the checked operations on [`Controller`].

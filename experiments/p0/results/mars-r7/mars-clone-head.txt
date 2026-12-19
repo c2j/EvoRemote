@@ -1,0 +1,3 @@
+4579639ae65a207d4d055d8a3c691cefd1f49577
+recorded_at_utc=2026-12-19T05:37:11Z
+record_reason=synced Mars clone from 371fd7e to 4579639 during review r2 (record lagged 4579639 by 3 evidence files; session_portability.rs sha256 df43cefe88d873057d9432bff5d9bfb34cdf5cf7e5a3faeb25d1f108eb793b06 unchanged). Branch HEAD at review-r2 report commit differs from this recorded clone head only by report/evidence record updates.

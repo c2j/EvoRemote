@@ -1,0 +1,38 @@
+{
+  "workspace": "/home/c2j/workspace/CODE/EvoRemote/.p0-r7/session-xhost/src-b",
+  "rebuilt": 5,
+  "missing": 0,
+  "total_bytes": 104,
+  "entries": [
+    {
+      "status": "rebuilt",
+      "path": "README.txt",
+      "sha256": "73b7458b1d2865ca32b2ef48f8dd3f5df6a7dfd4d3213840f91beb870b782e58",
+      "bytes": 15
+    },
+    {
+      "status": "rebuilt",
+      "path": "data/config.json",
+      "sha256": "3411ed108d51984412bdd9374dd0fb1f277e702cd2d40884cf9cf1c0c7593e67",
+      "bytes": 28
+    },
+    {
+      "status": "rebuilt",
+      "path": "docs/spec.md",
+      "sha256": "f9bb0384805920fdf5525dbb8bce5371104c66eb9d32c3a035b560ae8439fa80",
+      "bytes": 13
+    },
+    {
+      "status": "rebuilt",
+      "path": "src/handler.py",
+      "sha256": "b847d99a66ae2ec62e1335a25b1457a36c99c69c0053db0e7bda258e24df14d6",
+      "bytes": 38
+    },
+    {
+      "status": "rebuilt",
+      "path": "summary.txt",
+      "sha256": "26339b87a46e532bae53fb6a9d2493e771cf9869d37eaf74547752afa14d24ae",
+      "bytes": 10
+    }
+  ]
+}

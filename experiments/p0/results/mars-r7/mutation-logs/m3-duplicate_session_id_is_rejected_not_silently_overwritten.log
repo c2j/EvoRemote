@@ -1,0 +1,31 @@
+   Compiling evoremote-controller v0.1.0 (/Users/c2j/orca/workspaces/EvoRemote/ponyfish/crates/evoremote-controller)
+warning: unused variable: `existing_session_ids`
+   --> crates/evoremote-controller/src/session_portability.rs:476:5
+    |
+476 |     existing_session_ids: &[String],
+    |     ^^^^^^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_existing_session_ids`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: `evoremote-controller` (lib test) generated 1 warning (run `cargo fix --lib -p evoremote-controller --tests` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.33s
+     Running unittests src/lib.rs (target/debug/build/evoremote-controller/740c20799a5d38af/out/evoremote_controller-740c20799a5d38af)
+
+running 1 test
+test session_portability::tests::duplicate_session_id_is_rejected_not_silently_overwritten ... FAILED
+
+failures:
+
+---- session_portability::tests::duplicate_session_id_is_rejected_not_silently_overwritten stdout ----
+
+thread 'session_portability::tests::duplicate_session_id_is_rejected_not_silently_overwritten' (5727786) panicked at crates/evoremote-controller/src/session_portability.rs:2214:86:
+called `Result::unwrap_err()` on an `Ok` value: ()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    session_portability::tests::duplicate_session_id_is_rejected_not_silently_overwritten
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 54 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p evoremote-controller --lib`

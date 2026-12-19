@@ -1,0 +1,7 @@
+== L4 tool / workspace state continuity (migrated + rebuilt) ==
+--- q6 counts: rel_ok=5 rel_missing=0 abssrc_ok=0 abssrc_missing=5 tgt_ok=5 tgt_missing=0
+--- q7 counts: rel_ok=5 rel_missing=0 abssrc_ok=0 abssrc_missing=5 tgt_ok=5 tgt_missing=0
+--- q8 read tool: status=completed marker_content=yes
+--- expected tool output: rel_ok=5 rel_missing=0 abssrc_ok=0 abssrc_missing=5 tgt_ok=5 tgt_missing=0 (ABS-SRC sections are the cross-host
+  control: macOS paths are unreachable from Mars by construction).
+L4 verdict: NOT_ESTABLISHED

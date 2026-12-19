@@ -1,0 +1,31 @@
+== CLI policy enforcement checks (built from committed-code candidate; zero model calls) ==
+--- import-check rejects escaping info.subpath (package info.subpath) ---
+{
+  "error": "subpath_escapes_root",
+  "message": "info.subpath \"../../../../../tmp/evil\" resolves outside the target root \"/tmp/r7-cli-policy-ws\"; rejecting import"
+}
+exit=2
+--- import-check rejects manifest denylisted entry (opencode.db* prefix) ---
+{
+  "error": "manifest_invalid",
+  "message": "artifact manifest invalid: entry path \"nested/opencode.db-journal\" matches the state-package denylist (opencode.db*)"
+}
+exit=2
+--- import-check rejects unknown field on manifest entry ---
+{
+  "error": "manifest_invalid",
+  "message": "artifact manifest invalid: unknown field `extra`, expected one of `path`, `sha256`, `bytes` at line 1 column 170"
+}
+exit=2
+--- import-check rejects unknown field on manifest skipped entry ---
+{
+  "error": "manifest_invalid",
+  "message": "artifact manifest invalid: unknown field `extra`, expected `path` or `reason` at line 1 column 128"
+}
+exit=2
+--- import-check rejects manifest above 16 MiB read cap ---
+{
+  "error": "manifest_invalid",
+  "message": "artifact manifest invalid: artifact manifest /tmp/r7-cli-policy-uXQYCA/man-oversize.json is above the 16777216 byte cap"
+}
+exit=2

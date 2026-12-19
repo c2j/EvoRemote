@@ -1,0 +1,9 @@
+== local duplicate-import raw evidence (opencode opencode v2.5.1, no model calls) ==
+isolated HOME=/tmp/evoremote-conflict-Ia1Nvc/home workspace=/tmp/evoremote-conflict-Ia1Nvc/ws
+package=/Users/c2j/orca/workspaces/EvoRemote/ponyfish/experiments/p0/results/mars-r7/target-out/migrated/import.json
+--- first import ---
+Imported session: ses_d73534685ffeghegAhyqZWkJed
+first_exit=0
+--- second import (same package/session id) ---
+Session already exists
+second_exit=0

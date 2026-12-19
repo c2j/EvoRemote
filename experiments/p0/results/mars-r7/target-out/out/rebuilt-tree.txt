@@ -1,0 +1,5 @@
+./data/config.json
+./docs/spec.md
+./README.txt
+./src/handler.py
+./summary.txt

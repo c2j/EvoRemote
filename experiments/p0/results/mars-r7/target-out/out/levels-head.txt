@@ -1,0 +1,4 @@
+level  question(s)                                    verdict
+L1'    imported slice == migrated package (jq -S sha)  ESTABLISHED
+L2     Q2 files/markers=yes, Q3 round2=yes             ESTABLISHED
+L3     Q4 summary chain=yes, Q5 control=yes           ESTABLISHED

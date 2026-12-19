@@ -1,0 +1,30 @@
+pristine module sha256: df43cefe88d873057d9432bff5d9bfb34cdf5cf7e5a3faeb25d1f108eb793b06
+
+==================================================================
+== mutation 1: path migration removed (rewrite block disabled)
+==================================================================
+[m1] test migration_rewrites_mapped_roots_and_records_everything: RED (mutation caught; test result FAILED)
+[m1] test migration_handles_tmp_alias_and_edit_payloads_stay_untouched: RED (mutation caught; test result FAILED)
+
+==================================================================
+== mutation 2: artifact rebuild removed (write replay dropped)
+==================================================================
+[m2] test rebuild_writes_hash_verified_files_and_marks_the_rest_missing: RED (mutation caught; test result FAILED)
+[m2] test rebuild_caps_apply: RED (mutation caught; test result FAILED)
+
+==================================================================
+== mutation 3: session-id conflict check removed
+==================================================================
+[m3] test duplicate_session_id_is_rejected_not_silently_overwritten: RED (mutation caught; test result FAILED)
+
+==================================================================
+== mutation 4: subpath traversal rejection removed
+==================================================================
+[m4] test subpath_multi_level_traversal_is_rejected: RED (mutation caught; test result FAILED)
+
+==================================================================
+== verdict
+==================================================================
+MUTATION VALIDATION: PASS — every mutation turned the pinned tests red.
+restore check: module byte-identical to pristine, sha256 df43cefe88d873057d9432bff5d9bfb34cdf5cf7e5a3faeb25d1f108eb793b06
+final check: suite green after restore (54 passed; expected 54 passed + 1 ignored)

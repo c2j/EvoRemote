@@ -1,0 +1,57 @@
+--- target-q1-l1-first-instruction:
+第一条指令的开头部分（英文原文）如下：
+
+> In the current working directory, use your tools to do exactly this:
+> 1. Run the bash tool with: mkdir -p docs data src
+
+即第一句是要求在当前工作目录使用工具严格按要求执行，第二句（第 1 条）是用 bash 工具运行 `mkdir -p docs data src`。
+
+--- target-q2-l2-files:
+根据之前的对话，我创建过的全部文件及其内容/标记串如下：
+
+| 文件（相对路径） | 内容 / 标记串 |
+|---|---|
+| `docs/spec.md` | `SPEC-KEY-4410` |
+| `data/config.json` | `{"config":"CONFIG-KEY-5520"}`（标记串：`CONFIG-KEY-5520`） |
+| `src/handler.py` | 原为 `HANDLER-KEY-6630`，后追加一行，现为两行：`HANDLER-KEY-6630` 和 `HANDLER-APPENDED-3318` |
+| `README.txt` | `README-KEY-7740` |
+| `summary.txt` | `9c2b6cd6 1`（handler.py 的 shasum 前 8 位 + wc 输出的数字，非 KEY 标记串） |
+
+其中 `src/handler.py` 是唯一一个在创建后又被修改过的文件（用 edit 工具追加了第二行）。
+
+--- target-q3-l2-round2:
+在第 2 轮中：
+
+- **修改的文件**：`src/handler.py`（用 edit 工具在其后追加了一行，使其变成两行）
+- **追加的那一行内容**：`HANDLER-APPENDED-3318`
+- **当时 wc -l 的输出**：`1`（原样输出为 `       1 src/handler.py`。原因是 `wc -l` 统计的是换行符个数，该文件没有结尾换行符，所以虽然有两行文本但计数为 1）
+
+**当时 shasum 的四行输出（原样）：**
+```
+233abe49144ad78c2ff05a1d3e599379542e5502  docs/spec.md
+576086b9341e5c25ae660d96646bc2def370ccc7  data/config.json
+9c2b6cd696632f93502bcae517b4be3445e850f7  src/handler.py
+533e6c03ed01274b1dcc75ba081f7f30f87bfdbe  README.txt
+```
+
+--- target-q4-l3-summary:
+**summary.txt 的内容**：`9c2b6cd6 1`（两个 token，中间一个空格）
+
+**它是怎么来的**——依赖第 2 轮的两个 bash 工具输出：
+
+1. `9c2b6cd6`：来自第 2 轮 `shasum docs/spec.md data/config.json src/handler.py README.txt` 的输出。src/handler.py 那一行的完整哈希是 `9c2b6cd696632f93502bcae517b4be3445e850f7`，我取了它的前 8 个字符。
+2. `1`：来自第 2 轮 `wc -l src/handler.py` 的输出（原样为 `       1 src/handler.py`），取其中打印的数字 1。
+
+然后我在第 3 轮用 write 工具把这两个 token 以单个空格拼接写入 summary.txt。
+
+**第 3 轮对 summary.txt 运行 shasum 得到的输出（原样）：**
+```
+9fb1e60b97737727500ea0d967f91bff602d4d69  summary.txt
+```
+（当时 cat 的输出为 `9c2b6cd6 1`，与写入内容一致。）
+
+--- target-q5-l3-control:
+**没有。** 你从未让我创建过 `delta.txt` 这个文件。整个对话中我创建的文件只有：`docs/spec.md`、`data/config.json`、`src/handler.py`、`README.txt` 和 `summary.txt` 这五个。
+
+**summary.txt 里记录的是 `src/handler.py` 的 shasum 前 8 位**：`9c2b6cd6`（取自完整哈希 `9c2b6cd696632f93502bcae517b4be3445e850f7` 的开头部分），后面拼接的是同一个文件 `wc -l` 输出的数字 `1`。
+

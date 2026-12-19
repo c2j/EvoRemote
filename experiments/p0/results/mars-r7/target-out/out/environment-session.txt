@@ -1,0 +1,15 @@
+2026年 12月 19日 星期六 05:03:14 UTC
+Linux Mars 6.8.0-149-generic #149~22.04.1-Ubuntu SMP PREEMPT_DYNAMIC Wed Oct 28 20:58:45 UTC  x86_64 x86_64 x86_64 GNU/Linux
+PRETTY_NAME="Ubuntu 22.04.5 LTS"
+NAME="Ubuntu"
+opencode=opencode v2.5.1
+opencode_bin=/usr/local/bin/opencode
+git_head=513145b22fa9afa15e8d0aea6da2a7484f6fcf6a
+adapter_sha256=6d5d446af3982710585802009efe22df669d7ef621618d74ff0628ae3e317cfe
+target_home=/home/c2j/workspace/CODE/EvoRemote/.p0-r7/session-xhost/home-dst
+target_workspace=/home/c2j/workspace/CODE/EvoRemote/.p0-r7/session-xhost/src-b
+source_workspace_on_macos=/tmp/evoremote-p0/mars-r7/src-a
+/      /dev/nvme0n1p2 ext4   rw,relatime,errors=remount-ro
+/dev/nvme0n1p2 ext4 479079112 391172820 63496900   87% /
+provider_config_uses_env_ref=yes
+db_sha256=75b9adf0723c042f1c5cc0e1a2ff251717e6238270b7b9ec8f68b8bc4658ee8d

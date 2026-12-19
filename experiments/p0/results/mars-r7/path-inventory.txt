@@ -1,0 +1,152 @@
+==============================================================================
+gap1d path-reference inventory (every occurrence, no sampling)
+source dir        : /tmp/evoremote-p0/mars-r7/src-a (forms ['/private/tmp/evoremote-p0/mars-r7/src-a', '/tmp/evoremote-p0/mars-r7/src-a'])
+source moved dir  : (not moved)
+target dir        : /home/c2j/workspace/CODE/EvoRemote/.p0-r7/session-xhost/src-b (forms ['/home/c2j/workspace/CODE/EvoRemote/.p0-r7/session-xhost/src-b'])
+imported messages : first 18 of the target export
+==============================================================================
+
+--- source export ---
+  session id : ses_d73534685ffeghegAhyqZWkJed
+  location   : {"directory": "/private/tmp/evoremote-p0/mars-r7/src-a"}
+  subpath    : None
+  projectID  : ae5d52a160fe2bda6d77ffbe257f63916dd99447
+
+--- source messages ---
+  messages   : 18
+  tool calls : {'edit': 1, 'grep': 1, 'read': 2, 'shell': 5, 'write': 5}
+  references : 113 total  {'abs-source': 8, 'bare-file': 35, 'rel': 70}
+    abs-source (8):
+        narrative         message.text                     x4
+        tool-output       tool.state.content.text          x4
+    rel (70):
+        narrative         message.text                     x28
+        reasoning         message.text                     x18
+        tool-output       tool.state.content.text          x10
+        tool-output       tool.state.metadata.*            x4
+        tool-param        tool.state.input.command         x4
+        tool-param        tool.state.input.path            x6
+    bare-file (35):
+        narrative         message.text                     x18
+        reasoning         message.text                     x8
+        tool-output       tool.state.content.text          x4
+        tool-param        tool.state.input.command         x3
+        tool-param        tool.state.input.path            x2
+
+--- source info ---
+  messages   : 0
+  tool calls : {}
+  references : 1 total  {'abs-source': 1}
+    abs-source (1):
+        location          info.location.directory          x1
+
+--- target export ---
+  session id : ses_d73534685ffeghegAhyqZWkJed
+  location   : {"directory": "/home/c2j/workspace/CODE/EvoRemote/.p0-r7/session-xhost/src-b"}
+  subpath    : .p0-r7/session-xhost/src-b
+  projectID  : ef372800026f635e5d95510930396cd180479bde
+
+--- target messages imported from source ---
+  messages   : 18
+  tool calls : {'edit': 1, 'grep': 1, 'read': 2, 'shell': 5, 'write': 5}
+  references : 113 total  {'abs-target': 8, 'bare-file': 35, 'rel': 70}
+    abs-target (8):
+        narrative         message.text                     x4
+        tool-output       tool.state.content.text          x4
+    rel (70):
+        narrative         message.text                     x28
+        reasoning         message.text                     x18
+        tool-output       tool.state.content.text          x10
+        tool-output       tool.state.metadata.*            x4
+        tool-param        tool.state.input.command         x4
+        tool-param        tool.state.input.path            x6
+    bare-file (35):
+        narrative         message.text                     x18
+        reasoning         message.text                     x8
+        tool-output       tool.state.content.text          x4
+        tool-param        tool.state.input.command         x3
+        tool-param        tool.state.input.path            x2
+
+--- target messages produced after the import ---
+  messages   : 27
+  tool calls : {'read': 1, 'shell': 2}
+  references : 188 total  {'abs-source': 42, 'abs-target': 44, 'bare-file': 43, 'rel': 59}
+    abs-source (42):
+        narrative         message.text                     x21
+        reasoning         message.text                     x1
+        tool-output       tool.state.content.text          x10
+        tool-param        tool.state.input.command         x10
+    abs-target (44):
+        narrative         message.text                     x22
+        tool-output       tool.state.content.text          x12
+        tool-param        tool.state.input.command         x10
+    rel (59):
+        narrative         message.text                     x33
+        reasoning         message.text                     x12
+        tool-output       tool.state.content.text          x7
+        tool-param        tool.state.input.command         x6
+        tool-param        tool.state.input.path            x1
+    bare-file (43):
+        narrative         message.text                     x25
+        reasoning         message.text                     x10
+        tool-output       tool.state.content.text          x4
+        tool-param        tool.state.input.command         x4
+
+--- target info ---
+  messages   : 0
+  tool calls : {}
+  references : 2 total  {'abs-other': 1, 'abs-target': 1}
+    abs-target (1):
+        location          info.location.directory          x1
+    abs-other (1):
+        location          info.subpath                     x1
+
+per-occurrence rows written to results/mars-r7/target-out/out/path-inventory.tsv
+
+==============================================================================
+what import did to each reference class
+==============================================================================
+source messages                  : 18
+target messages                  : 45 (imported 18, new 27)
+source ids kept in target        : 18/18
+source message references surviving verbatim in the imported messages : 105/113
+source message references not found verbatim in the imported messages : 8
+    lost x1  abs-source     narrative         message.text                 /private/tmp/evoremote-p0/mars-r7/src-a/README.txt
+    lost x1  abs-source     narrative         message.text                 /private/tmp/evoremote-p0/mars-r7/src-a/data/config.json
+    lost x1  abs-source     narrative         message.text                 /private/tmp/evoremote-p0/mars-r7/src-a/docs/spec.md
+    lost x1  abs-source     narrative         message.text                 /private/tmp/evoremote-p0/mars-r7/src-a/src/handler.py
+    lost x1  abs-source     tool-output       tool.state.content.text      /private/tmp/evoremote-p0/mars-r7/src-a/README.txt
+    lost x1  abs-source     tool-output       tool.state.content.text      /private/tmp/evoremote-p0/mars-r7/src-a/data/config.json
+    lost x1  abs-source     tool-output       tool.state.content.text      /private/tmp/evoremote-p0/mars-r7/src-a/docs/spec.md
+    lost x1  abs-source     tool-output       tool.state.content.text      /private/tmp/evoremote-p0/mars-r7/src-a/src/handler.py
+source info references (compared field by field below) : 1
+target-side new message references (produced after the import) : 188
+info.location.directory         : /private/tmp/evoremote-p0/mars-r7/src-a -> /home/c2j/workspace/CODE/EvoRemote/.p0-r7/session-xhost/src-b (REWRITTEN)
+info.projectID                  : ae5d52a160fe2bda6d77ffbe257f63916dd99447 -> ef372800026f635e5d95510930396cd180479bde (REPLACED)
+info.subpath                    : None -> .p0-r7/session-xhost/src-b
+
+==============================================================================
+resolution of every distinct source token (measured on the filesystem)
+==============================================================================
+class          token                                                abs  tgt  src  moved fields
+abs-source     /private/tmp/evoremote-p0/mars-r7/src-a              yes  na   na   na    info.location.directory
+abs-source     /private/tmp/evoremote-p0/mars-r7/src-a/README.txt   yes  na   na   na    message.text, tool.state.content.text
+abs-source     /private/tmp/evoremote-p0/mars-r7/src-a/data/config. yes  na   na   na    message.text, tool.state.content.text
+abs-source     /private/tmp/evoremote-p0/mars-r7/src-a/docs/spec.md yes  na   na   na    message.text, tool.state.content.text
+abs-source     /private/tmp/evoremote-p0/mars-r7/src-a/src/handler. yes  na   na   na    message.text, tool.state.content.text
+bare-file      README.txt                                           na   no   yes  na    message.text, tool.state.content.text, tool.state.input.command, tool.state.input.path
+bare-file      handler.py                                           na   no   no   na    message.text
+bare-file      summary.txt                                          na   no   yes  na    message.text, tool.state.content.text, tool.state.input.command, tool.state.input.path
+rel            data/config.json                                     na   no   yes  na    message.text, tool.state.content.text, tool.state.input.command, tool.state.input.path
+rel            docs/spec.md                                         na   no   yes  na    message.text, tool.state.content.text, tool.state.input.command, tool.state.input.path
+rel            src/handler.py                                       na   no   yes  na    message.text, tool.state.content.text, tool.state.input.command, tool.state.input.path, tool.state.metadata.*
+
+==============================================================================
+tool-state tokens (param / embedded content / output), imported slice only
+==============================================================================
+distinct source tool-state tokens : 9
+missing or reduced after import   : 4
+    /private/tmp/evoremote-p0/mars-r7/src-a/README.txt  (source x1, imported x0)
+    /private/tmp/evoremote-p0/mars-r7/src-a/data/config.json  (source x1, imported x0)
+    /private/tmp/evoremote-p0/mars-r7/src-a/docs/spec.md  (source x1, imported x0)
+    /private/tmp/evoremote-p0/mars-r7/src-a/src/handler.py  (source x1, imported x0)

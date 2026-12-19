@@ -1,0 +1,64 @@
+== local zero-cost rehearsal against the real round-6 package (pre-commit) ==
+== package: experiments/p0/results/mars-r6/export-source.json (18 messages)
+== source workspace: /tmp/evoremote-p0/mars-r6/src-a
+
+--- manifest summary:
+{
+  "entries": 5,
+  "skipped": 0,
+  "source_root": "/tmp/evoremote-p0/mars-r6/src-a"
+}
+--- import-check (migration counts):
+{
+  "migration": {
+    "kept_absolute_target": 0,
+    "kept_bare_ambiguous": 49,
+    "kept_derivation_strings": 0,
+    "kept_relative_no_artifact": 0,
+    "kept_relative_resolvable": 67,
+    "kept_traversal": 0,
+    "kept_unmapped_absolute": 0,
+    "occurrences": 124,
+    "rewritten": 8,
+    "urls": 0
+  },
+  "session_id": "ses_d73b030d7ffezfcbbZCeWa5z8o"
+}
+--- rebuild:
+{
+  "missing": 0,
+  "rebuilt": 5,
+  "total_bytes": 104
+}
+--- rebuilt sha256 vs manifest:
+f9bb0384805920fdf5525dbb8bce5371104c66eb9d32c3a035b560ae8439fa80  docs/spec.md
+3411ed108d51984412bdd9374dd0fb1f277e702cd2d40884cf9cf1c0c7593e67  data/config.json
+b847d99a66ae2ec62e1335a25b1457a36c99c69c0053db0e7bda258e24df14d6  src/handler.py
+73b7458b1d2865ca32b2ef48f8dd3f5df6a7dfd4d3213840f91beb870b782e58  README.txt
+26339b87a46e532bae53fb6a9d2493e771cf9869d37eaf74547752afa14d24ae  summary.txt
+73b7458b1d2865ca32b2ef48f8dd3f5df6a7dfd4d3213840f91beb870b782e58  README.txt
+3411ed108d51984412bdd9374dd0fb1f277e702cd2d40884cf9cf1c0c7593e67  data/config.json
+f9bb0384805920fdf5525dbb8bce5371104c66eb9d32c3a035b560ae8439fa80  docs/spec.md
+b847d99a66ae2ec62e1335a25b1457a36c99c69c0053db0e7bda258e24df14d6  src/handler.py
+26339b87a46e532bae53fb6a9d2493e771cf9869d37eaf74547752afa14d24ae  summary.txt
+--- conflict rejection (existing ids = [ses_d73b...]):
+{
+  "error": "session_exists",
+  "message": "session ses_d73b030d7ffezfcbbZCeWa5z8o already exists in the target store; refusing silent overwrite"
+}
+exit=2
+--- subpath rejections:
+{
+  "error": "subpath_escapes_root",
+  "message": "info.subpath \"../../../../../tmp/evil\" resolves outside the target root \"/tmp/evoremote-p0/mars-r6/rehearsal-src-b\"; rejecting import"
+}
+exit=2
+{
+  "normalized": ".p0-r7/session-xhost/src-b",
+  "traversal_hops": 0
+}
+exit=0
+--- opencode import of the migrated package + L1' slice sha:
+Imported session: ses_d73b030d7ffezfcbbZCeWa5z8o
+imported_slice_sha256= ea39ba25596338037632fd755a91ae5827ec82bf6280e8730dfc2dbaa2f8d46c
+package_slice_sha256= ea39ba25596338037632fd755a91ae5827ec82bf6280e8730dfc2dbaa2f8d46c
