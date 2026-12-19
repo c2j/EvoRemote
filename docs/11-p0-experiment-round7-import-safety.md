@@ -8,6 +8,8 @@
 
 ## 0. 判定表
 
+**状态（2026-12-19，Mars 待恢复）**：产品改动与全部代码侧证据已完成并入库；round-7 跨主机复跑（§5/§6/§8-Mars/§9 实测）**待 Mars 恢复执行**——Mars（192.168.1.19）自约 12:10 起离电/离网，ping 100% 丢包、22 端口不通，Owner 物理检查开机中（Coordinator 已独立确认：ARP 无条目、无 WoL 条件）。恢复后按 §11 复现序列执行 source→push→target→evidence→mars-test 并回填本表全部 TBD。
+
 | 子项 | 判定 | 证据 |
 |---|---|---|
 | 路径引用结构化迁移（改写 + 结构化标注） | TBD | §2；`adapter-import-check.txt`、`path-migration.json` |
@@ -48,6 +50,8 @@
 | 任何静默丢弃 | 0 消失 | 0 消失，全部有记录 |
 
 （详见 `experiments/p0/results/mars-r7/local-rehearsal.txt`，§4 的重建演练在同一会话完成。）
+
+**与权威分析器的交叉复核**（`analyzer-crosscheck-rehearsal.txt`，未改动的 `analyze_gap1d_paths.py` 对迁移后包逐 occurrence 盘点）：源侧 124 = abs-source 8 / rel 67 / bare-file 49，与 Rust 适配器汇总逐类一致；迁移后包 124 = **abs-target 8 / rel 67 / bare-file 49**——8 处改写与源侧 abs-source 的 8 处**角色位置逐一对应**（narrative ×4 + tool-output ×4），rel/bare 的角色分布逐条不变（rel: narrative 28 / reasoning 15 / tool-output 14 / tool-param 10；bare: narrative 25 / reasoning 15 / tool-output 4 / tool-param 5）。即：改写恰好发生在被映射的引用上，其余引用逐字保留且全部有标注。
 
 ## 3. 导入安全
 
