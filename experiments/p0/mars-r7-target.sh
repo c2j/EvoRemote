@@ -48,6 +48,8 @@ rm -rf "$XH"
 mkdir -p "$OUT" "$B" "$HD/.config/opencode"
 PKG="$XH/export-source.json"
 MANIFEST="$XH/artifact-manifest.json"
+cp "$R7/export-source.json" "$PKG"
+cp "$R7/artifact-manifest.json" "$MANIFEST"
 [ -s "$PKG" ] || { log "state package missing at $PKG"; exit 4; }
 [ -s "$MANIFEST" ] || { log "artifact manifest missing at $MANIFEST"; exit 4; }
 [ -s "$FACTS" ] || { log "probe facts missing at $FACTS"; exit 4; }

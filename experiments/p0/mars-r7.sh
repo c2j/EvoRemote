@@ -36,19 +36,19 @@
 set -uo pipefail
 cd "$(dirname "$0")"
 source ./lib.sh
-REPO_LOCAL="$PWD/.."
+REPO_LOCAL="$PWD/../.."
 
 MODE="${1:-}"
 [ -n "$MODE" ] || { echo "usage: mars-r7.sh source|push|target|evidence|mars-test"; exit 2; }
 
 OUT="${OUT:-$REPO_LOCAL/experiments/p0/results/mars-r7}"
-W="${W:-/private/var/folders/xh/8xyzggmj4jg02gnjyxwwbnb00000gn/T/opencode/mars-r7/p0root/mars-r7}"
+W="${W:-${P0_ROOT:-/tmp/evoremote-p0}/mars-r7}"
 CRED="${P0_LLM_CREDENTIALS:-/tmp/llm-credentials.env}"
 PROVIDER_ID=zai-coding
 SOURCE_RUN_CAP=4
 TARGET_RUN_CAP=8
 MARS_HOST=c2j@Mars
-MARS_REPO="$HOME/workspace/CODE/EvoRemote"          # path on macOS; expanded remotely via $HOME
+MARS_HOME=/home/c2j
 BRANCH=c2j/p0-round6-import-safety
 ADAPTER_REL=target/release/examples/session_migrate
 MODEL_NAME="$( set -a; . "$CRED" 2>/dev/null; set +a; printf '%s' "${ZAI_MODEL:-glm-5.3-flash}" )"
@@ -281,8 +281,8 @@ push)
   log "Mars clone at $(cat "$OUT/mars-clone-head.txt")"
 
   scp_mars "$OUT/export-source.json" "$OUT/artifact-manifest.json" "$OUT/expected-probe-facts.txt" \
-    experiments/p0/mars-r7-target.sh \
-    "$MARS_HOST:\$HOME/workspace/CODE/EvoRemote/.p0-r7/" || { log "scp failed"; exit 5; }
+    "$REPO_LOCAL/experiments/p0/mars-r7-target.sh" \
+    "$MARS_HOST:$MARS_HOME/workspace/CODE/EvoRemote/.p0-r7/" || { log "scp failed"; exit 5; }
   ssh_mars "cd \$HOME/workspace/CODE/EvoRemote && \
     PATH=\$HOME/.cargo/bin:\$PATH CARGO_TARGET_DIR=\$HOME/workspace/CODE/EvoRemote/target \
     cargo build --release -p evoremote-controller --example session_migrate" \
