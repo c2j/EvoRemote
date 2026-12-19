@@ -236,7 +236,7 @@ cp "$OUT/target-export-slice.out" "$OUT/export-slice.json" 2>/dev/null
 jq -r '.messages[].id' "$XH/migrated/import.json" >"$OUT/imported-message-ids.txt"
 jq -R -s -c 'split("\n") | map(select(length > 0))' "$OUT/imported-message-ids.txt" >"$OUT/imported-message-ids.json"
 jq -S -c --slurpfile ids "$OUT/imported-message-ids.json" \
-  '[.messages[] | select(($ids[0] | index(.id)) != null)] | sort_by(.id)' \
+  '[.messages[] | .id as $id | select(($ids[0] | index($id)) != null)] | sort_by(.id)' \
   "$OUT/export-slice.json" >"$OUT/l1-imported-slice.json"
 jq -S -c '[.messages[]] | sort_by(.id)' "$XH/migrated/import.json" >"$OUT/l1-package-slice.json"
 L1_SLICE_PKG="$(sha256sum "$OUT/l1-package-slice.json" | awk '{print $1}')"
