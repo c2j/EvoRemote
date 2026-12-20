@@ -1,0 +1,16 @@
+   Compiling evoremote-controller v0.1.0 (/home/c2j/f1r9-repo/crates/evoremote-controller)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.33s
+     Running tests/f1_reverse_probes.rs (.p0-r9/target/debug/deps/f1_reverse_probes-1abb0ce106bf4a16)
+
+running 5 tests
+test f1_holder_reverse_helper ... ignored
+test f1_holder_survival_preempt_never_yields_success_while_alive ... f1_preempt: attempts=300 conflicts=300 anomalies=0 holder_alive=true
+ok
+test f1_inode_reuse_window_never_produces_dual_writers ... f1_inode_reuse: rounds=200 challenger_wins=200 a_writes_total=0
+ok
+test f1_probe_selfcheck ... ok
+test f1_storm_close_reopen_no_acquire_success_while_held ... f1_storm: rounds=400 threads=16 anomalies=0 legit_wins=8968 worker_conflicts=5522203 holder_lost=0 probe_holds=10000 monitor_reacquire_retries=268504
+ok
+
+test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 31.12s
+

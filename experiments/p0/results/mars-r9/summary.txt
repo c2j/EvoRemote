@@ -1,0 +1,8 @@
+real run exit: 0 (required 0)
+real storm anomalies: 0 (required 0)
+real holder_lost: 0 (required 0)
+real run full-suite result line:
+test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 31.12s
+mutation exit: 101 (required non-zero)
+mutation storm anomalies: 10706 (required > 0)
+f1-reverse round-9 verdict: PASSED

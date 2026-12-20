@@ -205,7 +205,7 @@ for t in ts:
 ### 7.1 显式待办（待环境，本环境不可做）
 
 - [ ] **真实 Linux 主机（mainline 内核）复跑**：在该主机完整运行 `experiments/p0/p0-container-verify.sh`（overlay/tmpfs/bind/mutation 全模式，或按实际部署文件系统）及新的 `fs-semantics` 争用风暴探针，留存环境、结果与阴性/阳性对照后，再归档“Linux 原生文件系统通过”的结论。本环境（Docker Desktop macOS / linuxkit）不具备 mainline 内核，无法完成该项；与 EvoRemote issue #2 的残余窗口同属“待环境/待主机制确认”项，不伪造结论。
-- [ ] 在 mainline 主机上专项验证审核 F1 的反向异常（是否存在两实例同时持锁/双写者），并确认并行测试中 `lock_is_released_when_the_holder_is_killed` 派生子进程窗口是否同样导致 reopen-after-drop 冲突（若存在，需评估测试隔离或产品层锁保护，另开任务，不在本轮零产品改动边界内）。
+- [x] 在 mainline 主机上专项验证审核 F1 的反向异常（是否存在两实例同时持锁/双写者）——**已在第 9 轮关闭**（docs/13：Mars 原生 mainline 6.8.0-149/ext4，反向异常专项探针 storm 400 轮 + 持有者存活抢占 300 次 + inode 复用 200 轮全部 0 异常；产品级植入缺陷阳性对照成立，见 `results/mars-r9/`；EvoRemote#9 闭环）。并行测试中 `lock_is_released_when_the_holder_is_killed` 派生子进程窗口已在 docs/09 §4 定位为 fork-不-exec 继承窗口（测试隔离问题，非产品缺陷），i2 探针与 docs/12 全量回归均在该定位下全绿；产品层锁保护评估不在零产品改动边界内，如需另开任务。
 
 ## 8. 复现
 
