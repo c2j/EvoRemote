@@ -12,7 +12,7 @@
 | 探针判定分支变异对照（内置 selfcheck：中性化异常分支的 `naive_verdict` 必须漏掉注入异常、真判定必须抓到） | 成立 | §2.1；`f1-reverse-real-run.txt`（`f1_probe_selfcheck ok`） |
 | 产品级阳性对照（`try_flock_exclusive` 恒报 Acquired 的植入反向缺陷 → 风暴探针变红） | **成立**（`anomalies=10706 > 0`，exit 101，含 "Ok while held" 异常现场 5 条） | §3；`mutation-positive-control.txt`、`f1-reverse-mutation-run.txt` |
 | 真实实现：风暴 + close→reopen 窗口（16 线程 × 400 轮持锁/释放轮换，worker 552 万次 Conflict、8968 次窗口合法胜出、10000 次 holder 侧独立 fd 复核） | **成立（anomalies=0、holder_lost=0）** | §2.1；`f1-reverse-real-run.txt` |
-| 真实实现：持有者进程存活期抢占（子进程持锁，300 次 acquire 全部 Conflict 且记录逐字节一致；SIGKILL 后 reopen 恢复） | 成立（conflicts=300、anomalies=0） | §2.2；`f1-reverse-real-run.txt` |
+| 真实实现：持有者进程存活期抢占（子进程持锁，300 次 acquire 全部 Conflict 且记录结构相等——实现为反序列化 `OwnerInfo` 的 PartialEq 比较，非 raw-byte 比较；SIGKILL 后 reopen 恢复） | 成立（conflicts=300、anomalies=0） | §2.2；`f1-reverse-real-run.txt` |
 | 真实实现：inode 复用窗口无双写者（200 轮外部 unlink + challenger 新 inode 确认写，A 全部被拒并闩锁，陈旧写 0 次落盘） | 成立（challenger_wins=200、陈旧覆写 0） | §2.3；`f1-reverse-real-run.txt` |
 | 真实实现全套件（4 passed / 0 failed / 1 ignored helper，`--test-threads=1`） | 成立（exit 0，31.12s） | §2；`f1-reverse-real-run.txt` |
 | 零产品改动核对（lib.rs sha256 前后一致；scratch 全删；git status 干净） | 成立 | §4；`zero-change-check.txt` |
@@ -34,7 +34,7 @@
 
 ### 2.1 风暴 + close→reopen 窗口（`f1_storm_close_reopen_no_acquire_success_while_held`）
 
-结构：monitor 线程以真实 `Controller::open` 持目录 400 轮（每轮持锁期写一次 profile + 25 次独立原始 fd flock 复核"持有者确实持锁"，随后置位 false→drop 释放→立即重取）；16 个 worker 线程全程 hammer `Controller::open`。判定（`reverse_verdict`）：
+结构：monitor 线程以真实 `Controller::open` 持目录 400 轮（每轮持锁期写一次 profile + 25 次独立原始 fd flock 复核"持有者确实持锁"，随后置位 false→drop 释放→立即重取）；16 个 worker 线程全程 hammer `Controller::open`。判定如实说明**两层关系**：storm 测试本体用内联计数分支直接判定（holding 期 Ok / `OwnerLockUnreadable` 计入 anomalies、窗口期 Ok 计入 legit_wins、probe fd flock 成功计入 holder_lost）；`reverse_verdict` 判定函数是同一套语义的纯函数化表达，由 `f1_probe_selfcheck` 调用（含 `naive_verdict` 判定分支变异对照）——两者语义逐条对应，storm 的内联分支即 reverse_verdict 各分支的运行时落地：
 
 - **holding=true 期间任何一次 Ok = 反向异常（anomaly）**——此刻内核锁被 monitor 的 fd 确定性持有，Ok 即双 owner；
 - 持锁期独立 probe fd 若能 flock 成功 = holder_lost（持有者信念被内核反驳，完整性信号）；
@@ -47,7 +47,7 @@
 
 ### 2.2 持有者进程存活期抢占（`f1_holder_survival_preempt_never_yields_success_while_alive`）
 
-子进程（`f1_holder_reverse_helper`，独立测试二进制 exec，无 docs/09 §4 所述 fork-不-exec 继承窗口）持锁并写 ready 标记；主进程在确认子进程**仍存活**的每一步做 `Controller::open`，共 300 次：全部 `Conflict` 且 `existing` 与磁盘记录逐字节相等（`conflicts=300 anomalies=0`）。随后 SIGKILL 子进程，reopen 成功并确认可写（可用性方向不受影响）。
+子进程（`f1_holder_reverse_helper`，独立测试二进制 exec，无 docs/09 §4 所述 fork-不-exec 继承窗口）持锁并写 ready 标记；主进程在确认子进程**仍存活**的每一步做 `Controller::open`，共 300 次：全部 `Conflict` 且 `existing` 与磁盘记录**结构相等**（实现：两侧各自反序列化为 `OwnerInfo` 后做 PartialEq 比较，未做 raw-byte 比较，如实注明；`conflicts=300 anomalies=0`）。随后 SIGKILL 子进程，reopen 成功并确认可写（可用性方向不受影响）。
 
 ### 2.3 inode 复用窗口无双写者（`f1_inode_reuse_window_never_produces_dual_writers`）
 
@@ -71,10 +71,10 @@ docs/09 §4 已知异常形态的反向：200 轮，A 持锁确认写后，hamme
 | 判定项 | docs/09 §4（round-5，linuxkit） | docs/10/12（round-6/8，mainline） | 本轮 |
 |---|---|---|---|
 | 反向异常（锁未释放却报可获取 / 双 owner） | 未验证（§7.1 待办 2） | 仅 probe13 形状覆盖 | **专项探针 0 异常（ storm 400 轮 + 抢占 300 次 + inode 复用 200 轮）** |
-| 阳性对照（探针有效性硬证据） | macOS selfcheck 变异 | mainline selfcheck 变异 + 容器产品变异 | **mainline 原生产品缺陷植入（try_flock 恒 Acquired → anomalies=25304）** |
+| 阳性对照（探针有效性硬证据） | macOS selfcheck 变异 | mainline selfcheck 变异 + 容器产品变异 | **mainline 原生产品缺陷植入（try_flock 恒 Acquired → anomalies=10706）** |
 | 假性 Conflict（可用性方向 F1 正向） | r2 严格探针未复现 | 原生 + 三容器模式 spurious=0 | 不在本轮范围（round-8 已闭合待办 1） |
 
-**结论**：mainline 内核（Ubuntu 22.04.5 / 6.8.0-149 / ext4）上，EvoRemote controller 的 flock owner-lock 在本轮全部反向异常形态下保持完整性——持有者持锁期间无一次 acquire 成功（0/445 万+次争用）、无一次持有者信念被内核反驳、inode 复用窗口无双写者。探针有效性由产品级植入缺陷阳性对照硬证。**docs/09 §7.1 待办 2 关闭**；EvoRemote#9（F1 反向异常专项）以本记录 + `results/mars-r9/` 闭环。
+**结论**：mainline 内核（Ubuntu 22.04.5 / 6.8.0-149 / ext4）上，EvoRemote controller 的 flock owner-lock 在本轮全部反向异常形态下保持完整性——持有者持锁期间无一次 acquire 成功（0/552 万次争用，worker_conflicts=5522203）、无一次持有者信念被内核反驳、inode 复用窗口无双写者。探针有效性由产品级植入缺陷阳性对照硬证。**docs/09 §7.1 待办 2 关闭**；EvoRemote#9（F1 反向异常专项）以本记录 + `results/mars-r9/` 闭环，**PR#11 merge 后自动关闭 issue #9**（PR body 含 `Closes #9`）。
 
 ## 6. LLM 调用用量披露（如实）
 
@@ -87,7 +87,7 @@ docs/09 §4 已知异常形态的反向：200 轮，A 持锁确认写后，hamme
 - 探针在变异运行中的失败路径：初版探针 monitor 对 `OwnerLockUnreadable` panic，变异轮以 monitor panic 形式变红而非 anomalies 计数。按"记录被错误清除即反向异常形态"的语义，探针修订为将该形态计入异常计数（worker 与 monitor 两侧一致），修订后阳性对照以 `anomalies=10706` 的判定分支路径变红。修订仅作用于探针 scratch 副本，产品代码零改动；修订版探针在真实实现上重跑仍 4/0/1 全绿（即本轮归档）。
 
 - 本轮结论限：单主机（Mars）、单日、mainline 6.8.0-149、ext4 单盘、rustc 1.97.1；未测其他内核版本、非 ext4 原生盘、网络文件系统。flock 仍仅同机有效，不是跨主机 fencing（沿用 docs/08/09 边界）。
-- 风暴轮的 monitor 重取为忙等重试（160724 次重试为窗口期合法争用所致），属探针自身行为，不计异常。
+- 风暴轮的 monitor 重取为忙等重试（268504 次重试为窗口期合法争用所致），属探针自身行为，不计异常。
 - inode 复用探针的 chal­lenger 确认写路径与 docs/09 probe4 同构；probe4 的 400 轮残窗应力（check→rename 非原子窗口）不在本轮重复，该窗口的"未证穷尽"边界沿用 docs/09 §7。
 - macOS APFS 上同探针预演（同版本，本机）亦 4/4 通过（过程记录，不作为 mainline 证据；Mars 归档为正式证据）。
 - 变异运行仅覆盖风暴测试（单个测试在植入缺陷下已产生 2.5 万异常，足以证明探针不盲；全套件变异回归不增加信息量，未做，如实列出）。
@@ -95,12 +95,14 @@ docs/09 §4 已知异常形态的反向：200 轮，A 持锁确认写后，hamme
 ## 8. 复现
 
 ```bash
-# Mars 上（REPO 为 head 5edfbe1 树的快照，OUT 为归档目录）
+# Mars 上（REPO 为 head 5edfbe1 树的快照；干净 checkout 亦适用，
+# tests/ 目录不存在时驱动脚本内的 mkdir -p 会自行创建）
 cp experiments/p0/f1-reverse/f1_reverse_probes.rs $REPO/crates/evoremote-controller/tests/
 cd $REPO && cargo test -p evoremote-controller --test f1_reverse_probes -- --test-threads=1 --nocapture
 rm $REPO/crates/evoremote-controller/tests/f1_reverse_probes.rs
 
-# 完整驱动（含阳性对照与零改动核对）
+# 完整驱动（含阳性对照与零改动核对；脚本含 mkdir -p "$(dirname "$TEST_COPY")"，
+# 干净 checkout 上可直接运行）
 OUT=~/f1r9-results REPO=~/f1r9-repo bash experiments/p0/f1-reverse/mars-r9-f1-reverse.sh
 ```
 

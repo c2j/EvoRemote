@@ -31,6 +31,7 @@ LIB_SHA_BEFORE=$(sha256sum "$REPO/crates/evoremote-controller/src/lib.rs" | cut 
 # ---- 2. probe copy ----------------------------------------------------------
 PROBE_SRC="$(dirname "$0")/f1_reverse_probes.rs"
 TEST_COPY="$REPO/crates/evoremote-controller/tests/f1_reverse_probes.rs"
+mkdir -p "$(dirname "$TEST_COPY")"
 cp "$PROBE_SRC" "$TEST_COPY"
 {
   sha256sum "$PROBE_SRC" "$TEST_COPY"
