@@ -1,0 +1,2 @@
+fsprobe_sha256=45208f4cc6f726df96f68b3c62ff365a21b94be1e12ced6af6317cac4ce35127
+expected=45208f4cc6f726df96f68b3c62ff365a21b94be1e12ced6af6317cac4ce35127 (byte-identical to PR#6 heredoc / mars-r6 archive)

@@ -1,0 +1,6 @@
+librs_sha256_after=ac390f4e3b8f4084288285c597e08dcbebe56a8226a85bc7912e28ff3ffb583a
+librs_sha256_before=ac390f4e3b8f4084288285c597e08dcbebe56a8226a85bc7912e28ff3ffb583a
+--- git status --porcelain (expected: only untracked .p0-r8/ and tests/i2probes.rs) ---
+?? .p0-r8/
+?? crates/evoremote-controller/tests/
+?? experiments/p0/results/mars-r8/

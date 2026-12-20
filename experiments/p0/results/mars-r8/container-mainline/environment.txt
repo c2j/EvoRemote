@@ -1,0 +1,12 @@
+date_utc=2026-12-20T05:45:28Z
+host_uname=Linux Mars 6.8.0-149-generic #149~22.04.1-Ubuntu SMP PREEMPT_DYNAMIC Wed Oct 28 20:58:45 UTC  x86_64 x86_64 x86_64 GNU/Linux
+host_arch=x86_64
+host_rustc=rustc 1.97.1 (8bab26f4f 2026-07-14)
+host_cargo=cargo 1.97.1 (c980f4866 2026-06-30)
+docker_client=Docker version 29.10.2, build 57d3ebd
+docker_server=29.10.2
+docker_storage_driver=overlay2
+repo_head=3f9fd3cbc9a6688251235d3676c0cea18c3ffacc
+repo_branch=main
+inner_script_sha256=ce6b5b90479dbe21b6652e48cb879faa8fa6e8288a3f3b37968c12d67a0b5ccb
+note=mainline Linux host (Ubuntu 22.04, 6.8 kernel); NOT linuxkit

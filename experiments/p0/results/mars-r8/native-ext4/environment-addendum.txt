@@ -1,0 +1,9 @@
+== environment addendum (supplements environment.txt; empty mem= field + disk identity) ==
+locale_note=zh_CN.UTF-8 host locale; free -h labels are localized
+mem_total=15Gi mem_available=10Gi (at run time)
+disk_layout:
+  /                    /dev/nvme0n1p2 ext4 rw,relatime (457G, /tmp is on this fs)
+  /home/oc             /dev/sda2      ext4 rw,noatime (329G)  <-- EvoRemote & EvoBuddy clones live here
+  repo fs              ext4 (stat -f magic reports "ext2/ext3"; findmnt confirms ext4 — same coarse read as round-6)
+note=the native-ext4 evidence and the /tmp-based Docker hostbind dir sit on two different
+physical ext4 filesystems; both are mainline-kernel ext4.

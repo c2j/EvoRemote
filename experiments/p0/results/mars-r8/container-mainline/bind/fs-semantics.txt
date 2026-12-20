@@ -1,0 +1,33 @@
+base=/hostbind/fsprobe
+fstype=ext2/ext3
+fs_bsize=4096 fs_namemax=255
+dev=66306 ino=29897626 hardlink_ok=True nlink=1
+inode_before=29897627 inode_new_while_fd_open=29897628 inode_reused_while_fd_open=no
+inode_new_after_close=29897627 inode_reused_after_close=yes
+mtime_ns_samples=[1797745655921343295, 1797745655922343298, 1797745655924343303, 1797745655925343306, 1797745655926343309]
+mtime_ns_deltas=[1000003, 2000005, 1000003, 1000003]
+mtime_distinct_within_5ms=yes
+case_insensitive=no
+flock_second_errno=11 expected_EWOULDBLOCK=11
+flock_works=True
+flock_is_per_inode_new_path_locks=True
+flock_xproc_holder_created=blocked:11
+flock_xproc_precreated=blocked:11
+rename_overwrite_ok=True
+chmod_0600_mode=0o600
+dir_fsync_ok=True
+flock_storm_selfcheck=passed
+flock_storm_workers=16
+flock_storm_iters=1200
+flock_storm_holder_ok=234
+flock_storm_holder_fail=966
+flock_storm_legit_winner=966
+flock_storm_spurious=0
+flock_storm_probe_held=0
+flock_storm_join_timeout=0
+flock_storm_worker_fails=226757
+flock_storm_worker_acq=15734
+flock_storm_worker_err=0
+flock_storm_reacquire_fail=5957
+flock_storm_other=0
+flock_storm_ok=yes

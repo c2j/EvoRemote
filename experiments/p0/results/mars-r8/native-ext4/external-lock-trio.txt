@@ -1,0 +1,21 @@
+--- external_lock filter (2 tests) ---
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running unittests src/lib.rs (.p0-r8/target/debug/deps/evoremote_controller-996273a0159165b2)
+
+running 2 tests
+test tests::an_external_lock_replacement_is_detected_like_a_deletion ... ok
+test tests::external_lock_deletion_stops_the_stale_holder_and_keeps_the_new_owners_writes ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 53 filtered out; finished in 0.04s
+
+external_lock_filter_exit=0
+--- third test by explicit name (docs/10 §3.2 note) ---
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running unittests src/lib.rs (.p0-r8/target/debug/deps/evoremote_controller-996273a0159165b2)
+
+running 1 test
+test tests::a_lost_lock_stays_lost_even_when_the_original_inode_returns ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 0.02s
+
+third_test_exit=0
