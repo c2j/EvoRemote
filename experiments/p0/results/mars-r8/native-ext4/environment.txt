@@ -1,0 +1,20 @@
+== environment (Mars native ext4, round 8 line A) ==
+2026年 12月 20日 星期日 05:08:45 UTC
+2026年 12月 20日 星期日 13:08:45 CST
+Linux Mars 6.8.0-149-generic #149~22.04.1-Ubuntu SMP PREEMPT_DYNAMIC Wed Oct 28 20:58:45 UTC  x86_64 x86_64 x86_64 GNU/Linux
+PRETTY_NAME="Ubuntu 22.04.5 LTS"
+NAME="Ubuntu"
+kernel=6.8.0-149-generic
+git_head=3f9fd3cbc9a6688251235d3676c0cea18c3ffacc
+3f9fd3c Merge pull request #8 from c2j/c2j/p0-round6-import-safety
+cargo=cargo 1.97.1 (c980f4866 2026-06-30)
+rustc=rustc 1.97.1 (8bab26f4f 2026-07-14)
+git=git version 2.34.1
+python3=Python 3.10.12
+nproc=12
+mem=
+librs_sha256_before=ac390f4e3b8f4084288285c597e08dcbebe56a8226a85bc7912e28ff3ffb583a
+--- filesystem of scratch/probe dirs ---
+/home/oc /dev/sda2 ext4   rw,noatime
+/home/oc /dev/sda2 ext4   rw,noatime
+stat_fstype_tmp=ext2/ext3

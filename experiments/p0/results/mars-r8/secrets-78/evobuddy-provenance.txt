@@ -1,0 +1,21 @@
+== EvoBuddy provenance for #78 secrets Mars run ==
+git_head=9d13262ce8b8de2eca70dc31886de0682e71cdd2
+9d13262 Merge pull request #109 from c2j/c2j/secrets-78
+2022e9b fix(secrets): #78 r1 fixes — compliance manifests, format_version audit field, probe hardening
+f3f1003 feat(secrets): #78 host-side secrets custody — keyring storage, namespaces, audit, reserved RPC seam
+eb_api_secrets_rs_sha256=6ae40a10f75e4aaf5e85e2b17c9d07bc794b402b1e2027a7da799e1c72482c7f
+eb_api_cargo_toml_sha256=54ac5fb23208af81e62a88922db8274ca4a3f1250b590eb5f18ef0eb09d2fdd8
+design_doc=docs/design/secrets-custody-design.md sha256=adf7db2c149f0d0acbc1f77d35bda10a214481ba152f18987a3026266b9ef33f
+
+== pinned keyring crates ==
+name = "keyring-core"
+version = "1.1.0"
+name = "zbus-secret-service-keyring-store"
+version = "1.0.1"
+
+== rust toolchain ==
+rustc 1.97.1 (8bab26f4f 2026-07-14)
+cargo 1.97.1 (c980f4866 2026-06-30)
+
+== test command ==
+cargo test -p eb-api --lib secrets::   (TMPDIR=/tmp ext4)

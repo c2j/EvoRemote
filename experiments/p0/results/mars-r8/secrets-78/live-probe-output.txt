@@ -1,0 +1,11 @@
+probe=p0r8-secrets-live-probe
+crates=keyring-core/1.1.0 zbus-secret-service-keyring-store/1.0.1(crypto-rust)
+note=raw bytes via backend seam; product envelope (EVBS1/format_version) is unit-test territory
+store_new=ok (Secret Service reachable; default_backend would assemble)
+get_before_set=err kind=NoEntry (expected NoEntry)
+set_secret=ok (collection writable/unlocked)
+get_after_set=33 bytes match=true
+cross_ns_get=err kind=NoEntry (expected NoEntry)
+cleanup_ns1=ok
+cleanup_ns2=err kind=NoEntry (NoEntry = nothing to clean)
+post_cleanup_get_ns1=NoEntry (clean)

@@ -1,0 +1,36 @@
+== M1 dry-check (review fix): reproduction chain validated WITHOUT executing the wrapper ==
+date_utc=2026-12-20T06:20:25Z
+note=the wrapper itself is NOT re-run (its first action 'rm -rf $OUT' would wipe this archive); this check validates syntax + the exact docker-run invocation form used by run_mode() against throwaway dirs
+
+--- 1. bash -n syntax check ---
+bash_n=OK
+
+--- 2. inner script + image presence ---
+ce6b5b90479dbe21b6652e48cb879faa8fa6e8288a3f3b37968c12d67a0b5ccb  experiments/p0/container/p0-container-inner.sh
+Id=sha256:ebce98b29fb064810805330c1ba7f7c1595169682f6244962e80602eefbbf2a7 Arch=amd64 Os=linux
+
+--- 3. exact run_mode() invocation form, throwaway mounts (read-only /repo, /out writable, /hostbind writable) ---
+inner_script_present=YES
+out_mount_writable=YES
+hostbind_mount_writable=YES
+cargo_present=YES
+rustc 1.100.1 (20ddd0171 2026-11-25)
+x86_64
+runmode_form_exit=0
+
+--- 4. archive untouched check ---
+?? experiments/p0/results/mars-r8/container-mainline/docker-build-attempts/daocloud-pull-rerun.txt
+?? experiments/p0/results/mars-r8/container-mainline/scripts/
+(results dir only gains the new scripts/ + evidence files from this fix; no existing evidence modified)
+
+--- 5. restored-wrapper <-> archived-output cross-check (strings only this wrapper emits) ---
+1
+1
+1
+1
+1
+1
+1
+1
+(each count above should be >=1; docker_run_exit lines expected =1 per mode file)
+9642c0e184d44347b7a55392b82cdc8d96b8d9bed60b023df7a190f3b1ff8b28  scripts/mars-r8-container-mainline.sh

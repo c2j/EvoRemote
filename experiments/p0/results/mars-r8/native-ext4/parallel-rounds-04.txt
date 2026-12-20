@@ -1,0 +1,64 @@
+--- parallel round 4: cargo test -p evoremote-controller --lib -- --test-threads=16 ---
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running unittests src/lib.rs (.p0-r8/target/debug/deps/evoremote_controller-996273a0159165b2)
+
+running 55 tests
+test session_portability::tests::derivation_follows_message_order_and_absolute_target_paths ... ok
+test session_portability::tests::duplicate_session_id_is_rejected_not_silently_overwritten ... ok
+test session_portability::tests::manifest_parse_rejects_unknown_fields_bad_paths_and_bad_hashes ... ok
+test session_portability::tests::manifest_parse_enforces_size_entry_and_artifact_caps ... ok
+test session_portability::tests::manifest_parse_enforces_denylist_prefix_on_entries ... ok
+test session_portability::tests::manifest_records_paths_hashes_and_explicit_skips ... ok
+test session_portability::tests::migration_derivation_strings_use_one_bucket_and_never_rewrite ... ok
+test session_portability::tests::migration_never_rewrites_urls_even_when_they_contain_the_source_root ... ok
+test session_portability::tests::migration_rejects_empty_relative_and_root_mappings ... ok
+test session_portability::tests::migration_handles_tmp_alias_and_edit_payloads_stay_untouched ... ok
+test session_portability::tests::migration_rewrites_with_path_segment_boundaries_only ... ok
+test session_portability::tests::package_subpath_is_validated_from_parsed_package ... ok
+test session_portability::tests::package_caps_and_shape_are_enforced ... ok
+test session_portability::tests::sha256_vectors_are_pinned ... ok
+test session_portability::tests::tokenizer_does_not_misread_hidden_or_dot_segments ... ok
+test session_portability::tests::migration_marks_unmapped_and_no_artifact_references_explicitly ... ok
+test session_portability::tests::subpath_multi_level_traversal_is_rejected ... ok
+test session_portability::tests::subpath_in_bounds_is_normalized_and_traversals_are_counted ... ok
+test session_portability::tests::tokenizer_handles_backtracking_extension_cases ... ok
+test session_portability::tests::urls_are_recorded_but_not_path_references ... ok
+test session_portability::tests::migration_rewrites_mapped_roots_and_records_everything ... ok
+test session_portability::tests::tokenizer_matches_analyzer_classification ... ok
+test session_portability::tests::manifest_refuses_denylisted_and_oversized_entries_loudly ... ok
+test session_portability::tests::rebuild_enforces_policy_caps_and_denylist_on_direct_manifests ... ok
+test session_portability::tests::rebuild_caps_apply ... ok
+test session_portability::tests::rebuild_never_writes_outside_the_workspace ... ok
+test session_portability::tests::rebuild_refuses_parent_dir_symlink_and_preserves_existing_external_file ... ok
+test session_portability::tests::rebuild_refuses_content_that_does_not_match_the_manifest ... ok
+test session_portability::tests::rebuild_refuses_destination_file_symlink_to_existing_victim ... ok
+test session_portability::tests::rebuild_containment_rejects_symlink_redirects_without_writing ... ok
+test tests::owner_lock_holder_helper ... ignored, spawned by lock_is_released_when_the_holder_is_killed
+test session_portability::tests::rebuild_writes_hash_verified_files_and_marks_the_rest_missing ... ok
+test tests::flock_record_without_a_holder_is_replaced_without_a_pid_probe ... ok
+test tests::lock_is_released_when_the_holder_is_killed ... ok
+test tests::a_lost_lock_stays_lost_even_when_the_original_inode_returns ... ok
+test tests::an_external_lock_replacement_is_detected_like_a_deletion ... ok
+test tests::stale_lock_is_taken_over_but_live_or_unreadable_locks_are_not ... ok
+test tests::concurrent_second_instance_gets_conflict_and_confirmed_writes_survive ... ok
+test tests::migration_ids_are_tenant_scoped_without_existence_oracle ... ok
+test tests::external_lock_deletion_stops_the_stale_holder_and_keeps_the_new_owners_writes ... ok
+test tests::failed_persist_leaves_memory_and_disk_unchanged ... ok
+test tests::idempotent_replay_precedes_gate_and_fingerprint_is_internal ... ok
+test tests::rejected_creates_are_audited ... ok
+test tests::audit_log_is_capped_and_sequence_stays_monotonic ... ok
+test tests::rejected_transitions_are_audited_durably_and_per_tenant ... ok
+test tests::portability_gate_uses_controller_profiles_and_load_session_alone_is_insufficient ... ok
+test tests::one_active_migration_per_execution_and_records_expire ... ok
+test tests::temp_writes_stay_in_private_scratch_and_files_are_owner_only ... ok
+test tests::commit_abort_and_generic_transition_share_one_table ... ok
+test tests::stale_state_version_is_rejected_without_side_effects ... ok
+test tests::state_survives_reopen_and_rejects_tampered_files ... ok
+test tests::escalations_resolve_without_handing_back_a_released_source ... ok
+test tests::validator_rejects_inconsistent_review_origin_and_audit_order ... ok
+test session_portability::tests::write_contained_rejects_concurrent_symlink_swap_stress ... ok
+test tests::probe13_concurrent_acquire_never_yields_two_live_owners ... ok
+
+test result: ok. 54 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.31s
+
+round_4_exit=0

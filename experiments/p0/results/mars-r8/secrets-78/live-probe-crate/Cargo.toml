@@ -1,0 +1,16 @@
+[package]
+name = "p0r8-secrets-live-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone scratch crate: never part of the EvoRemote workspace.
+[workspace]
+
+[dependencies]
+# Exact pins to match EvoBuddy eb-api at PR#109 (Cargo.lock):
+keyring-core = "=1.1.0"
+zbus-secret-service-keyring-store = { version = "=1.0.1", features = ["crypto-rust"] }
+
+[profile.release]
+debug = false

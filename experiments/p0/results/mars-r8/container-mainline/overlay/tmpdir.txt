@@ -1,0 +1,3 @@
+TMPDIR=/work/tmp
+tmpdir_fstype=overlayfs
+remaining_fixture_dirs=59

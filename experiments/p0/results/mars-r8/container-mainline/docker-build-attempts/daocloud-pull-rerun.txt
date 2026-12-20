@@ -1,0 +1,27 @@
+== M2 evidence rerun (review fix): daocloud pull route raw output ==
+date_utc=2026-12-20T06:20:06Z
+host=Linux Mars 6.8.0-149-generic #149~22.04.1-Ubuntu SMP PREEMPT_DYNAMIC Wed Oct 28 20:58:45 UTC  x86_64 x86_64 x86_64 GNU/Linux
+docker_client=Docker version 29.10.2, build 57d3ebd
+
+--- 1. docker pull docker.m.daocloud.io/library/debian:bookworm-slim ---
+bookworm-slim: Pulling from library/debian
+Digest: sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+Status: Image is up to date for docker.m.daocloud.io/library/debian:bookworm-slim
+docker.m.daocloud.io/library/debian:bookworm-slim
+pull_exit=0
+
+--- 2. docker tag daocloud ref -> debian:bookworm-slim ---
+tag_exit=0
+
+--- 3. docker image inspect daocloud ref (RepoDigests/Id) ---
+Id=sha256:362aa3ebc3336239c844bb33a137240ce164844f65d8eb37d07be8a4e5618482 Arch=amd64 Os=linux
+RepoDigests=["docker.m.daocloud.io/library/debian@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c"]
+inspect_exit=0
+
+--- 4. docker image inspect local tag debian:bookworm-slim ---
+Id=sha256:362aa3ebc3336239c844bb33a137240ce164844f65d8eb37d07be8a4e5618482 Arch=amd64 Os=linux
+RepoDigests=["docker.m.daocloud.io/library/debian@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c"]
+
+--- 5. claim cross-check ---
+docs/12 §7.1 claims base digest sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c (from the original pull output on 2026-12-20 ~05:14 UTC, prior to evidence archival — that raw output was not archived at the time, which is the gap M2 closes)
+compare_digest_sha256_8fc23199_present_in_repoDigests=YES_IF_LISTED_ABOVE

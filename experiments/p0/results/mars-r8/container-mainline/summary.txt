@@ -1,0 +1,158 @@
+=== container-mainline (Mars, mainline 6.8 kernel) run summary ===
+host = Mars Ubuntu 22.04 x86_64, kernel 6.8.0-149-generic (mainline), Docker storage overlay2
+--- overlay ---
+mode=overlay base=/work
+rustc=rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo=cargo 1.100.1 (3acc79c0c 2026-11-05)
+mode=overlay base=/work
+overlay        overlay 479079112 411063484  43606236  91% /
+overlay / overlay rw,relatime,lowerdir=/var/lib/docker/overlay2/l/6M443DRBWYBEOAKGGMXQUEGI7N:/var/lib/docker/overlay2/l/ZU5NQ63FD47BVM6AKVANTJBEYT:/var/lib/docker/overlay2/l/IIV3V77QTUZSTDP5H4N6S765IE:/var/lib/docker/overlay2/l/5DKMRP5HG7FIDRT7FSYNC7JQBH,upperdir=/var/lib/docker/overlay2/a1d0071d3f3b35b73fa7566b69445c94e04de18185da22634553b56b25a6597f/diff,workdir=/var/lib/docker/overlay2/a1d0071d3f3b35b73fa7566b69445c94e04de18185da22634553b56b25a6597f/work,nouserxattr 0 0
+/dev/nvme0n1p2 /hostbind ext4 rw,relatime,errors=remount-ro 0 0
+TMPDIR=/work/tmp
+tmpdir_fstype=overlayfs
+remaining_fixture_dirs=59
+fstype=overlayfs
+case_insensitive=no
+flock_works=True
+flock_is_per_inode_new_path_locks=True
+flock_xproc_holder_created=blocked:11
+flock_xproc_precreated=blocked:11
+flock_storm_selfcheck=passed
+flock_storm_workers=16
+flock_storm_iters=1200
+flock_storm_holder_ok=239
+flock_storm_holder_fail=961
+flock_storm_legit_winner=961
+flock_storm_spurious=0
+flock_storm_probe_held=0
+flock_storm_join_timeout=0
+flock_storm_worker_fails=219390
+flock_storm_worker_acq=15448
+flock_storm_worker_err=0
+flock_storm_reacquire_fail=5852
+flock_storm_other=0
+flock_storm_ok=yes
+test result: ok. 54 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.53s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.96s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+cargo_test_workspace_exit=0
+cargo_test_workspace_elapsed_s=64
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.87s
+i2probes_exit=0
+i2probes_elapsed_s=9
+--- tmpfs ---
+mode=tmpfs base=/mnt/tmpfs
+rustc=rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo=cargo 1.100.1 (3acc79c0c 2026-11-05)
+mode=tmpfs base=/mnt/tmpfs
+/mnt/tmpfs tmpfs  tmpfs  rw,nosuid,nodev,relatime,size=2097152k,inode64
+overlay / overlay rw,relatime,lowerdir=/var/lib/docker/overlay2/l/IJI574BYMFN4YMOLIL477T2SGG:/var/lib/docker/overlay2/l/ZU5NQ63FD47BVM6AKVANTJBEYT:/var/lib/docker/overlay2/l/IIV3V77QTUZSTDP5H4N6S765IE:/var/lib/docker/overlay2/l/5DKMRP5HG7FIDRT7FSYNC7JQBH,upperdir=/var/lib/docker/overlay2/aa77a1872606f2afc9b14ee82ba44e6f778e4c31f1d6ce4f473684435efeb9a3/diff,workdir=/var/lib/docker/overlay2/aa77a1872606f2afc9b14ee82ba44e6f778e4c31f1d6ce4f473684435efeb9a3/work,nouserxattr 0 0
+/dev/nvme0n1p2 /hostbind ext4 rw,relatime,errors=remount-ro 0 0
+TMPDIR=/mnt/tmpfs/tmp
+tmpdir_fstype=tmpfs
+remaining_fixture_dirs=59
+fstype=tmpfs
+case_insensitive=no
+flock_works=True
+flock_is_per_inode_new_path_locks=True
+flock_xproc_holder_created=blocked:11
+flock_xproc_precreated=blocked:11
+flock_storm_selfcheck=passed
+flock_storm_workers=16
+flock_storm_iters=1200
+flock_storm_holder_ok=248
+flock_storm_holder_fail=952
+flock_storm_legit_winner=952
+flock_storm_spurious=0
+flock_storm_probe_held=0
+flock_storm_join_timeout=0
+flock_storm_worker_fails=243895
+flock_storm_worker_acq=15761
+flock_storm_worker_err=0
+flock_storm_reacquire_fail=6202
+flock_storm_other=0
+flock_storm_ok=yes
+test result: ok. 54 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.16s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.14s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+cargo_test_workspace_exit=0
+cargo_test_workspace_elapsed_s=42
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.07s
+i2probes_exit=0
+i2probes_elapsed_s=1
+--- bind ---
+mode=bind base=/hostbind
+rustc=rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo=cargo 1.100.1 (3acc79c0c 2026-11-05)
+/hostbind /dev/nvme0n1p2[/tmp/evoremote-p0-container-r8/hostbind] ext4   rw,relatime,errors=remount-ro
+overlay / overlay rw,relatime,lowerdir=/var/lib/docker/overlay2/l/I4M6VYMFGA5KFZHJFPPELD2LRR:/var/lib/docker/overlay2/l/ZU5NQ63FD47BVM6AKVANTJBEYT:/var/lib/docker/overlay2/l/IIV3V77QTUZSTDP5H4N6S765IE:/var/lib/docker/overlay2/l/5DKMRP5HG7FIDRT7FSYNC7JQBH,upperdir=/var/lib/docker/overlay2/5c41da657191a068609583f3c09ddf429e0d5253e539538d269b023a3118d0db/diff,workdir=/var/lib/docker/overlay2/5c41da657191a068609583f3c09ddf429e0d5253e539538d269b023a3118d0db/work,nouserxattr 0 0
+/dev/nvme0n1p2 /hostbind ext4 rw,relatime,errors=remount-ro 0 0
+TMPDIR=/hostbind/tmp
+tmpdir_fstype=ext2/ext3
+remaining_fixture_dirs=59
+fstype=ext2/ext3
+case_insensitive=no
+flock_works=True
+flock_is_per_inode_new_path_locks=True
+flock_xproc_holder_created=blocked:11
+flock_xproc_precreated=blocked:11
+flock_storm_selfcheck=passed
+flock_storm_workers=16
+flock_storm_iters=1200
+flock_storm_holder_ok=234
+flock_storm_holder_fail=966
+flock_storm_legit_winner=966
+flock_storm_spurious=0
+flock_storm_probe_held=0
+flock_storm_join_timeout=0
+flock_storm_worker_fails=226757
+flock_storm_worker_acq=15734
+flock_storm_worker_err=0
+flock_storm_reacquire_fail=5957
+flock_storm_other=0
+flock_storm_ok=yes
+test result: ok. 54 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.32s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.67s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+cargo_test_workspace_exit=0
+cargo_test_workspace_elapsed_s=72
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.51s
+i2probes_exit=0
+i2probes_elapsed_s=8
+--- mutation ---
+orig_lib_sha256=ac390f4e3b8f4084288285c597e08dcbebe56a8226a85bc7912e28ff3ffb583a
+mutationA_lib_sha256=619bbb5bc5a9c39da0313322ef52b89fe250cac2a5314a8301bb5a400f088d5b
+restoredA_lib_sha256=ac390f4e3b8f4084288285c597e08dcbebe56a8226a85bc7912e28ff3ffb583a
+mutationB_lib_sha256=b6332848d22650900f6017496ba57e31ec84ff03b1f2a796a4259d38293b0d44
+restoredB_lib_sha256=ac390f4e3b8f4084288285c597e08dcbebe56a8226a85bc7912e28ff3ffb583a
+[baseline]
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 0.03s
+baseline_exit=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.02s
+probe1_baseline_exit=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s
+probe5_baseline_exit=0
+[mutation-A-recheck-removed]
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 52 filtered out; finished in 0.04s
+mutationA_targeted_exit=101
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.02s
+mutationA_probe1_exit=101
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s
+mutationA_probe5_exit=101
+[mutation-A-restored]
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 0.03s
+restored_targeted_exit=0
+[mutation-B-latch-removed]
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 52 filtered out; finished in 0.03s
+mutationB_targeted_exit=101
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.08s
+mutationB_probe1_exit=101
+[mutation-B-restored]
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 0.03s
+restored_targeted_exit=0
