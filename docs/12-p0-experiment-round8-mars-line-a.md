@@ -103,15 +103,15 @@ probe1_rejected_persist_semantics / probe2_latched_holder_drop_is_harmless / pro
 
 ## 4. Docker 全模式对照（mainline 内核，docs/09 §7.1 待办 1 的全模式子项）
 
-**与原 wrapper 的差异（如实）**：`experiments/p0/p0-container-verify.sh` 硬编码 `--platform linux/arm64`（Docker Desktop macOS）；本轮用 Mars 适配 wrapper `mars-r8-container-mainline.sh`（归档于 `container-mainline/scripts/`）：`--platform linux/amd64`、省略宿主 cargo 基线段（原生 ext4 全量已在 §2 归档）、OUT/W 目录改名；**容器侧 inner 脚本 `p0-container-inner.sh` 逐字节未改**（sha256 `ce6b5b90…`，记录于 `container-mainline/environment.txt`）。
+**与原 wrapper 的差异（如实）**：`experiments/p0/p0-container-verify.sh` 硬编码 `--platform linux/arm64`（Docker Desktop macOS）；本轮用 Mars 适配 wrapper `mars-r8-container-mainline.sh`（归档于 `container-mainline/scripts/`，见该目录 `PROVENANCE.txt`：运行时其自身 `rm -rf "$OUT"` 删除了预置副本，现为按 worker 会话记录逐字节还原并经归档输出交叉验证）：`--platform linux/amd64`、省略宿主 cargo 基线段（原生 ext4 全量已在 §2 归档）、OUT/W 目录改名；**容器侧 inner 脚本 `p0-container-inner.sh` 逐字节未改**（sha256 `ce6b5b90…`，记录于 `container-mainline/environment.txt`）。复现链自测（bash -n + run_mode 挂载/平台全参数在一次性目录上实测可行，脚本本体不重跑以免覆盖归档）见 `scripts/dry-check.txt`。
 
-**基镜像拉取差异（如实）**：docker.io 从 Mars 不可达（`failed to authorize: DeadlineExceeded`，两次；buildkit 对 daocloud 镜像的 HEAD 亦 401），改经 `docker pull docker.m.daocloud.io/library/debian:bookworm-slim` 拉取后 `docker tag` 为 `debian:bookworm-slim`，再用**仓库原 Dockerfile**（sha256 `b96e3677…`）构建成功。全部尝试日志归档于 `container-mainline/docker-build-attempts/`。
+**基镜像拉取差异（如实）**：docker.io 从 Mars 不可达（`failed to authorize: DeadlineExceeded`，两次；buildkit 对 daocloud 镜像的 HEAD 亦 401），改经 `docker pull docker.m.daocloud.io/library/debian:bookworm-slim` 拉取后 `docker tag` 为 `debian:bookworm-slim`，再用**仓库原 Dockerfile**（sha256 `b96e3677…`）构建成功。digest 原始证据（复核修复轮补采：pull 输出 `Digest: sha256:8fc23199…` 且 `Status: Image is up to date`、两 ref 的 `RepoDigests` 均含该 digest）见 `container-mainline/docker-build-attempts/daocloud-pull-rerun.txt`；全部尝试日志归档于同目录。属环境/网络差异，不影响镜像内容语义（同一官方镜像，不同拉取路由）。
 
 ### 4.1 实测结果（rustc/cargo 1.100.1，mainline 6.8 内核）
 
 | 模式（被测 FS） | `cargo test --workspace` | i2probes 单独（`--test-threads=1`） | flock 争用风暴（16 线程 × 1200 轮） |
 |---|---|---|---|
-| overlay（容器 overlayfs，`overlay2`） | **71 passed / 0 failed / 1 ignored，exit 0**（64s） | 5/5（8.96s） | `spurious=0 legit_winner=961 selfcheck=passed ok=yes` |
+| overlay（容器 overlayfs，`overlay2`） | **71 passed / 0 failed / 1 ignored，exit 0**（64s） | 5/5（**8.87s**，`i2probes.txt` standalone 计时；workspace 套件内同名套件计时 8.96s） | `spurious=0 legit_winner=961 selfcheck=passed ok=yes` |
 | tmpfs（`--tmpfs /mnt/tmpfs`，2G） | **71 passed / 0 failed / 1 ignored，exit 0**（42s） | 5/5（1.07s） | `spurious=0 legit_winner=952 selfcheck=passed ok=yes` |
 | bind（宿主 `/dev/nvme0n1p2` ext4 bind mount） | **71 passed / 0 failed / 1 ignored，exit 0**（72s） | 5/5（8.51s） | `spurious=0 legit_winner=966 selfcheck=passed ok=yes` |
 | mutation（overlay scratch 变异验证） | 见 §4.2 | — | — |
@@ -203,7 +203,7 @@ EvoBuddy 仓库 `git status` 干净（只 clone/构建/跑测试；构建产物�
 
 ## 7. 过程问题与处置（如实）
 
-1. **docker.io 从 Mars 不可达**：`docker build` 两次 `failed to authorize: DeadlineExceeded`（auth 端点超时）；buildkit 对 daocloud 镜像直接 HEAD 亦 401（buildkit 不走该匿名 token 流）。处置：`docker pull docker.m.daocloud.io/library/debian:bookworm-slim` 成功 → `docker tag` → **仓库原 Dockerfile** 构建。基镜像 digest `sha256:8fc23199…`，全部尝试日志归档。属环境/网络差异，不影响镜像内容语义（同一官方镜像，不同拉取路由）。
+1. **docker.io 从 Mars 不可达**：`docker build` 两次 `failed to authorize: DeadlineExceeded`（auth 端点超时）；buildkit 对 daocloud 镜像直接 HEAD 亦 401（buildkit 不走该匿名 token 流）。处置：`docker pull docker.m.daocloud.io/library/debian:bookworm-slim` 成功 → `docker tag` → **仓库原 Dockerfile** 构建。基镜像 digest `sha256:8fc23199…`；复核修复轮补采的 pull/tag/inspect 原始输出（digest 复现一致）见 `container-mainline/docker-build-attempts/daocloud-pull-rerun.txt`。属环境/网络差异，不影响镜像内容语义（同一官方镜像，不同拉取路由）。
 2. **环境采集脚本两处瑕疵**（证据文件内可见，不影响判定）：`environment.txt` 的 `mem=` 字段因 zh_CN locale 下 `free -h` 列标签差异而为空——已在 `environment-addendum.txt` 补录（15GiB / 10GiB available）；`parallel-rounds-summary.txt` 的 `grep parallel-rounds-*.txt` glob 把汇总文件自身也匹配进去产生一行 grep stderr——汇总内容本身完整（10 个 exit 码 + 10 行 test result 均在）。
 3. **磁盘布局新发现**：`/home/oc`（仓库所在）与 `/`（`/tmp`、Docker hostbind 所在）分属两块 ext4（`/dev/sda2` vs `/dev/nvme0n1p2`）——round-6 只记录了 `/` 的一块；对照证据已注明两块均为 mainline ext4。Docker hostbind 模式实测走的是 `/`（nvme）那块。
 4. **风暴探针阳性对照改动仅作用于 scratch 副本**（`.p0-r8/fsprobe-mutated.py`），源探针与产品代码零改动；探针源 sha256 与 PR#6/mars-r6 归档逐字节一致并归档留痕。
@@ -231,6 +231,9 @@ EvoBuddy 仓库 `git status` 干净（只 clone/构建/跑测试；构建产物�
 bash experiments/p0/results/mars-r8/native-ext4/scripts/mars-r8-native.sh
 
 # Docker 全模式（mainline 内核；docker.io 不可达时先 pull+tag，见 §7.1）
+# 注意：脚本首步 rm -rf "$OUT" 会清空并重建该归档目录（round-8 wrapper 与 round-5
+# verify 同设计）；归档副本的 provenance 见 scripts/PROVENANCE.txt，免重跑的自测见
+# scripts/dry-check.txt
 bash experiments/p0/results/mars-r8/container-mainline/scripts/mars-r8-container-mainline.sh
 
 # secrets 单元探针（EvoBuddy main）

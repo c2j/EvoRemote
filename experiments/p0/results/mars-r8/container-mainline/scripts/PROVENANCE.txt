@@ -1,0 +1,31 @@
+== PROVENANCE of mars-r8-container-mainline.sh (fix M1 of the 388809e adversarial review) ==
+
+status       : RESTORED VERBATIM from the round-8 worker session record (the write-tool
+               payload) on 2026-12-20, appended to the archive by the review-fix commit.
+why it was missing: the wrapper's own first action is `rm -rf "$OUT" "$W"` where OUT is
+               this archive directory; that deleted the pre-staged scripts/ copy when the
+               run started (2026-12-20 05:45 UTC), and the post-run archival step
+               re-copied only docker-build-attempts/, missing scripts/. The working copy
+               (.p0-r8/) was removed at cleanup per the archive-hygiene rule.
+why this is the actual wrapper and not a reconstruction:
+  1. The content is the byte-exact payload the worker wrote to .p0-r8/mars-r8-container-
+     mainline.sh immediately before the run (session record; never edited afterwards).
+  2. Distinctive strings written only by this script appear verbatim in the archived run
+     outputs it produced (committed at 388809e):
+       - environment.txt: "note=mainline Linux host (Ubuntu 22.04, 6.8 kernel); NOT linuxkit",
+         "inner_script_sha256=", "docker_storage_driver=$(docker info ...)" rendered value
+       - summary.txt: "=== container-mainline (Mars, mainline 6.8 kernel) run summary ===" and
+         "host = Mars Ubuntu 22.04 x86_64, kernel 6.8.0-149-generic (mainline), Docker storage overlay2"
+       - <mode>.docker-run.txt: "docker_run_exit=0" (run_mode writes this line)
+     No other wrapper (in particular experiments/p0/p0-container-verify.sh, which hardcodes
+     linux/arm64 and a host-cargo baseline) produces these strings.
+sha256       : 9642c0e184d44347b7a55392b82cdc8d96b8d9bed60b023df7a190f3b1ff8b28
+             (of the restored file; no hash of the pre-cleanup copy exists — the scratch
+             tree was removed before hashing, which is exactly the gap this fix closes)
+
+BEHAVIOR WARNING: executing this script re-runs `rm -rf "$OUT" "$W"` — it wipes this
+archive directory and /tmp/evoremote-p0-container-r8, rebuilds the image and re-runs all
+four modes (~25 min), then rewrites OUT. A full re-run therefore REPRODUCES the evidence
+but replaces the archive. Dry validation (bash -n + the exact docker-run mount/platform
+invocation against throwaway dirs, without executing the script) is archived in
+dry-check.txt alongside this file.
