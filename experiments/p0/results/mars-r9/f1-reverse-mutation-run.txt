@@ -1,0 +1,49 @@
+   Compiling version_check v0.9.5
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling serde_core v1.0.230
+   Compiling typenum v1.20.1
+   Compiling zmij v1.0.23
+   Compiling serde_json v1.0.157
+   Compiling serde v1.0.230
+   Compiling memchr v2.8.4
+   Compiling libc v0.2.191
+   Compiling itoa v1.0.19
+   Compiling cfg-if v1.0.5
+   Compiling cpufeatures v0.2.17
+   Compiling generic-array v0.14.7
+   Compiling syn v3.0.10
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling digest v0.10.7
+   Compiling sha2 v0.10.9
+   Compiling serde_derive v1.0.230
+   Compiling evoremote-protocol v0.1.0 (/home/c2j/f1r9-repo/.p0-r9/mutant/crates/evoremote-protocol)
+   Compiling evoremote-controller v0.1.0 (/home/c2j/f1r9-repo/.p0-r9/mutant/crates/evoremote-controller)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.64s
+     Running tests/f1_reverse_probes.rs (/home/c2j/f1r9-repo/.p0-r9/target-mutant/debug/deps/f1_reverse_probes-1abb0ce106bf4a16)
+
+running 1 test
+test f1_storm_close_reopen_no_acquire_success_while_held ... f1_storm: rounds=400 threads=16 anomalies=10706 legit_wins=6342 worker_conflicts=0 holder_lost=10000 probe_holds=0 monitor_reacquire_retries=0
+f1_storm anomaly detail: Ok while held: owner=own_6154197765e85484b5d66bb0b378993f pid=1469926
+f1_storm anomaly detail: Ok while held: owner=own_aa5d4d54f4b9258a8422b79d765ff9fd pid=1469926
+f1_storm anomaly detail: Ok while held: owner=own_d59e7a2d30b8e9ffc919ecce8d21230d pid=1469926
+f1_storm anomaly detail: Ok while held: owner=own_7ff979fbce152a90a0780d84df04f2a4 pid=1469926
+f1_storm anomaly detail: Ok while held: owner=own_aaee8213ba76dc30f73e21e5ba8557dc pid=1469926
+
+thread 'f1_storm_close_reopen_no_acquire_success_while_held' (1469927) panicked at crates/evoremote-controller/tests/f1_reverse_probes.rs:355:5:
+assertion `left == right` failed: acquire succeeded while the lock was held
+  left: 10706
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    f1_storm_close_reopen_no_acquire_success_while_held
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 3.71s
+
+error: test failed, to rerun pass `-p evoremote-controller --test f1_reverse_probes`

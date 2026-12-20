@@ -1,0 +1,9 @@
+mutation applied: try_flock_exclusive always reports Acquired
+mutated lib.rs sha256: 8fd7e5b55891ade9cca5467a9650dabfd9f447609ae38b6e3d7bc9315b277bd0
+mutation run exit code: 101 (expected non-zero)
+test f1_storm_close_reopen_no_acquire_success_while_held ... f1_storm: rounds=400 threads=16 anomalies=10706 legit_wins=6342 worker_conflicts=0 holder_lost=10000 probe_holds=0 monitor_reacquire_retries=0
+f1_storm anomaly detail: Ok while held: owner=own_6154197765e85484b5d66bb0b378993f pid=1469926
+f1_storm anomaly detail: Ok while held: owner=own_aa5d4d54f4b9258a8422b79d765ff9fd pid=1469926
+f1_storm anomaly detail: Ok while held: owner=own_d59e7a2d30b8e9ffc919ecce8d21230d pid=1469926
+f1_storm anomaly detail: Ok while held: owner=own_7ff979fbce152a90a0780d84df04f2a4 pid=1469926
+f1_storm anomaly detail: Ok while held: owner=own_aaee8213ba76dc30f73e21e5ba8557dc pid=1469926
