@@ -94,7 +94,7 @@ P0（Agent 可携带性）门禁**实际已满足**，证据链：
 - **现状**：不存在。docs/11 证明的是「状态包能在 Mars 上导入 OpenCode session 且 L2/L3/L4' 复述级成立」，但执行者是人肉脚本；且 EvoBuddy `eb-kernel::acp` 的 `AcpFactory` 现状是 `resume_session=false`、fs/terminal unsupported、每 attempt 新 session（§1 边界 6）——`session/load` 与工具宿主在 `eb-plugin-acp-agent` 层。
 - **目标**：每任务 Runner 进程（容器内，独立于 Controller），职责：按 manifest+包导入恢复 → 恢复 OpenCode session（`session/load` 路径）→ 作为工具宿主执行 fs/terminal → 事件回传 → 运行期审批处置（§3）→ 产物与工作区可导出 → 接受反向交接的源端静止与导出。
 - **实施要点**：
-  - **E4 前置 spike（必做）**：裁定执行核心取自哪一层/如何桥接——候选为 eb-kernel 无头化（需补 `resume_session` 能力与 fs/terminal client 实现，或显式委托给 eb-plugin-acp-agent 层）vs 直接以 eb-plugin-acp-agent 会话层为 Runner 执行核；产出：所选层、需抽取的 API 清单、kernel capability 变更项、事件/审批打通方式、**冻结能力证明**（终端命令可等待/可终止、子进程树停止证据可得——M1 两层验收第②层的准入条件，见 §4 M1）；spike 结论归档后方可全面开工 E4。
+  - **E4 前置 spike（必做）**：裁定执行核心取自哪一层/如何桥接——候选为 eb-kernel 无头化（需补 `resume_session` 能力与 fs/terminal client 实现，或显式委托给 eb-plugin-acp-agent 层）vs 直接以 eb-plugin-acp-agent 会话层为 Runner 执行核；产出：所选层、需抽取的 API 清单、kernel capability 变更项、事件/审批打通方式、**冻结能力证明**（终端命令可等待/可终止、子进程树停止证据可得——M1 两层验收第②层的准入条件，同时是**缺口 5 opencode-v1 profile 准入的前置输入**，依赖边已在 §2 依赖总图标出）；spike 结论归档后方可全面开工 E4。
   - 恢复链复用 docs/11 已验证语义：路径结构化改写、subpath 越界拒绝、session id 冲突拒绝、产物 openat/O_NOFOLLOW+原子 rename。
   - epoch 启动门：Runner 只接受绑定当前 epoch + commit 启动意图的启动（docs/01 §6.5、docs/02 §11.2 attempt 绑定）；重复启动不产生第二个 writer。
   - **运行期任务状态独立于迁移 phase**：迁移状态机（`MigrationPhase`）在 `SourceReleased/Committed` 后不允许进入 `Blocked`（AGENTS.md 第 11 条、docs/02 §11.2）；运行期使用独立的 task/attempt 状态集（`Running/WaitingApproval/Blocked(运行期)/Stopping/Stopped`），其中 WaitingApproval ≠ 迁移 NeedsReview，二者转换表在实施前定稿。
@@ -133,26 +133,26 @@ P0（Agent 可携带性）门禁**实际已满足**，证据链：
 - **目标**：首个 image profile「opencode-v1」（docs/01 §4 契约）：按 digest 固定；记录 Agent/适配器/工具链版本、用户、locale、PATH、目录约定、能力清单（原生恢复=docs/11 语义、取消确认、并发上限）；镜像内不含用户代码/会话历史/HOME/凭据；容器策略按 docs/01 §4 建议（非 root、只读根、独立 workspace/state/tmp、no-new-privileges）。
 - **实施要点**：MVP 单机单 profile；worktree 资产（PR#81）作为容器内每任务工作区的复用输入；凭据经服务器 Secret 引用注入（复用 EvoBuddy #78/#109 secrets 平台语义，docs/12 已做 Linux 实机对照）；预检「项目依赖/网络源/架构」按 docs/01 §4 做到「显式拒绝不支持的形态」，不自动安装。
 - **验收门**：profile 清单文档化 + 镜像 digest 固定 + 容器以契约策略启动的冒烟检查；任务容器无 Docker socket/HOME 挂载/privileged。
-- **依赖**：无硬依赖；Runner（缺口 3）依赖其交付。
+- **依赖**：**E4 spike 的冻结能力实证（终端命令可等待/可终止、子进程树停止证据可得）是本 profile 准入的前置条件**——profile 准入评审须引用 spike 结论，缺失则不准入（§4 M1 第 4 项②）；其余无硬依赖；Runner（缺口 3）依赖其交付。
 
 ### 缺口 6：回迁路径
 
 - **现状**：F1（docs/13）只证锁完整性方向（反向异常闭环）；反向迁移（服务器→笔记本）仅有协议占位 `POST /v1/tasks/{id}/reverse-migrations`（docs/02 §3）与设计（docs/01 §7「用户要求回到本机」行、§10.4 返迁对比）。
 - **目标**：次日在笔记本一键发起反向交接：服务器端静止→导出最新远端工作区+session 状态→新 epoch（**不恢复旧本机快照**，docs/01 §7）→笔记本导入→冲突对比（本地基线/当前本地/最新远端），冲突经用户处理，默认不覆盖（docs/01 §10.4）。
 - **实施要点**：复用同一打包管线与适配器（对称）；反向的 SourceReleased 在服务器侧由 Runner/守护进程出具停止证据；回迁完成前远端保持 owner。**E7-min 必含执行权回收链**（rev 3 P1-2）：源端（远端 Runner）停止证明 → 持久 fence（旧 epoch 永久拒写，不依赖在线状态）→ Controller 持久提交新 epoch → 旧 epoch 全部凭据/启动消息/写请求拒绝。
-- **验收门**：MVP 实跑（条件 D）中：笔记本离线一夜后回迁成功，产物 hash 一致；本地新增未提交改动与回迁冲突时不被覆盖并提示。**旧 epoch fence 探针（E7-min/M1 必过）**：回迁提交后重放旧远端凭据、旧 epoch 启动消息、旧 epoch 写请求，均不得复活旧 writer（服务器侧拒绝并落审计）；模拟 commit 回复丢失场景下，旧远端不得自行解冻（按 docs/02 §4「commit 结果未知时继续冻结」）。**归 E7-hardening/M3**：更广故障组合（commit/abort 竞争 × 回迁、节点失联 × 回迁）、压力与多任务规模化——不再承担 fence 语义的首次验证。
+- **验收门**：MVP 实跑（条件 D）中：笔记本离线一夜后回迁成功，产物 hash 一致；本地新增未提交改动与回迁冲突时不被覆盖并提示。**旧 epoch fence 探针（E7-min/M1 必过）**：回迁提交后重放旧远端凭据、旧 epoch 启动消息、旧 epoch 写请求，均不得复活旧 writer（服务器侧拒绝并落审计）；模拟 commit 回复丢失场景下，旧远端不得自行解冻（按 docs/02 §4「commit 结果未知时继续冻结」）。**重启专属持久 fence 探针（E7-min/M1 必过，对齐 P1-2）**：在回迁提交完成、持久 fence 落权威存储后，依次执行①守护进程 kill -9 重启、②Runner 进程重启、③（条件允许时）服务器重启，每次恢复后**重放回迁前的旧远端凭据、旧 epoch 启动消息与写请求**——全部拒绝且不复活旧 writer；证明 fence 持久性来自权威存储而非进程内存存活（旧 epoch 记录跨重启保留，与 docs/13 inode 复用/闩锁语义同族）；任一恢复形态下重放得逞即判失败。**归 E7-hardening/M3**：更广故障组合（commit/abort 竞争 × 回迁、节点失联 × 回迁）、压力与多任务规模化——不再承担 fence 语义的首次验证。
 - **依赖**：缺口 1–5 全部就绪；按 P2-5 拆两档——**E7-min**（对称管线+反向交接基本流+产物 hash 一致+本地改动不覆盖+**执行权回收链与旧 epoch fence 探针**）属 **M1 端到端实跑的组成部分**（Owner 原话把回迁纳入 MVP 完成标准，不得后置）；**E7-hardening**（故障组合扩展、压力与规模化）属 M3。
 
 **依赖顺序总图（DAG，按修订单 P2-5 三段式，无环）**：
 
 ```text
 正向迁移链 + Runner + 审批最小集 ─────────────────┐
-  E1 缺口4 包管线(v1 类目表定稿→写入器/解包器) ─┬→ E2 缺口2 守护进程(执行权事务产品化[前置核心]+网络壳+Runner控制通道) ─┬→ E4 缺口3 Runner(spike→实现) ─┬→ E5 缺口1 一键入口+源端静止编排 ─┬→ M1 MVP 端到端实跑(A/B/C/D)
+  E1 缺口4 包管线(v1 类目表定稿→写入器/解包器) ─┬→ E2 缺口2 守护进程(执行权事务产品化[前置核心]+网络壳+Runner控制通道) ─┬→ E4 缺口3 Runner(spike→实现；**spike 冻结能力实证 ─→ E3 profile 准入**) ─┬→ E5 缺口1 一键入口+源端静止编排 ─┬→ M1 MVP 端到端实跑(A/B/C/D)
   E3 缺口5 环境契约 ───────────────────────────┴────────────────────────────────────────────────────────────┴──────────────────────────────────┤                                    │
   E6 软缺口 夜间审批最小集(policy 随包+预授予+排队，随 E4/E5 落地) ──────────────────────────────────────────────────────────────────────────┘                                    │
-  E7-min 缺口6 回迁最小集(对称打包管线+反向交接基本流，依赖 E1–E5，M1 组成部分) ←─────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+  E7-min 缺口6 回迁最小集(对称打包管线+反向交接基本流+执行权回收链与旧 epoch 撤销验证，依赖 E1–E5，M1 组成部分) ←─────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 M1 → M2 无人值守硬化(E6 硬化 + M2 前 gate：威胁模型/秘密注入范围/出口策略/镜像签名SBOM)
-M1 → M2 → E7-hardening 缺口6 回迁硬化(冲突对比三方判定/远端旧 epoch 吊销验证/规模化) → M3(生产化扩展)
+M1 → M2 → E7-hardening 缺口6 回迁硬化(冲突对比三方判定/故障组合/压力/规模化；**旧 epoch 撤销验证不在本档**——已前移 E7-min) → M3(生产化扩展)
 ```
 
 - **E7 两档拆分（rev 3 修正旧 epoch fence 归属）**：**E7-min/M1 必须完整包含执行权回收语义**——源端停止证明 + 持久 fence + 新 epoch 提交 + **旧 epoch 写拒绝验证**；E7-hardening/M3 只做更广故障组合、压力与多任务扩展，**不承担任何首次实现的 fence 语义**。E7-min 进 M1（Owner 原话把回迁纳入 MVP）；E7-hardening 属 M3。两档依赖标注：E7-min 依赖 E1–E5；**E7-hardening 依赖 M2**（冲突对比硬化需要审批/策略语义与失败安全先经无人值守硬化稳定，不绕过 M2）。
@@ -233,7 +233,7 @@ docs/01 §5.2 已把 policy 列入状态包、docs/02 §7 已定义审批 DTO �
 | E6 | 软缺口 夜间审批（M1 最小集→M2 硬化） | policy 随包 + pre-commit grant/兑换 + 审批队列 | 中 |
 | E7-min / E7-hardening | 缺口 6 回迁两档 | E7-min：对称管线+反向交接基本流+产物 hash 一致+本地改动不覆盖+**执行权回收链（源端停止证明/持久 fence/新 epoch 提交/旧 epoch 写拒绝）**（M1 内）；E7-hardening：故障组合/压力/多任务扩展（M3，不承担 fence 首次验证） | min：中；hardening：中 |
 
-关键路径：E1→E2（含执行权事务产品化）→E4（依赖 E1/E2/E3）→E5→M1；E6 与 E4/E5 并行但在 M1 前收口；E7-min 依赖 E1–E5，随 M1 实跑交付；E7-hardening 在 M2 之后（M3）。E3 可与 E2 并行。E4 建议预留最大不确定性余量，spike 在 E1 完成后即可用假包开始。
+关键路径：E1→E2（含执行权事务产品化）→E4（依赖 E1/E2/E3；**E4 spike 的冻结能力实证结论是 E3 profile 准入的前置输入**）→E5→M1；E6 与 E4/E5 并行但在 M1 前收口；E7-min 依赖 E1–E5（含旧 epoch 撤销验证），随 M1 实跑交付；E7-hardening 在 M2 之后（M3）。E3 可与 E2 并行。E4 建议预留最大不确定性余量，spike 在 E1 完成后即可用假包开始。
 
 ## 7. 首台部署目标建议：Mars
 
@@ -314,3 +314,10 @@ docs/01 §5.2 已把 policy 列入状态包、docs/02 §7 已定义审批 DTO �
   6. [major] 文头宣称 rev 3 复审记录「见下」但无记录 → 本条即复审记录（§10 rev 3）。
   7. [minor] 出口探针未覆盖白名单域名的未授权端口/协议 → 已补（§4 M1 隔离实验声明）。
   8. [minor] 基线口径陈旧（origin/main 已前移）→ 已更新为 rev 3 基于 `b423386`（已合入 main）继续修订的口径（文头基线）。
+
+### rev 3.1（2026-12-21，独立复审 codex 新实例 RequestChanges：1×P1+2×P2）
+
+- P1 旧 epoch 撤销验证残留矛盾：DAG 中 E7-hardening 括注仍含「远端旧 epoch 吊销验证」→ 已删并在 E7-min 括注与正文标明其归属 E7-min/M1；DAG、正文（E7 两档拆分）、验收门（缺口 6 旧 epoch fence 探针）三处已同步一致。
+- P2-1 E4-spike→profile 准入依赖边缺失：DAG E4 节点标出「spike 冻结能力实证→E3 profile 准入」，§6 关键路径与缺口 5 依赖行同步（profile 准入评审须引用 spike 结论，缺失不准入）。
+- P2-2 重启专属持久 fence 探针：缺口 6 验收门新增「重启专属持久 fence 探针（E7-min/M1 必过）」——守护进程 kill -9 重启/Runner 重启/服务器重启三形态后重放旧凭据/启动消息/写请求全部拒绝，证明 fence 持久性来自权威存储而非进程内存（对齐 P1-2 探针要求）。
+- 本轮复审与处置记录即本节；增量复核/快速 r2 由 Coordinator 或独立复审者执行。
