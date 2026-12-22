@@ -1271,14 +1271,50 @@ fn package_v1_category_table_and_barrier_rules() {
         );
     }
 
-    // Unknown top-level category is malformed (rejected categories would be
-    // caught earlier).
+    // Unknown top-level category is a rejected category and takes priority
+    // over required-category checks.
     let mut extra = base.clone();
     extra["future_category"] = json!({});
+    let rejection = validate_package_bytes(&package_bytes(&extra)).unwrap_err();
+    assert_eq!(rejection.kind, RejectionKind::RejectedCategory);
+    assert_eq!(rejection.category.as_deref(), Some("future_category"));
+    let mut extra_missing = extra.clone();
+    extra_missing.as_object_mut().unwrap().remove("policy");
+    let rejection = validate_package_bytes(&package_bytes(&extra_missing)).unwrap_err();
+    assert_eq!(rejection.kind, RejectionKind::RejectedCategory);
+    assert_eq!(rejection.category.as_deref(), Some("future_category"));
+}
+
+#[test]
+fn unknown_top_level_package_key_is_rejected_category_with_priority() {
+    let base = sample_package();
+    for unknown in ["future_category", "windows_handle_table"] {
+        let mut package = base.clone();
+        package[unknown] = json!({"unexpected": true});
+        let rejection = validate_package_bytes(&package_bytes(&package)).unwrap_err();
+        assert_eq!(rejection.kind, RejectionKind::RejectedCategory);
+        assert_eq!(rejection.category.as_deref(), Some(unknown));
+    }
+
+    // Unknown top-level key wins over a missing required category.
+    let mut missing_and_unknown = base.clone();
+    missing_and_unknown.as_object_mut().unwrap().remove("task_state");
+    missing_and_unknown["future_category"] = json!({});
+    let rejection = validate_package_bytes(&package_bytes(&missing_and_unknown)).unwrap_err();
+    assert_eq!(rejection.kind, RejectionKind::RejectedCategory);
+    assert_eq!(rejection.category.as_deref(), Some("future_category"));
+
+    // Nested unknown fields and non-object roots remain malformed packages.
+    let mut nested_unknown = base.clone();
+    nested_unknown["manifest"]["extra"] = json!(true);
     assert_eq!(
-        validate_package_bytes(&package_bytes(&extra))
+        validate_package_bytes(&package_bytes(&nested_unknown))
             .unwrap_err()
             .kind,
+        RejectionKind::MalformedPackage
+    );
+    assert_eq!(
+        validate_package_bytes(b"[]").unwrap_err().kind,
         RejectionKind::MalformedPackage
     );
 }
@@ -1341,6 +1377,25 @@ fn package_upload_and_validate_pipeline_categories_and_registry() {
         "validate",
         "rejected:package_rejected"
     ));
+
+    // Unknown top-level category through HTTP -> 422 rejected_category.
+    let mut unknown_top = sample_package();
+    unknown_top["future_category"] = json!({});
+    let created = create_migration(
+        addr,
+        &env.token,
+        "pkg-unknown",
+        &image_digest(),
+        POLICY_VERSION,
+    );
+    created.assert_ok();
+    let (complete, _, _) =
+        upload_and_complete(addr, &env.token, "pkg-unknown-mig", &package_bytes(&unknown_top));
+    complete.assert_ok();
+    let validation = validate_migration(addr, &env.token, "pkg-unknown-mig");
+    validation.assert_error(422, "package_rejected");
+    assert_eq!(validation.json["details"]["kind"], "rejected_category");
+    assert_eq!(validation.json["details"]["category"], "future_category");
 
     // Mutation=true host.invoke gate through HTTP -> 422 host_invoke_gated.
     let mut gated = sample_package();
@@ -1578,7 +1633,6 @@ fn failure_semantic_commit_abort_race_single_winner_and_audited_loser() {
     let daemon = env.start();
     let addr = daemon.addr();
     let mut commit_wins = 0usize;
-    let mut abort_wins = 0usize;
 
     for round in 0..12 {
         let prefix = format!("race{round}");
@@ -1615,56 +1669,164 @@ fn failure_semantic_commit_abort_race_single_winner_and_audited_loser() {
         });
         let commit_response = commit.join().unwrap();
         let abort_response = abort.join().unwrap();
-        let commit_ok = commit_response.status == 200;
-        let abort_ok = abort_response.status == 200;
         assert!(
-            commit_ok ^ abort_ok,
-            "round {round}: exactly one of commit/abort must win: commit={} abort={}",
-            commit_response.text,
-            abort_response.text
+            commit_response.status == 200,
+            "round {round}: post-release commit must win: {}",
+            commit_response.text
         );
+        assert_eq!(
+            commit_response.json["migration"]["phase"], "committed",
+            "round {round}"
+        );
+        abort_response.assert_error(409, "not_abortable");
+        commit_wins += 1;
         let migration = get_migration(addr, &env.token, &flow.migration_id);
         migration.assert_ok();
-        if commit_ok {
-            commit_wins += 1;
-            abort_response.assert_error(409, "not_abortable");
-            assert_eq!(migration.json["migration"]["phase"], "committed");
-            assert!(audit_has(
-                addr,
-                &env.token,
-                "abort",
-                "rejected:not_abortable"
-            ));
-        } else {
-            abort_wins += 1;
-            commit_response.assert_error(409, "not_committable");
-            assert_eq!(migration.json["migration"]["phase"], "aborted");
-            assert!(abort_response.json["recovery_credential"].is_object());
-            assert!(migration.json["migration"]["recovery_credential_id"].is_string());
-            assert!(audit_has(
-                addr,
-                &env.token,
-                "commit",
-                "rejected:not_committable"
-            ));
-            // Abort after source release keeps the fence active until an
-            // authenticated, separately retried unfreeze with recovery cred.
-            let task = get_task(addr, &env.token, &flow.task_id);
-            assert_eq!(task.json["task"]["active_fenced_epochs"], json!([1]));
-            let target_start = claim_start_req(
-                addr,
-                &flow.target_token,
-                &flow.target_runner_id,
-                &flow.migration_id,
-                2,
-                &flow.target_attempt_id,
-                &flow.platform_instance_id,
-            );
-            target_start.assert_status(409);
-        }
+        assert_eq!(migration.json["migration"]["phase"], "committed");
+        assert!(migration.json["migration"]["recovery_credential_id"].is_null());
+        assert!(audit_has(
+            addr,
+            &env.token,
+            "abort",
+            "rejected:not_abortable"
+        ));
+        let task = get_task(addr, &env.token, &flow.task_id);
+        assert_eq!(task.json["task"]["active_fenced_epochs"], json!([1]));
     }
-    assert!(commit_wins > 0 || abort_wins > 0);
-    assert_eq!(commit_wins + abort_wins, 12);
+    assert_eq!(commit_wins, 12);
+}
+
+#[test]
+fn source_released_abort_is_rejected_by_transition_table_and_audited() {
+    let env = TestEnv::new("srcabort");
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "srcabort");
+    release_ready_flow(addr, &env.token, &flow);
+
+    let before_migration = get_migration(addr, &env.token, &flow.migration_id);
+    before_migration.assert_ok();
+    assert_eq!(before_migration.json["migration"]["phase"], "source_released");
+    assert_eq!(before_migration.json["migration"]["owner"]["execution_epoch"], 1);
+    assert!(before_migration.json["migration"]["recovery_credential_id"].is_null());
+    let state_version = before_migration.json["migration"]["state_version"].clone();
+    let before_task = get_task(addr, &env.token, &flow.task_id);
+    before_task.assert_ok();
+    assert_eq!(before_task.json["task"]["phase"], "source_released");
+    assert_eq!(before_task.json["task"]["execution_epoch"], 1);
+    assert_eq!(before_task.json["task"]["active_fenced_epochs"], json!([1]));
+
+    // SourceReleased allows only Committed/NeedsReview: abort must be rejected
+    // through the transition table, not by a special phase assignment.
+    let abort = post_control(
+        addr,
+        &env.token,
+        &format!("/v1/migrations/{}/abort", flow.migration_id),
+        control(json!({}), Some("srcabort-abort")),
+    );
+    abort.assert_error(409, "not_abortable");
+    assert_eq!(abort.json["details"]["phase"], "source_released");
+    assert!(abort.json.get("recovery_credential").is_none());
+    assert!(audit_has(
+        addr,
+        &env.token,
+        "abort",
+        "rejected:not_abortable"
+    ));
+
+    let after_migration = get_migration(addr, &env.token, &flow.migration_id);
+    after_migration.assert_ok();
+    assert_eq!(after_migration.json["migration"]["phase"], "source_released");
+    assert_eq!(after_migration.json["migration"]["state_version"], state_version);
+    assert_eq!(after_migration.json["migration"]["owner"]["execution_epoch"], 1);
+    assert!(after_migration.json["migration"]["start_intent"].is_null());
+    assert!(after_migration.json["migration"]["recovery_credential_id"].is_null());
+    let after_task = get_task(addr, &env.token, &flow.task_id);
+    assert_eq!(after_task.json["task"]["phase"], "source_released");
+    assert_eq!(after_task.json["task"]["execution_epoch"], 1);
+    assert_eq!(after_task.json["task"]["active_fenced_epochs"], json!([1]));
+
+    let audit = get_audit(addr, &env.token);
+    assert!(!audit.iter().any(|record| {
+        record["operation"] == "abort"
+            && record["outcome"] == "applied"
+            && record["migration_id"] == flow.migration_id.as_str()
+    }));
+
+    // No recovery credential exists, so source unfreeze remains denied.
+    let source_token = register_runner(addr, &env.pairing_token, &flow.source_runner_id);
+    let dummy_recovery = json!({
+        "credential_version": CREDENTIAL_VERSION,
+        "credential_id": "rec_fake",
+        "migration_id": flow.migration_id,
+        "task_id": flow.task_id,
+        "source_runner_id": flow.source_runner_id,
+        "source_epoch": 1,
+        "manifest_digest": flow.manifest_digest,
+        "issued_at_unix_ms": env.now(),
+        "expires_at_unix_ms": env.now() + RECOVERY_CREDENTIAL_TTL_MS,
+    });
+    let denied_unfreeze = unfreeze_req(
+        addr,
+        &source_token,
+        &flow.source_runner_id,
+        &flow.source_runner_id,
+        1,
+        &flow.manifest_digest,
+        &dummy_recovery,
+    );
+    denied_unfreeze.assert_error(409, "source_unfreeze_denied");
+    assert_eq!(
+        get_task(addr, &env.token, &flow.task_id).json["task"]["active_fenced_epochs"],
+        json!([1])
+    );
+
+    // Rejected abort did not alter state or consume the Ready credential.
+    let commit = commit_req(
+        addr,
+        &env.token,
+        &flow,
+        &flow.ready_credential,
+        "srcabort-commit",
+        None,
+    );
+    commit.assert_ok();
+    assert_eq!(commit.json["migration"]["phase"], "committed");
+    assert_eq!(commit.json["migration"]["owner"]["execution_epoch"], 2);
+    assert_eq!(
+        commit.json["migration"]["state_version"],
+        state_version.as_u64().unwrap() + 1
+    );
+    assert!(commit.json["migration"]["recovery_credential_id"].is_null());
+    let task_after_commit = get_task(addr, &env.token, &flow.task_id);
+    assert_eq!(task_after_commit.json["task"]["phase"], "committed");
+    assert_eq!(task_after_commit.json["task"]["execution_epoch"], 2);
+    assert_eq!(
+        task_after_commit.json["task"]["active_fenced_epochs"],
+        json!([1])
+    );
+
+    // Pre-release abort still takes the normal apply_phase path and is audited.
+    let ready_flow = default_ready_flow(addr, &env.token, &env.pairing_token, "srcabort-ready");
+    let pre_abort = post_control(
+        addr,
+        &env.token,
+        &format!("/v1/migrations/{}/abort", ready_flow.migration_id),
+        control(json!({}), Some("srcabort-ready-abort")),
+    );
+    pre_abort.assert_ok();
+    assert_eq!(pre_abort.json["migration"]["phase"], "aborted");
+    assert!(pre_abort.json["migration"]["recovery_credential_id"].is_null());
+    assert!(audit_has(addr, &env.token, "abort", "applied"));
+    let commit_after_abort = commit_req(
+        addr,
+        &env.token,
+        &ready_flow,
+        &ready_flow.ready_credential,
+        "srcabort-ready-commit",
+        None,
+    );
+    commit_after_abort.assert_error(409, "not_committable");
 }
 
 #[test]
@@ -1737,6 +1899,11 @@ fn failure_semantic_multi_condition_concurrency_unique_result() {
     let migration = get_migration(addr, &env.token, &flow.migration_id);
     migration.assert_ok();
     let phase = migration.json["migration"]["phase"].clone();
+    assert_eq!(
+        phase, "committed",
+        "post-release abort is rejected by the transition table: {}",
+        migration.text
+    );
     let commit_successes: Vec<_> = results
         .iter()
         .filter(|(key, _, resp)| key.starts_with("commit") && resp.status == 200)
@@ -1745,53 +1912,71 @@ fn failure_semantic_multi_condition_concurrency_unique_result() {
         .iter()
         .filter(|(key, _, resp)| key.starts_with("abort") && resp.status == 200)
         .collect();
-    if phase == "committed" {
-        assert!(!commit_successes.is_empty());
-        assert!(abort_successes.is_empty());
-        for (key, _, resp) in &results {
-            if key.starts_with("abort") {
-                resp.assert_error(409, "not_abortable");
-            }
+    assert!(!commit_successes.is_empty());
+    assert!(abort_successes.is_empty());
+    for (key, _, resp) in &results {
+        if key.starts_with("abort") {
+            resp.assert_error(409, "not_abortable");
         }
-        // Distinct commit idempotency keys cannot both produce a new commit.
-        let distinct_commit_keys: std::collections::BTreeSet<_> = commit_successes
-            .iter()
-            .map(|(key, _, _)| key.clone())
-            .collect();
-        // Key B must be rejected with credential_replayed or not_committable;
-        // only key A (possibly replayed twice for identical request) succeeded.
-        assert_eq!(distinct_commit_keys.len(), 1, "single logical commit winner");
-        assert!(results.iter().any(|(key, _, resp)| {
-            key == "commit-key-b"
-                && resp.status == 409
-                && matches!(resp.code(), "credential_replayed" | "not_committable")
-        }));
-    } else if phase == "aborted" {
-        assert!(!abort_successes.is_empty());
-        assert!(commit_successes.is_empty());
-        for (key, _, resp) in &results {
-            if key.starts_with("commit") {
-                resp.assert_error(409, "not_committable");
-            }
-            if key.starts_with("abort") {
-                assert!(resp.status == 200 || resp.status == 409);
-                assert!(!resp.text.is_empty());
-            }
-        }
+    }
+    // Distinct commit idempotency keys cannot both produce a new commit.
+    let distinct_commit_keys: std::collections::BTreeSet<_> = commit_successes
+        .iter()
+        .map(|(key, _, _)| key.clone())
+        .collect();
+    // Exactly one distinct commit key wins; every request under the losing
+    // key is rejected with credential_replayed or not_committable.
+    assert_eq!(distinct_commit_keys.len(), 1, "single logical commit winner");
+    let winning_commit_key = distinct_commit_keys.iter().next().unwrap();
+    let losing_commit_key = if winning_commit_key == "commit-key-a" {
+        "commit-key-b"
     } else {
-        panic!("unexpected final phase {phase}: {}", migration.text);
+        "commit-key-a"
+    };
+    let losing_commit_results: Vec<_> = results
+        .iter()
+        .filter(|(key, _, _)| key == losing_commit_key)
+        .collect();
+    assert!(!losing_commit_results.is_empty());
+    for (_, _, resp) in &losing_commit_results {
+        assert_eq!(resp.status, 409, "loser body={}", resp.text);
+        assert!(
+            matches!(resp.code(), "credential_replayed" | "not_committable"),
+            "unexpected loser code: {}",
+            resp.code()
+        );
     }
     // Rejections are audited; final phase is unique across concurrent probes.
+    // Each winning operation emits both its apply_phase transition audit and
+    // its operation-detail audit, so count the logical phase transition and
+    // require that only commit was applied.
     let audit = get_audit(addr, &env.token);
-    let applied_winners = audit
+    let applied_operations: std::collections::BTreeSet<&str> = audit
         .iter()
         .filter(|record| {
             (record["operation"] == "commit" || record["operation"] == "abort")
                 && record["outcome"] == "applied"
                 && record["migration_id"] == flow.migration_id.as_str()
         })
+        .filter_map(|record| record["operation"].as_str())
+        .collect();
+    assert_eq!(
+        applied_operations,
+        std::collections::BTreeSet::from(["commit"]),
+        "only the commit winner may be applied"
+    );
+    let applied_transitions = audit
+        .iter()
+        .filter(|record| {
+            (record["operation"] == "commit" || record["operation"] == "abort")
+                && record["outcome"] == "applied"
+                && record["migration_id"] == flow.migration_id.as_str()
+                && record["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.starts_with("phase "))
+        })
         .count();
-    assert_eq!(applied_winners, 1, "one logical winner persisted/audited");
+    assert_eq!(applied_transitions, 1, "one logical winner transition persisted/audited");
     let rejections = audit
         .iter()
         .filter(|record| {
@@ -1966,9 +2151,9 @@ fn failure_semantic_commit_reply_lost_resolves_by_authoritative_get_and_keeps_fe
     assert_eq!(again.json["migration"]["phase"], "committed");
     assert_eq!(again.json["migration"]["state_version"], state_version);
 
-    // The source fence is NOT unfrozen by a reply timeout/loss. Only an
-    // authenticated authoritative abort recovery credential can unfreeze, and
-    // none was issued because abort lost / committed.
+    // The source fence is NOT unfrozen by a reply timeout/loss. Committed
+    // migrations reject abort via the transition table and no recovery
+    // credential is issued, so source unfreeze remains denied.
     let recovered_abort = post_control(
         addr,
         &env.token,
@@ -2168,7 +2353,8 @@ fn four_failure_semantics_produce_unique_deterministic_protocol_results() {
     let addr = daemon.addr();
     let mut results: Vec<(&str, u16, String)> = Vec::new();
 
-    // 1. Commit/abort race loser: commit after an explicit winning abort.
+    // 1. Commit/abort race loser: post-release abort is rejected through the
+    // transition table while commit commits the migration.
     let flow_race = default_ready_flow(addr, &env.token, &env.pairing_token, "semrace");
     release_ready_flow(addr, &env.token, &flow_race);
     let abort = post_control(
@@ -2177,8 +2363,8 @@ fn four_failure_semantics_produce_unique_deterministic_protocol_results() {
         &format!("/v1/migrations/{}/abort", flow_race.migration_id),
         control(json!({}), Some("sem-race-abort")),
     );
-    abort.assert_ok();
-    let loser = commit_req(
+    abort.assert_error(409, "not_abortable");
+    let commit = commit_req(
         addr,
         &env.token,
         &flow_race,
@@ -2186,8 +2372,9 @@ fn four_failure_semantics_produce_unique_deterministic_protocol_results() {
         "sem-race-commit",
         None,
     );
-    loser.assert_status(409);
-    results.push(("commit_abort_race_loser", loser.status, loser.code().to_owned()));
+    commit.assert_ok();
+    assert_eq!(commit.json["migration"]["phase"], "committed");
+    results.push(("commit_abort_race_loser", abort.status, abort.code().to_owned()));
 
     // 2. Persistence failure: explicit 503 persistence_failed, not success.
     let flow_persist = default_ready_flow(addr, &env.token, &env.pairing_token, "sempersist");
@@ -2285,7 +2472,7 @@ fn four_failure_semantics_produce_unique_deterministic_protocol_results() {
         results.iter().map(|(_, status, _)| *status).collect();
     assert_eq!(statuses.len(), 3, "503/409/423 classes: {results:?}");
     assert_eq!(results[1].2, "persistence_failed");
-    assert_eq!(results[0].2, "not_committable");
+    assert_eq!(results[0].2, "not_abortable");
     assert_eq!(results[2].2, "credential_replayed");
     assert_eq!(results[3].2, "start_unknown_frozen");
 }
@@ -2792,29 +2979,43 @@ fn old_epoch_fence_chain_rejects_writes_and_guards_unfreeze() {
     );
     epoch2_claim.assert_error(409, "epoch_fenced");
 
-    // Adjudicated abort after source release keeps the fence active and
-    // issues a recovery credential; unfreeze is separate and retryable.
+    // SourceReleased has no abort edge in the transition table: abort is
+    // rejected via the normal transition check, never directly assigns phase,
+    // issues no recovery credential and keeps the source fence active.
     let abort_flow = default_ready_flow(addr, &env.token, &env.pairing_token, "ab");
     release_ready_flow(addr, &env.token, &abort_flow);
+    let abort_before = get_migration(addr, &env.token, &abort_flow.migration_id);
+    abort_before.assert_ok();
+    assert_eq!(abort_before.json["migration"]["phase"], "source_released");
+    let abort_version = abort_before.json["migration"]["state_version"].clone();
     let abort = post_control(
         addr,
         &env.token,
         &format!("/v1/migrations/{}/abort", abort_flow.migration_id),
         control(json!({}), Some("abort-ab")),
     );
-    abort.assert_ok();
-    let recovery = abort.json["recovery_credential"].clone();
-    assert!(recovery.is_object(), "{}", abort.text);
-    assert_eq!(abort.json["migration"]["phase"], "aborted");
-    assert!(abort.json["migration"]["recovery_credential_id"].is_string());
+    abort.assert_error(409, "not_abortable");
+    assert_eq!(abort.json["details"]["phase"], "source_released");
+    assert!(abort.json.get("recovery_credential").is_none());
+    assert!(audit_has(
+        addr,
+        &env.token,
+        "abort",
+        "rejected:not_abortable"
+    ));
     let abort_task = get_task(addr, &env.token, &abort_flow.task_id);
     assert_eq!(
         abort_task.json["task"]["active_fenced_epochs"],
         json!([1]),
-        "abort after source release must not unfreeze the source"
+        "rejected abort after source release must keep the source fenced"
     );
+    let abort_after = get_migration(addr, &env.token, &abort_flow.migration_id);
+    abort_after.assert_ok();
+    assert_eq!(abort_after.json["migration"]["phase"], "source_released");
+    assert_eq!(abort_after.json["migration"]["state_version"], abort_version);
+    assert!(abort_after.json["migration"]["recovery_credential_id"].is_null());
 
-    // Target cannot start after the recovery abort.
+    // Target cannot start before commit.
     let abort_claim = claim_start_req(
         addr,
         &abort_flow.target_token,
@@ -2824,7 +3025,7 @@ fn old_epoch_fence_chain_rejects_writes_and_guards_unfreeze() {
         &abort_flow.target_attempt_id,
         &abort_flow.platform_instance_id,
     );
-    abort_claim.assert_error(409, "not_committable");
+    abort_claim.assert_error(409, "not_committed");
     let abort_dispatch = dispatch_req(
         addr,
         &abort_flow.target_token,
@@ -2838,83 +3039,62 @@ fn old_epoch_fence_chain_rejects_writes_and_guards_unfreeze() {
     );
     abort_dispatch.assert_error(409, "not_committed");
 
+    // No recovery credential was issued, so unfreeze is denied and fence stays.
     let abort_source_token =
         register_runner(addr, &env.pairing_token, &abort_flow.source_runner_id);
-    let wrong_runner = unfreeze_req(
-        addr,
-        &abort_source_token,
-        &abort_flow.source_runner_id,
-        &abort_flow.target_runner_id,
-        1,
-        &abort_flow.manifest_digest,
-        &recovery,
-    );
-    wrong_runner.assert_error(409, "source_unfreeze_denied");
-
-    let mut tampered_recovery = recovery.clone();
-    tampered_recovery["source_epoch"] = json!(9);
-    let tampered_unfreeze = unfreeze_req(
-        addr,
-        &abort_source_token,
-        &abort_flow.source_runner_id,
-        &abort_flow.source_runner_id,
-        1,
-        &abort_flow.manifest_digest,
-        &tampered_recovery,
-    );
-    tampered_unfreeze.assert_error(409, "recovery_credential_invalid");
-
-    let wrong_manifest_unfreeze = unfreeze_req(
-        addr,
-        &abort_source_token,
-        &abort_flow.source_runner_id,
-        &abort_flow.source_runner_id,
-        1,
-        &digest("wrong-abort-manifest"),
-        &recovery,
-    );
-    wrong_manifest_unfreeze.assert_error(409, "recovery_credential_invalid");
-
-    let unfreeze = unfreeze_req(
+    let dummy_recovery = json!({
+        "credential_version": CREDENTIAL_VERSION,
+        "credential_id": "rec_fake",
+        "migration_id": abort_flow.migration_id,
+        "task_id": abort_flow.task_id,
+        "source_runner_id": abort_flow.source_runner_id,
+        "source_epoch": 1,
+        "manifest_digest": abort_flow.manifest_digest,
+        "issued_at_unix_ms": env.now(),
+        "expires_at_unix_ms": env.now() + RECOVERY_CREDENTIAL_TTL_MS,
+    });
+    let denied_unfreeze = unfreeze_req(
         addr,
         &abort_source_token,
         &abort_flow.source_runner_id,
         &abort_flow.source_runner_id,
         1,
         &abort_flow.manifest_digest,
-        &recovery,
+        &dummy_recovery,
     );
-    unfreeze.assert_ok();
-    assert_eq!(unfreeze.json["source_unfrozen"], true);
-    assert_eq!(unfreeze.json["replayed"], false);
-    let unfreeze_retry = unfreeze_req(
-        addr,
-        &abort_source_token,
-        &abort_flow.source_runner_id,
-        &abort_flow.source_runner_id,
-        1,
-        &abort_flow.manifest_digest,
-        &recovery,
-    );
-    unfreeze_retry.assert_ok();
-    assert_eq!(unfreeze_retry.json["replayed"], true);
-    assert_eq!(
-        get_task(addr, &env.token, &abort_flow.task_id).json["task"]["active_fenced_epochs"],
-        json!([])
-    );
+    denied_unfreeze.assert_error(409, "source_unfreeze_denied");
     assert!(audit_has(
         addr,
         &env.token,
         "unfreeze_source",
         "rejected:source_unfreeze_denied"
     ));
-    assert!(audit_has(
+    assert_eq!(
+        get_task(addr, &env.token, &abort_flow.task_id).json["task"]["active_fenced_epochs"],
+        json!([1])
+    );
+
+    // The rejected abort did not consume the Ready credential or change state:
+    // commit still succeeds and supersedes the source fence.
+    let abort_commit = commit_req(
         addr,
         &env.token,
-        "unfreeze_source",
-        "rejected:recovery_credential_invalid"
-    ));
-    assert!(audit_has(addr, &env.token, "unfreeze_source", "applied"));
+        &abort_flow,
+        &abort_flow.ready_credential,
+        "abort-flow-commit",
+        None,
+    );
+    abort_commit.assert_ok();
+    assert_eq!(abort_commit.json["migration"]["phase"], "committed");
+    assert_eq!(
+        abort_commit.json["migration"]["owner"]["execution_epoch"],
+        2
+    );
+    assert_eq!(
+        get_task(addr, &env.token, &abort_flow.task_id).json["task"]["active_fenced_epochs"],
+        json!([1])
+    );
+
 }
 
 // ---------------------------------------------------------------------------

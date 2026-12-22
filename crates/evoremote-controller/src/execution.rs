@@ -22,8 +22,9 @@
 //! - Old epochs are persistently fenced. A fence is written on source release
 //!   and retained across commit/restart. Old epoch credentials, start messages
 //!   and write requests are rejected and audited. A commit reply loss never
-//!   unfreezes the source; unfreeze requires an authenticated recovery
-//!   credential issued only by an adjudicated abort after source release.
+//!   unfreezes the source. SourceReleased has no abort edge in the transition
+//!   table (`released_source_is_never_aborted_on_any_path`), so no recovery
+//!   credential is issued and source unfreeze remains denied.
 //! - Runner control identities are bound to the controller incarnation.
 //!   Restart rotates the incarnation and revokes old runner credentials.
 
@@ -2996,109 +2997,6 @@ impl Authority {
                 ),
                 now,
             );
-        }
-        if migration.phase == MigrationPhase::SourceReleased {
-            // docs/01 section 10.4 / docs/02 section 11.2: after source release
-            // abort is allowed only in the same adjudicated authoritative
-            // transaction that records the target can never start, keeps the
-            // fence active, and issues a recovery credential bound to the
-            // transaction/source/epoch/manifest. Unfreeze is a separate
-            // authenticated, retryable step.
-            let manifest_digest = migration.manifest_digest.clone().unwrap_or_default();
-            let recovery = RecoveryCredential {
-                credential_version: CREDENTIAL_VERSION,
-                credential_id: new_id("rec"),
-                migration_id: migration_id.clone(),
-                task_id: migration.task_id.clone(),
-                source_runner_id: migration.source_owner.runner_id.clone(),
-                source_epoch: migration.source_owner.execution_epoch,
-                manifest_digest,
-                issued_at_unix_ms: now,
-                expires_at_unix_ms: now.saturating_add(RECOVERY_CREDENTIAL_TTL_MS),
-            };
-            let mut candidate = self.state.clone();
-            self.cleanup_idempotency(&mut candidate, now)?;
-            candidate.recovery_credentials.push(StoredRecoveryCredential {
-                tenant_id: device.tenant_id.clone(),
-                credential: recovery.clone(),
-            });
-            if let Some(intent) = candidate.migrations[index].start_intent.as_mut() {
-                intent.state = StartIntentState::Canceled;
-            }
-            // Target cannot start: there is no start intent before commit, and
-            // any stray one is canceled above. Fence remains active.
-            let fence_updated = candidate.fences.iter_mut().any(|fence| {
-                if fence.tenant_id == device.tenant_id
-                    && fence.migration_id == *migration_id
-                    && fence.fenced_epoch == migration.source_owner.execution_epoch
-                    && fence.state == FenceState::Active
-                {
-                    fence.recovery_credential_id = Some(recovery.credential_id.clone());
-                    fence.reason = "aborted_pending_recovery_unfreeze".into();
-                    true
-                } else {
-                    false
-                }
-            });
-            if !fence_updated {
-                candidate.fences.push(FenceRecord {
-                    tenant_id: device.tenant_id.clone(),
-                    task_id: migration.task_id.clone(),
-                    execution_id: migration.execution_id.clone(),
-                    migration_id: migration_id.clone(),
-                    fenced_epoch: migration.source_owner.execution_epoch,
-                    new_epoch: None,
-                    state: FenceState::Active,
-                    reason: "aborted_pending_recovery_unfreeze".into(),
-                    recovery_credential_id: Some(recovery.credential_id.clone()),
-                    created_at_unix_ms: now,
-                    unfrozen_at_unix_ms: None,
-                });
-            }
-            let migration_mut = &mut candidate.migrations[index];
-            migration_mut.phase = MigrationPhase::Aborted;
-            migration_mut.review_origin = None;
-            migration_mut.state_version += 1;
-            migration_mut.updated_at_unix_ms = now;
-            migration_mut.recovery_credential = Some(recovery.clone());
-            Self::audit_apply(
-                &mut candidate,
-                &device.tenant_id,
-                actor,
-                Some(&migration.task_id),
-                Some(migration_id),
-                "abort",
-                "adjudicated recovery abort after source release; target cannot start; recovery credential issued",
-                now,
-            );
-            Self::push_event(
-                &mut candidate,
-                &device.tenant_id,
-                &migration.task_id,
-                &migration.execution_id,
-                &migration.source_owner.attempt_id,
-                migration.source_owner.execution_epoch,
-                "aborted_recovery_pending_unfreeze",
-                json!({"migration_id": migration_id, "recovery_credential_id": recovery.credential_id}),
-                now,
-            );
-            let view = Self::migration_view(&candidate.migrations[index]);
-            let response = json!({
-                "migration": view,
-                "recovery_credential": recovery,
-            });
-            self.remember_idempotency(
-                &mut candidate,
-                &device.tenant_id,
-                Some(key),
-                "abort",
-                &fingerprint,
-                Some(migration_id),
-                &response,
-                now,
-            );
-            self.commit_state(candidate)?;
-            return Ok(response);
         }
         let allowed = migration.phase.allows(migration.review_origin, MigrationPhase::Aborted);
         if !allowed {

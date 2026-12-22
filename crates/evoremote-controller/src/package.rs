@@ -43,6 +43,19 @@ const REQUIRED_CATEGORIES: &[&str] = &[
     "events",
 ];
 
+const KNOWN_TOP_LEVEL_CATEGORIES: &[&str] = &[
+    "schema_version",
+    "capture_id",
+    "manifest",
+    "task_state",
+    "provider_state",
+    "workspace",
+    "policy",
+    "secret_refs",
+    "artifacts",
+    "events",
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RejectionKind {
     MalformedPackage,
@@ -147,14 +160,21 @@ pub fn validate_package_bytes(bytes: &[u8]) -> Result<PackageValidation, Package
         )
     })?;
 
-    // Rejected categories take precedence over everything else: if any
-    // non-portable runtime material is present the package is hostile.
+    // Rejected categories and unknown top-level keys take precedence over
+    // everything else so shape errors cannot mask hostile/non-portable input.
     for key in object.keys() {
         if REJECTED_CATEGORIES.contains(&key.as_str()) {
             return Err(PackageRejection::new(
                 RejectionKind::RejectedCategory,
                 Some(key),
                 format!("rejected category {key:?} is present"),
+            ));
+        }
+        if !KNOWN_TOP_LEVEL_CATEGORIES.contains(&key.as_str()) {
+            return Err(PackageRejection::new(
+                RejectionKind::RejectedCategory,
+                Some(key),
+                format!("unknown top-level category {key:?} is rejected"),
             ));
         }
     }
