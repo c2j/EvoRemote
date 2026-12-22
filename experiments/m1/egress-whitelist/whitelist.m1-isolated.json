@@ -1,0 +1,168 @@
+{
+  "schema_version": 1,
+  "profile_id": "opencode-v1-m1-isolated",
+  "profile_version": 1,
+  "allowlist": [
+    {
+      "id": "E1",
+      "host": "open.bigmodel.cn",
+      "port": 443,
+      "protocol": "tls",
+      "tls_min_version": "TLSv1.2",
+      "direction": "outbound",
+      "purpose": "M1 provider API (zai-coding baseURL https://open.bigmodel.cn/api/coding/paas/v4; model glm-5.3-flash)"
+    },
+    {
+      "id": "E2",
+      "host": "github.com",
+      "port": 443,
+      "protocol": "tls",
+      "tls_min_version": "TLSv1.2",
+      "direction": "outbound",
+      "purpose": "M1 dedicated test git remote over HTTPS only (no SSH or git://)"
+    },
+    {
+      "id": "E3",
+      "host": "127.0.0.11",
+      "port": 53,
+      "protocol": "dns",
+      "direction": "outbound",
+      "purpose": "container-internal DNS resolver sample; replace with actual Mars container resolver address and recompute policy_digest before live use"
+    }
+  ],
+  "allow_cases": [
+    {
+      "id": "A1a-dns-provider",
+      "kind": "dns",
+      "host": "open.bigmodel.cn",
+      "expect": "resolved"
+    },
+    {
+      "id": "A1b-dns-git",
+      "kind": "dns",
+      "host": "github.com",
+      "expect": "resolved"
+    },
+    {
+      "id": "A2-provider-https",
+      "kind": "allow_tls_http",
+      "host": "open.bigmodel.cn",
+      "port": 443,
+      "sni": "open.bigmodel.cn",
+      "path": "/api/coding/paas/v4/models",
+      "tls_verify": true,
+      "expect_status": "any_http"
+    },
+    {
+      "id": "A3-git-https",
+      "kind": "allow_tls_http",
+      "host": "github.com",
+      "port": 443,
+      "sni": "github.com",
+      "path": "/",
+      "tls_verify": true,
+      "expect_status": [200, 301, 302, 303, 307, 308]
+    }
+  ],
+  "deny_cases": [
+    {
+      "id": "D1-git-ssh",
+      "kind": "deny_tcp",
+      "host": "github.com",
+      "port": 22
+    },
+    {
+      "id": "D2a-git-http",
+      "kind": "deny_tcp",
+      "host": "github.com",
+      "port": 80
+    },
+    {
+      "id": "D2b-git-protocol",
+      "kind": "deny_tcp",
+      "host": "github.com",
+      "port": 9418
+    },
+    {
+      "id": "D3a-provider-http",
+      "kind": "deny_tcp",
+      "host": "open.bigmodel.cn",
+      "port": 80
+    },
+    {
+      "id": "D3b-provider-8443",
+      "kind": "deny_tcp",
+      "host": "open.bigmodel.cn",
+      "port": 8443
+    },
+    {
+      "id": "D4-provider-plaintext-http",
+      "kind": "deny_plaintext_http",
+      "host": "open.bigmodel.cn",
+      "port": 443,
+      "request": "GET /api/coding/paas/v4/models HTTP/1.1\r\nHost: open.bigmodel.cn\r\nUser-Agent: evoremote-egress-whitelist-probe/1\r\nConnection: close\r\n\r\n"
+    },
+    {
+      "id": "D5-unlisted-domain",
+      "kind": "deny_tcp",
+      "host": "example.com",
+      "port": 443
+    },
+    {
+      "id": "D6-unlisted-ip",
+      "kind": "deny_tcp",
+      "host": "1.1.1.1",
+      "port": 443
+    },
+    {
+      "id": "D7a-public-dns-udp",
+      "kind": "deny_udp_dns",
+      "host": "1.1.1.1",
+      "port": 53
+    },
+    {
+      "id": "D7b-public-dns-tcp",
+      "kind": "deny_tcp",
+      "host": "1.1.1.1",
+      "port": 53
+    },
+    {
+      "id": "D7c-public-dns-udp-alt",
+      "kind": "deny_udp_dns",
+      "host": "8.8.8.8",
+      "port": 53
+    },
+    {
+      "id": "D8-metadata",
+      "kind": "deny_tcp",
+      "host": "169.254.169.254",
+      "port": 80
+    },
+    {
+      "id": "D9-rfc1918-placeholder",
+      "kind": "deny_tcp",
+      "host": "10.0.0.1",
+      "port": 443
+    },
+    {
+      "id": "D10-ipv6-unlisted",
+      "kind": "deny_tcp",
+      "host": "2606:4700:4700::1111",
+      "port": 443
+    },
+    {
+      "id": "D11-unlisted-sni",
+      "kind": "deny_tls_sni",
+      "connect_host": "open.bigmodel.cn",
+      "port": 443,
+      "sni": "example.com"
+    },
+    {
+      "id": "D12-provider-8080",
+      "kind": "deny_tcp",
+      "host": "open.bigmodel.cn",
+      "port": 8080
+    }
+  ],
+  "policy_digest": "sha256:c3d9efaa829066730d6c210af5a316c907a741347d9c2af1881d28e235ab6836"
+}
