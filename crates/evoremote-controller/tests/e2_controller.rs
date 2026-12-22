@@ -4467,3 +4467,229 @@ fn acceptance_5_controller_restart_rejects_old_credentials_and_prevents_second_w
         "rejected:epoch_fenced"
     ));
 }
+
+#[test]
+fn source_unfreeze_is_denied_without_issued_recovery_credential_and_fence_stays() {
+    let env = TestEnv::new("unfreeze-deny");
+    let daemon = env.start();
+    let addr = daemon.addr();
+
+    let released = default_ready_flow(addr, &env.token, &env.pairing_token, "uf-rel");
+    release_ready_flow(addr, &env.token, &released);
+    let released_before = get_migration(addr, &env.token, &released.migration_id);
+    released_before.assert_ok();
+    assert_eq!(released_before.json["migration"]["phase"], "source_released");
+    assert!(released_before.json["migration"]["recovery_credential_id"].is_null());
+    let released_version = released_before.json["migration"]["state_version"].clone();
+    let released_token = register_runner(addr, &env.pairing_token, &released.source_runner_id);
+    let credential = |credential_id: &str, migration: &ReadyFlow, expires_offset_ms: i64| {
+        let now = env.now();
+        json!({
+            "credential_version": CREDENTIAL_VERSION,
+            "credential_id": credential_id,
+            "migration_id": migration.migration_id,
+            "task_id": migration.task_id,
+            "source_runner_id": migration.source_runner_id,
+            "source_epoch": 1,
+            "manifest_digest": migration.manifest_digest,
+            "issued_at_unix_ms": now,
+            "expires_at_unix_ms": if expires_offset_ms >= 0 {
+                now + expires_offset_ms as u64
+            } else {
+                now - (-expires_offset_ms) as u64
+            },
+        })
+    };
+
+    // Valid-shaped dummy, mismatched-id and expired credentials are all denied
+    // on the released migration; the persistent fence remains active.
+    for (label, cred) in [
+        ("dummy", credential("rec_dummy", &released, RECOVERY_CREDENTIAL_TTL_MS as i64)),
+        ("mismatched", credential("rec_other", &released, RECOVERY_CREDENTIAL_TTL_MS as i64)),
+        ("expired", credential("rec_expired", &released, -1)),
+    ] {
+        let denied = unfreeze_req(
+            addr,
+            &released_token,
+            &released.source_runner_id,
+            &released.source_runner_id,
+            1,
+            &released.manifest_digest,
+            &cred,
+        );
+        denied.assert_error(409, "source_unfreeze_denied");
+        assert!(denied.json.get("source_unfrozen").is_none(), "{label}");
+    }
+    let identity_mismatch = unfreeze_req(
+        addr,
+        &released_token,
+        &released.source_runner_id,
+        "intruder-runner",
+        1,
+        &released.manifest_digest,
+        &credential("rec_dummy", &released, RECOVERY_CREDENTIAL_TTL_MS as i64),
+    );
+    identity_mismatch.assert_error(409, "source_unfreeze_denied");
+    let mut missing_credential = credential("rec_missing", &released, RECOVERY_CREDENTIAL_TTL_MS as i64);
+    missing_credential["migration_id"] = json!("missing-migration");
+    let missing_migration = unfreeze_req(
+        addr,
+        &released_token,
+        &released.source_runner_id,
+        &released.source_runner_id,
+        1,
+        &released.manifest_digest,
+        &missing_credential,
+    );
+    missing_migration.assert_error(404, "migration_not_found");
+    let released_after = get_migration(addr, &env.token, &released.migration_id);
+    released_after.assert_ok();
+    assert_eq!(released_after.json["migration"]["phase"], "source_released");
+    assert_eq!(
+        released_after.json["migration"]["state_version"],
+        released_version
+    );
+    assert!(released_after.json["migration"]["recovery_credential_id"].is_null());
+    assert_eq!(
+        get_task(addr, &env.token, &released.task_id).json["task"]["active_fenced_epochs"],
+        json!([1])
+    );
+
+    // Pre-release abort reaches phase Aborted, but no recovery credential was
+    // issued; every credential attempt is rejected with the same deterministic
+    // error and the fence remains untouched.
+    let aborted = default_ready_flow(addr, &env.token, &env.pairing_token, "uf-ab");
+    let abort = post_control(
+        addr,
+        &env.token,
+        &format!("/v1/migrations/{}/abort", aborted.migration_id),
+        control(json!({}), Some("uf-ab-abort")),
+    );
+    abort.assert_ok();
+    assert_eq!(abort.json["migration"]["phase"], "aborted");
+    assert!(abort.json["recovery_credential"].is_null());
+    assert!(abort.json["migration"]["recovery_credential_id"].is_null());
+    let aborted_token = register_runner(addr, &env.pairing_token, &aborted.source_runner_id);
+    let aborted_version = abort.json["migration"]["state_version"].clone();
+    for (label, cred) in [
+        ("dummy", credential("rec_dummy", &aborted, RECOVERY_CREDENTIAL_TTL_MS as i64)),
+        ("mismatched", credential("rec_other", &aborted, RECOVERY_CREDENTIAL_TTL_MS as i64)),
+        ("expired", credential("rec_expired", &aborted, -1)),
+    ] {
+        let denied = unfreeze_req(
+            addr,
+            &aborted_token,
+            &aborted.source_runner_id,
+            &aborted.source_runner_id,
+            1,
+            &aborted.manifest_digest,
+            &cred,
+        );
+        denied.assert_error(409, "source_unfreeze_denied");
+        assert_eq!(denied.json["message"], "no recovery credential for migration", "{label}");
+    }
+    let aborted_identity = unfreeze_req(
+        addr,
+        &aborted_token,
+        &aborted.source_runner_id,
+        "intruder-runner",
+        1,
+        &aborted.manifest_digest,
+        &credential("rec_dummy", &aborted, RECOVERY_CREDENTIAL_TTL_MS as i64),
+    );
+    aborted_identity.assert_error(409, "source_unfreeze_denied");
+    let aborted_after = get_migration(addr, &env.token, &aborted.migration_id);
+    aborted_after.assert_ok();
+    assert_eq!(aborted_after.json["migration"]["phase"], "aborted");
+    assert_eq!(aborted_after.json["migration"]["state_version"], aborted_version);
+
+    let audits = get_audit(addr, &env.token);
+    let rejected_unfreezes = audits
+        .iter()
+        .filter(|record| {
+            record["operation"] == "unfreeze_source" && record["outcome"] == "rejected:source_unfreeze_denied"
+        })
+        .count();
+    assert_eq!(rejected_unfreezes, 8, "audits={audits:?}");
+    assert!(audit_has(
+        addr,
+        &env.token,
+        "unfreeze_source",
+        "rejected:migration_not_found"
+    ));
+    assert!(!audits.iter().any(|record| {
+        record["operation"] == "unfreeze_source" && record["outcome"] == "applied"
+    }));
+    let events = http_request(
+        addr,
+        "GET",
+        &format!("/v1/tasks/{}/events", released.task_id),
+        Some(&env.token),
+        &[],
+        &[],
+    );
+    events.assert_ok();
+    assert!(!events.json["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["type"] == "source_unfrozen"));
+}
+
+#[test]
+fn legacy_state_with_recovery_credential_fields_loads_and_drops_them_on_rewrite() {
+    let env = TestEnv::new("legacy-state");
+    let flow = {
+        let daemon = env.start();
+        let addr = daemon.addr();
+        let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "legacy");
+        release_ready_flow(addr, &env.token, &flow);
+        flow
+    };
+
+    let path = env.data_path();
+    let mut raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(
+        raw.get("recovery_credentials").is_none(),
+        "new writes must not serialize removed field: {raw}"
+    );
+    let migrations = raw["migrations"].as_array_mut().unwrap();
+    assert!(!migrations.is_empty());
+    for migration in migrations.iter_mut() {
+        assert!(migration.get("recovery_credential").is_none());
+        migration["recovery_credential"] = Value::Null;
+    }
+    let fences = raw["fences"].as_array_mut().unwrap();
+    assert!(!fences.is_empty());
+    for fence in fences.iter_mut() {
+        assert!(fence.get("recovery_credential_id").is_none());
+        fence["recovery_credential_id"] = Value::Null;
+    }
+    raw["recovery_credentials"] = json!([]);
+    std::fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let migration = get_migration(addr, &env.token, &flow.migration_id);
+    migration.assert_ok();
+    assert_eq!(migration.json["migration"]["phase"], "source_released");
+    assert!(migration.json["migration"]["recovery_credential_id"].is_null());
+    assert_eq!(
+        get_task(addr, &env.token, &flow.task_id).json["task"]["active_fenced_epochs"],
+        json!([1])
+    );
+    drop(daemon);
+
+    let rewritten: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(rewritten.get("recovery_credentials").is_none());
+    assert!(rewritten["migrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|migration| migration.get("recovery_credential").is_none()));
+    assert!(rewritten["fences"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|fence| fence.get("recovery_credential_id").is_none()));
+}

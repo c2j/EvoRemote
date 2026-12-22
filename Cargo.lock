@@ -66,6 +66,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "evoremote-runner"
+version = "0.1.0"
+dependencies = [
+ "evoremote-controller",
+ "evoremote-protocol",
+ "evoremote-runner",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

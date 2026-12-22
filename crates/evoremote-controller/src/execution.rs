@@ -247,7 +247,10 @@ struct AuthorityMigration {
     source_release: Option<SourceReleaseRecord>,
     commit: Option<CommitRecord>,
     start_intent: Option<StartIntent>,
-    recovery_credential: Option<RecoveryCredential>,
+    // Accepted only when loading state written before recovery credentials
+    // were removed; never serialized or read by any logic.
+    #[serde(default, rename = "recovery_credential", skip_serializing)]
+    _legacy_recovery_credential: Option<Value>,
     needs_review_reason: Option<String>,
     created_at_unix_ms: u64,
     updated_at_unix_ms: u64,
@@ -284,17 +287,12 @@ struct StoredReadyCredential {
     consumed_at_unix_ms: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoredRecoveryCredential {
-    tenant_id: TenantId,
-    credential: RecoveryCredential,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum FenceState {
     Active,
+    // Accepted for legacy persisted state; source unfreeze no longer issues
+    // recovery credentials and never moves a fence out of Active.
     Unfrozen,
 }
 
@@ -309,7 +307,9 @@ struct FenceRecord {
     new_epoch: Option<u64>,
     state: FenceState,
     reason: String,
-    recovery_credential_id: Option<CredentialId>,
+    // Legacy state compatibility only; never serialized or read.
+    #[serde(default, rename = "recovery_credential_id", skip_serializing)]
+    _legacy_recovery_credential_id: Option<Value>,
     created_at_unix_ms: u64,
     unfrozen_at_unix_ms: Option<u64>,
 }
@@ -475,7 +475,9 @@ struct AuthorityState {
     migrations: Vec<AuthorityMigration>,
     uploads: Vec<UploadSession>,
     credentials: Vec<StoredReadyCredential>,
-    recovery_credentials: Vec<StoredRecoveryCredential>,
+    // Legacy state compatibility only; never serialized or read.
+    #[serde(default, rename = "recovery_credentials", skip_serializing)]
+    _legacy_recovery_credentials: Vec<Value>,
     fences: Vec<FenceRecord>,
     used_stop_proofs: Vec<String>,
     runner_credentials: Vec<RunnerCredentialRecord>,
@@ -499,7 +501,7 @@ impl AuthorityState {
             migrations: Vec::new(),
             uploads: Vec::new(),
             credentials: Vec::new(),
-            recovery_credentials: Vec::new(),
+            _legacy_recovery_credentials: Vec::new(),
             fences: Vec::new(),
             used_stop_proofs: Vec::new(),
             runner_credentials: Vec::new(),
@@ -844,7 +846,7 @@ impl Authority {
             "source_release": source_release,
             "commit": commit,
             "start_intent": start_intent,
-            "recovery_credential_id": migration.recovery_credential.as_ref().map(|credential| credential.credential_id.clone()),
+            "recovery_credential_id": Value::Null,
             "needs_review_reason": migration.needs_review_reason,
             "created_at_unix_ms": migration.created_at_unix_ms,
             "updated_at_unix_ms": migration.updated_at_unix_ms,
@@ -1269,7 +1271,7 @@ impl Authority {
             source_release: None,
             commit: None,
             start_intent: None,
-            recovery_credential: None,
+            _legacy_recovery_credential: None,
             needs_review_reason: None,
             created_at_unix_ms: now,
             updated_at_unix_ms: now,
@@ -1439,7 +1441,7 @@ impl Authority {
             source_release: None,
             commit: None,
             start_intent: None,
-            recovery_credential: None,
+            _legacy_recovery_credential: None,
             needs_review_reason: None,
             created_at_unix_ms: now,
             updated_at_unix_ms: now,
@@ -2530,7 +2532,7 @@ impl Authority {
             new_epoch: None,
             state: FenceState::Active,
             reason: "source_released".into(),
-            recovery_credential_id: None,
+            _legacy_recovery_credential_id: None,
             created_at_unix_ms: now,
             unfrozen_at_unix_ms: None,
         });
@@ -2781,7 +2783,7 @@ impl Authority {
                 new_epoch: Some(new_epoch),
                 state: FenceState::Active,
                 reason: "superseded_by_new_epoch".into(),
-                recovery_credential_id: None,
+                _legacy_recovery_credential_id: None,
                 created_at_unix_ms: now,
                 unfrozen_at_unix_ms: None,
             });
@@ -3111,117 +3113,17 @@ impl Authority {
                 now,
             );
         }
-        let Some(stored) = migration.recovery_credential.as_ref() else {
-            return self.reject_audited(
-                &runner.tenant_id,
-                actor,
-                Some(&migration.task_id),
-                Some(&migration_id),
-                "unfreeze_source",
-                ProtocolError::conflict("source_unfreeze_denied", "no recovery credential for migration"),
-                now,
-            );
-        };
-        let credential = &body.recovery_credential;
-        if credential.credential_version != CREDENTIAL_VERSION
-            || credential.credential_id != stored.credential_id
-            || *credential != *stored
-            || body.source_runner_id != migration.source_owner.runner_id
-            || body.source_epoch != migration.source_owner.execution_epoch
-            || body.manifest_digest != migration.manifest_digest.clone().unwrap_or_default()
-        {
-            return self.reject_audited(
-                &runner.tenant_id,
-                actor,
-                Some(&migration.task_id),
-                Some(&migration_id),
-                "unfreeze_source",
-                ProtocolError::conflict(
-                    "recovery_credential_invalid",
-                    "recovery credential or binding does not match the aborted transaction",
-                ),
-                now,
-            );
-        }
-        if now > credential.expires_at_unix_ms {
-            return self.reject_audited(
-                &runner.tenant_id,
-                actor,
-                Some(&migration.task_id),
-                Some(&migration_id),
-                "unfreeze_source",
-                ProtocolError::conflict("recovery_credential_expired", "recovery credential expired"),
-                now,
-            );
-        }
-        let Some(fence_index) = self.state.fences.iter().position(|fence| {
-            fence.tenant_id == runner.tenant_id
-                && fence.migration_id == migration_id
-                && fence.fenced_epoch == migration.source_owner.execution_epoch
-        }) else {
-            return self.reject_audited(
-                &runner.tenant_id,
-                actor,
-                Some(&migration.task_id),
-                Some(&migration_id),
-                "unfreeze_source",
-                ProtocolError::conflict("source_unfreeze_denied", "no persistent fence found"),
-                now,
-            );
-        };
-        let fence = self.state.fences[fence_index].clone();
-        if fence.recovery_credential_id != Some(credential.credential_id.clone()) {
-            return self.reject_audited(
-                &runner.tenant_id,
-                actor,
-                Some(&migration.task_id),
-                Some(&migration_id),
-                "unfreeze_source",
-                ProtocolError::conflict(
-                    "recovery_credential_invalid",
-                    "recovery credential is not bound to the active fence",
-                ),
-                now,
-            );
-        }
-        if fence.state == FenceState::Unfrozen {
-            let view = Self::migration_view(&migration);
-            return Ok(json!({
-                "migration": view,
-                "source_unfrozen": true,
-                "replayed": true,
-            }));
-        }
-        let mut candidate = self.state.clone();
-        candidate.fences[fence_index].state = FenceState::Unfrozen;
-        candidate.fences[fence_index].unfrozen_at_unix_ms = Some(now);
-        Self::audit_apply(
-            &mut candidate,
+        // SourceReleased has no abort edge, so no recovery credential is ever
+        // issued; unfreeze stays denied and the persistent fence stays active.
+        self.reject_audited(
             &runner.tenant_id,
             actor,
             Some(&migration.task_id),
             Some(&migration_id),
             "unfreeze_source",
-            "source unfrozen with authenticated authoritative abort result and recovery credential",
+            ProtocolError::conflict("source_unfreeze_denied", "no recovery credential for migration"),
             now,
-        );
-        Self::push_event(
-            &mut candidate,
-            &runner.tenant_id,
-            &migration.task_id,
-            &migration.execution_id,
-            &migration.source_owner.attempt_id,
-            migration.source_owner.execution_epoch,
-            "source_unfrozen",
-            json!({"migration_id": migration_id}),
-            now,
-        );
-        self.commit_state(candidate)?;
-        Ok(json!({
-            "migration": Self::migration_view(&migration),
-            "source_unfrozen": true,
-            "replayed": false,
-        }))
+        )
     }
 
     // -----------------------------------------------------------------------

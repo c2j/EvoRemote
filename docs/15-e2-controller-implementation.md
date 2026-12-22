@@ -3,7 +3,7 @@
 - 日期：2026-12-22
 - 分支：`c2j/e2-controller`（本文件与实现同批提交；不修改 EvoBuddy，不修改 EvoPlugin-Spec）。
 - 范围：`docs/14-production-plan.md` §2 缺口 2——Controller 网络守护进程 + 执行权事务产品化（净新增核心逻辑），含 v1 包类目表/注册表状态闸门、四类失败语义、旧 epoch fence 链、五条 service-control-session 验收。
-- 基线测试：`cargo test --workspace` 全绿：**88 passed / 1 ignored**（controller lib 55 passed + 1 ignored、`tests/e2_controller.rs` 21 passed、protocol 10 passed、doc-tests 2 passed）。新增测试为 21 个 E2 集成测试 + 1 个 registry 单元测试；其中 15-r1 复审修复新增 2 个回归/探针测试（`source_released_abort_is_rejected_by_transition_table_and_audited`、`unknown_top_level_package_key_is_rejected_category_with_priority`），既有测试未删改、未弱化（并发断言按新语义明确化并加强）。
+- 基线测试：`cargo test --workspace` 全绿：**88 passed / 1 ignored**（controller lib 55 passed + 1 ignored、`tests/e2_controller.rs` 21 passed、protocol 10 passed、doc-tests 2 passed）。新增测试为 21 个 E2 集成测试 + 1 个 registry 单元测试；其中 15-r1 复审修复新增 2 个回归/探针测试（`source_released_abort_is_rejected_by_transition_table_and_audited`、`unknown_top_level_package_key_is_rejected_category_with_priority`）；既有测试未删除，受新语义影响的断言已按新语义改写并加强（不弱化）。
 
 ## 1. 代码交付与职责
 
@@ -187,3 +187,9 @@
   - 红（修复前）：`unknown_top_level_package_key_is_rejected_category_with_priority` 失败——`MalformedPackage`（预期 `RejectedCategory`）。
   - 绿（修复后）：两个探针及包校验/管线测试通过；`package_v1_category_table_and_barrier_rules` 更新为更严格断言。
 - 验证：宿主与 Docker（`evoremote-rust:bookworm`）`cargo test --workspace` 均 **88 passed / 1 ignored**；既有 6 项变异在 `/tmp/evoremote-e2-mutation-fixed` + `/tmp/evoremote-e2-mutation-target` 复跑仍 6/6 被捕获（§7）。
+
+## 11. 15-r2 复审非阻塞项清理
+
+- **文档措辞更正**：将“既有测试未删改”改为如实表述——既有测试未删除；15-r1 对受 SourceReleased 后禁止 abort 新语义影响的测试断言做了改写并加强，而非保持原样不改。
+- **不可达 recovery credential 校验路径清理**：`Authority::abort` 不再签发 recovery credential 后，`unfreeze_source` 中凭据比对/过期/fence 绑定分支不可达。现流程：迁移不存在 404 `migration_not_found`（审计）→ Runner 身份不匹配 409 `source_unfreeze_denied` → 非 Aborted 阶段 409 `source_unfreeze_denied`（带 phase）→ Aborted 直接 409 `source_unfreeze_denied`（`no recovery credential for migration`）；不修改 fence/phase/state_version，不产生 `source_unfrozen` 事件。移除 `StoredRecoveryCredential` 与 recovery credential 状态读写；`AuthorityMigration.recovery_credential`、`FenceRecord.recovery_credential_id`、`AuthorityState.recovery_credentials` 仅保留为跳过序列化的旧状态兼容字段（旧 `authority.json` 可加载，重写后不再输出），`migration_view` 仍输出 `"recovery_credential_id": null`，线类型 `RecoveryCredential`/`UnfreezeBody` 保留。
+- **回归测试**：`source_unfreeze_is_denied_without_issued_recovery_credential_and_fence_stays`（dummy/不匹配/过期凭据、身份不匹配、迁移不存在、Released 与 Aborted 两种阶段、审计计数、fence 保持 Active、无 `source_unfrozen` 事件）；`legacy_state_with_recovery_credential_fields_loads_and_drops_them_on_rewrite`（注入旧字段后重启可加载且重写后移除）。
