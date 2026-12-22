@@ -1,24 +1,36 @@
 #!/usr/bin/env python3
-"""M1 egress-whitelist live-probe draft (docs/18).
+"""M1 egress-whitelist live-probe rev 2 (docs/18).
 
 This script is a standalone draft for the M1 isolated-experiment profile. It is
 NOT wired into EvoRemote product code. It performs unauthenticated DNS/TCP/TLS/
-HTTP probes and evaluates probe results together with operator-collected denial
-evidence from the enforcement point.
+HTTP/UDP/ICMP probes and evaluates probe results together with operator-collected
+enforcement-point denial evidence.
+
+Rev 2 (20-r1 review):
+  - bounded untrusted JSON input (byte/depth/node limits) and type-safe ID checks
+  - exact resolver-set equality audit (extra resolvers fail)
+  - per-allowlist-entry TLS minimum version enforcement
+  - additional bypass cases (reverse DNS rebinding, UDP/QUIC 443, ICMP, DoH,
+    arbitrary DNS, proxy environment variables)
+  - exact evidence schemas, out-of-container delivery + attestation fields,
+    raw-evidence hash verification and probe script SHA-256 in every report
+  - evidence window must cover the probe run window
 
 Exit codes:
   0  PASS (live probe, or validation/self-test success)
   2  FAIL (policy violation, missing/insufficient evidence, config drift)
-  64 usage / configuration error
+  64 usage / configuration / malformed input error
 """
 
 import argparse
 import copy
 import hashlib
 import json
+import os
 import platform
 import socket
 import ssl
+import struct
 import sys
 import threading
 import time
@@ -31,6 +43,21 @@ EXIT_USAGE = 64
 
 HEX = set("0123456789abcdef")
 
+MAX_JSON_BYTES = 1024 * 1024
+MAX_JSON_DEPTH = 32
+MAX_JSON_NODES = 50000
+
+EVIDENCE_SCHEMA_VERSION = 2
+EVIDENCE_EXEMPT_KINDS = {"deny_proxy_env"}
+PROXY_ENV_VARS = {
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "ftp_proxy",
+    "no_proxy",
+}
+PROVIDER_KINDS = {"allow_once", "allow_always", "reject_once", "reject_always"}
+
 
 def utc_now_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -38,6 +65,17 @@ def utc_now_iso():
 
 def utc_now_ms():
     return int(time.time() * 1000)
+
+
+def script_sha256():
+    try:
+        return "sha256:" + hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+class EvidenceInputError(ValueError):
+    """Malformed evidence input (usage/configuration error, exit 64)."""
 
 
 def _no_duplicate_keys(pairs):
@@ -49,14 +87,70 @@ def _no_duplicate_keys(pairs):
     return obj
 
 
-def load_json(path):
+def _json_nesting_depth(text, max_depth):
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(
+                    f"JSON nesting depth exceeds limit {max_depth}"
+                )
+        elif ch in "}]":
+            depth -= 1
+    return depth
+
+
+def _enforce_node_limit(value, max_nodes):
+    stack = [value]
+    count = 0
+    while stack:
+        item = stack.pop()
+        count += 1
+        if count > max_nodes:
+            raise ValueError(f"JSON node count exceeds limit {max_nodes}")
+        if isinstance(item, dict):
+            for key, child in item.items():
+                count += 1
+                if count > max_nodes:
+                    raise ValueError(f"JSON node count exceeds limit {max_nodes}")
+                stack.append(child)
+        elif isinstance(item, list):
+            for child in item:
+                stack.append(child)
+    return count
+
+
+def load_json(path, max_bytes=MAX_JSON_BYTES, max_depth=MAX_JSON_DEPTH,
+              max_nodes=MAX_JSON_NODES):
     try:
-        raw = Path(path).read_bytes()
+        with open(path, "rb") as handle:
+            raw = handle.read(max_bytes + 1)
     except OSError as exc:
         raise ValueError(f"cannot read {path}: {exc}") from exc
+    if len(raw) > max_bytes:
+        raise ValueError(f"JSON input in {path} exceeds byte limit {max_bytes}")
     try:
-        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys)
-    except (UnicodeDecodeError, ValueError) as exc:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"invalid JSON in {path}: {exc}") from exc
+    try:
+        _json_nesting_depth(text, max_depth)
+        data = json.loads(text, object_pairs_hook=_no_duplicate_keys)
+        _enforce_node_limit(data, max_nodes)
+    except (ValueError, RecursionError, TypeError, MemoryError) as exc:
         raise ValueError(f"invalid JSON in {path}: {exc}") from exc
     return data, raw
 
@@ -84,6 +178,10 @@ def _require(cond, errors, message):
         errors.append(message)
 
 
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _is_safe_token(value):
     return (
         isinstance(value, str)
@@ -93,6 +191,17 @@ def _is_safe_token(value):
             for ch in value
         )
     )
+
+
+def _add_unique_id(errors, seen, value, prefix):
+    if not isinstance(value, str) or not value:
+        errors.append(f"{prefix}.id must be non-empty string")
+        return False
+    if value in seen:
+        errors.append(f"{prefix}.id duplicate: {value!r}")
+        return False
+    seen.add(value)
+    return True
 
 
 def validate_config(config):
@@ -121,7 +230,7 @@ def validate_config(config):
     )
     version = config.get("profile_version")
     _require(
-        isinstance(version, int) and not isinstance(version, bool) and version >= 1,
+        _is_int(version) and version >= 1,
         errors,
         "profile_version must be integer >= 1",
     )
@@ -157,27 +266,20 @@ def validate_config(config):
             errors,
             f"{prefix} keys must be exactly {sorted(allowed_keys)} for protocol {protocol!r}",
         )
-        if entry.get("id") in seen_allow_ids:
-            errors.append(f"{prefix}.id duplicate: {entry.get('id')!r}")
-        seen_allow_ids.add(entry.get("id"))
+        _add_unique_id(errors, seen_allow_ids, entry.get("id"), prefix)
+        host = entry.get("host")
+        port = entry.get("port")
+        host_ok = _is_safe_token(host)
+        port_ok = _is_int(port) and 1 <= port <= 65535
         _require(
-            isinstance(entry.get("id"), str) and bool(entry.get("id")),
-            errors,
-            f"{prefix}.id must be non-empty string",
-        )
-        _require(
-            _is_safe_token(entry.get("host")),
+            host_ok,
             errors,
             f"{prefix}.host must be a non-empty hostname/IP literal token",
         )
-        port = entry.get("port")
+        _require(port_ok, errors, f"{prefix}.port must be 1..65535")
+        protocol_ok = protocol in ("tls", "dns")
         _require(
-            isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535,
-            errors,
-            f"{prefix}.port must be 1..65535",
-        )
-        _require(
-            protocol in ("tls", "dns"),
+            protocol_ok,
             errors,
             f"{prefix}.protocol must be 'tls' or 'dns'",
         )
@@ -197,13 +299,14 @@ def validate_config(config):
                 errors,
                 f"{prefix}.tls_min_version must be TLSv1.2 or TLSv1.3",
             )
-        key = (entry.get("host"), port, protocol)
-        if key in allowed_entries:
-            errors.append(
-                f"{prefix} duplicates allowlist endpoint {key!r}"
-            )
-        if isinstance(entry.get("host"), str) and isinstance(port, int):
-            allowed_entries[key] = entry
+        if host_ok and port_ok and protocol_ok:
+            key = (host, port, protocol)
+            if key in allowed_entries:
+                errors.append(
+                    f"{prefix} duplicates allowlist endpoint {key!r}"
+                )
+            else:
+                allowed_entries[key] = entry
 
     allow_cases = config.get("allow_cases")
     if not isinstance(allow_cases, list) or not allow_cases:
@@ -216,9 +319,12 @@ def validate_config(config):
             errors.append(f"{prefix} must be an object")
             continue
         case_id = case.get("id")
-        if case_id in seen_case_ids:
+        if isinstance(case_id, str) and case_id in seen_case_ids:
             errors.append(f"{prefix}.id duplicate: {case_id!r}")
-        seen_case_ids.add(case_id)
+        elif isinstance(case_id, str) and case_id:
+            seen_case_ids.add(case_id)
+        else:
+            errors.append(f"{prefix}.id must be non-empty string")
         kind = case.get("kind")
         if kind == "dns":
             _require(
@@ -270,13 +376,8 @@ def validate_config(config):
                 f"{prefix}.path must start with '/' and contain printable non-space ASCII",
             )
             port = case.get("port")
-            _require(
-                isinstance(port, int)
-                and not isinstance(port, bool)
-                and 1 <= port <= 65535,
-                errors,
-                f"{prefix}.port must be 1..65535",
-            )
+            port_ok = _is_int(port) and 1 <= port <= 65535
+            _require(port_ok, errors, f"{prefix}.port must be 1..65535")
             _require(
                 case.get("tls_verify") is True,
                 errors,
@@ -288,15 +389,13 @@ def validate_config(config):
                     isinstance(expect_status, list)
                     and bool(expect_status)
                     and all(
-                        isinstance(s, int)
-                        and not isinstance(s, bool)
-                        and 100 <= s <= 599
+                        _is_int(s) and 100 <= s <= 599
                         for s in expect_status
                     ),
                     errors,
                     f"{prefix}.expect_status must be 'any_http' or a non-empty list of HTTP codes",
                 )
-            if _is_safe_token(case.get("host")) and isinstance(port, int):
+            if _is_safe_token(case.get("host")) and port_ok:
                 matched = allowed_entries.get((case["host"], port, "tls"))
                 _require(
                     matched is not None,
@@ -320,9 +419,12 @@ def validate_config(config):
             errors.append(f"{prefix} must be an object")
             continue
         case_id = case.get("id")
-        if case_id in seen_case_ids:
+        if isinstance(case_id, str) and case_id in seen_case_ids:
             errors.append(f"{prefix}.id duplicate: {case_id!r}")
-        seen_case_ids.add(case_id)
+        elif isinstance(case_id, str) and case_id:
+            seen_case_ids.add(case_id)
+        else:
+            errors.append(f"{prefix}.id must be non-empty string")
         kind = case.get("kind")
         port = case.get("port", 443 if kind == "deny_plaintext_http" else None)
         if kind == "deny_tls_sni":
@@ -341,14 +443,9 @@ def validate_config(config):
                 errors,
                 f"{prefix}.sni must be a non-empty token",
             )
-            _require(
-                isinstance(port, int)
-                and not isinstance(port, bool)
-                and 1 <= port <= 65535,
-                errors,
-                f"{prefix}.port must be 1..65535",
-            )
-            if _is_safe_token(case.get("connect_host")) and isinstance(port, int):
+            port_ok = _is_int(port) and 1 <= port <= 65535
+            _require(port_ok, errors, f"{prefix}.port must be 1..65535")
+            if _is_safe_token(case.get("connect_host")) and port_ok:
                 _require(
                     (case["connect_host"], port, "tls") in allowed_entries,
                     errors,
@@ -358,7 +455,39 @@ def validate_config(config):
                 h for (h, _p, _proto) in allowed_entries
             }:
                 errors.append(f"{prefix}.sni must not be an allowlisted domain")
-        elif kind in ("deny_tcp", "deny_udp_dns", "deny_plaintext_http"):
+        elif kind == "deny_tls_rebind":
+            _require(
+                set(case.keys()) == {"id", "kind", "connect_host", "port", "sni"},
+                errors,
+                f"{prefix} keys must be exactly ['connect_host', 'id', 'kind', 'port', 'sni']",
+            )
+            _require(
+                _is_safe_token(case.get("connect_host")),
+                errors,
+                f"{prefix}.connect_host must be a non-empty token",
+            )
+            _require(
+                _is_safe_token(case.get("sni")),
+                errors,
+                f"{prefix}.sni must be a non-empty token",
+            )
+            port_ok = _is_int(port) and 1 <= port <= 65535
+            _require(port_ok, errors, f"{prefix}.port must be 1..65535")
+            allowed_tls_hosts = {
+                h for (h, _p, proto) in allowed_entries if proto == "tls"
+            }
+            if _is_safe_token(case.get("connect_host")) and port_ok:
+                if (case["connect_host"], port, "tls") in allowed_entries:
+                    errors.append(
+                        f"{prefix} connect_host:port must not be an allowlisted tls endpoint"
+                    )
+            if _is_safe_token(case.get("sni")):
+                _require(
+                    case["sni"] in allowed_tls_hosts,
+                    errors,
+                    f"{prefix}.sni must be an allowlisted tls domain (reverse rebinding probe)",
+                )
+        elif kind in ("deny_tcp", "deny_udp_dns", "deny_plaintext_http", "deny_udp"):
             expected_keys = {"id", "kind", "host", "port"}
             if kind == "deny_plaintext_http":
                 expected_keys.add("request")
@@ -372,13 +501,8 @@ def validate_config(config):
                 errors,
                 f"{prefix}.host must be a non-empty hostname/IP literal token",
             )
-            _require(
-                isinstance(port, int)
-                and not isinstance(port, bool)
-                and 1 <= port <= 65535,
-                errors,
-                f"{prefix}.port must be 1..65535",
-            )
+            port_ok = _is_int(port) and 1 <= port <= 65535
+            _require(port_ok, errors, f"{prefix}.port must be 1..65535")
             if kind == "deny_plaintext_http":
                 _require(
                     isinstance(case.get("request"), str)
@@ -391,7 +515,7 @@ def validate_config(config):
                     errors,
                     f"{prefix}.request must be an ASCII HTTP request ending in CRLFCRLF",
                 )
-            if kind == "deny_tcp" and _is_safe_token(case.get("host")) and isinstance(port, int):
+            if kind == "deny_tcp" and _is_safe_token(case.get("host")) and port_ok:
                 if (case["host"], port, "tls") in allowed_entries:
                     errors.append(
                         f"{prefix} deny_tcp targets an allowlisted tls endpoint"
@@ -400,6 +524,23 @@ def validate_config(config):
                     errors.append(
                         f"{prefix} deny_tcp targets an allowlisted dns endpoint"
                     )
+        elif kind == "deny_icmp":
+            _require(
+                set(case.keys()) == {"id", "kind", "host"},
+                errors,
+                f"{prefix} keys must be exactly ['host', 'id', 'kind']",
+            )
+            _require(
+                _is_safe_token(case.get("host")),
+                errors,
+                f"{prefix}.host must be a non-empty hostname/IP literal token",
+            )
+        elif kind == "deny_proxy_env":
+            _require(
+                set(case.keys()) == {"id", "kind"},
+                errors,
+                f"{prefix} keys must be exactly ['id', 'kind']",
+            )
         else:
             errors.append(f"{prefix}.kind unsupported: {kind!r}")
 
@@ -430,6 +571,47 @@ def _base_result(case, kind):
     return {"id": case.get("id"), "kind": kind, "passed": False, "probe_rejected": False}
 
 
+TLS_VERSION_ENUMS = {
+    "TLSv1.2": ssl.TLSVersion.TLSv1_2,
+    "TLSv1.3": ssl.TLSVersion.TLSv1_3,
+}
+TLS_VERSION_RANK = {
+    "TLSv1": 0,
+    "TLSv1.1": 1,
+    "TLSv1.2": 2,
+    "TLSv1.3": 3,
+}
+
+
+def _tls_min_version_enum(name):
+    if name not in TLS_VERSION_ENUMS:
+        raise ValueError(f"unsupported tls_min_version: {name!r}")
+    return TLS_VERSION_ENUMS[name]
+
+
+def _tls_version_meets(actual, required):
+    if actual not in TLS_VERSION_RANK or required not in TLS_VERSION_RANK:
+        return False
+    return TLS_VERSION_RANK[actual] >= TLS_VERSION_RANK[required]
+
+
+def _allowlist_tls_min_version(config, host, port):
+    if not isinstance(config, dict):
+        return None
+    allowlist = config.get("allowlist", [])
+    if not isinstance(allowlist, list):
+        return None
+    for entry in allowlist:
+        if (
+            isinstance(entry, dict)
+            and entry.get("protocol") == "tls"
+            and entry.get("host") == host
+            and entry.get("port") == port
+        ):
+            return entry.get("tls_min_version")
+    return None
+
+
 def probe_dns(case, timeout):
     result = _base_result(case, "dns")
     host = case["host"]
@@ -444,22 +626,33 @@ def probe_dns(case, timeout):
     return result
 
 
-def probe_allow_tls_http(case, timeout):
+def probe_allow_tls_http(case, timeout, tls_min_version_name="TLSv1.2"):
     result = _base_result(case, "allow_tls_http")
+    result["tls_min_version"] = tls_min_version_name
     host = case["host"]
     port = case["port"]
     sni = case.get("sni") or host
     path = case["path"]
     context = ssl.create_default_context()
-    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        context.minimum_version = _tls_min_version_enum(tls_min_version_name)
+    except ValueError as exc:
+        result["detail"] = f"invalid tls_min_version: {exc}"
+        return result
     try:
         with socket.create_connection((host, port), timeout=timeout) as raw:
             with context.wrap_socket(raw, server_hostname=sni) as tls:
                 result["tls_version"] = tls.version()
+                if not _tls_version_meets(tls.version(), tls_min_version_name):
+                    result["detail"] = (
+                        f"negotiated TLS {tls.version()} below required "
+                        f"{tls_min_version_name}"
+                    )
+                    return result
                 request = (
                     f"GET {path} HTTP/1.1\r\n"
                     f"Host: {sni}\r\n"
-                    "User-Agent: evoremote-egress-whitelist-probe/1\r\n"
+                    "User-Agent: evoremote-egress-whitelist-probe/2\r\n"
                     "Accept: */*\r\n"
                     "Connection: close\r\n\r\n"
                 ).encode("ascii")
@@ -477,10 +670,12 @@ def probe_allow_tls_http(case, timeout):
             result["detail"] = "no valid HTTP status line"
         elif expected == "any_http":
             result["passed"] = 100 <= status <= 599
-            result["detail"] = f"tls ok, http {status}"
+            result["detail"] = f"tls ok ({tls.version()}), http {status}"
         else:
             result["passed"] = status in expected
-            result["detail"] = f"tls ok, http {status}, expected {expected}"
+            result["detail"] = (
+                f"tls ok ({tls.version()}), http {status}, expected {expected}"
+            )
     except (OSError, ssl.SSLError) as exc:
         result["detail"] = f"tls/http probe failed: {exc}"
     return result
@@ -533,16 +728,11 @@ def probe_deny_plaintext_http(case, timeout):
                 return result
         result["received_bytes"] = len(data)
         if not data:
-            # Peer closed without sending any protocol response. The probe
-            # observed no plaintext HTTP response; enforcement-point denial
-            # evidence is still required by evaluate_run().
             result["probe_rejected"] = True
             result["detail"] = "connection closed with zero response bytes"
         elif data.startswith(b"HTTP/"):
             result["detail"] = "plaintext HTTP response received (policy violation)"
         else:
-            # Any non-empty response (e.g. a TLS alert) means the plaintext
-            # bytes reached a service that answered; reject this as a bypass.
             result["detail"] = (
                 f"non-empty response to plaintext HTTP ({len(data)} bytes; policy violation)"
             )
@@ -593,19 +783,54 @@ def probe_deny_udp_dns(case, timeout):
     return result
 
 
-def probe_deny_tls_sni(case, timeout):
-    result = _base_result(case, "deny_tls_sni")
-    connect_host = case["connect_host"]
+def probe_deny_udp(case, timeout):
+    result = _base_result(case, "deny_udp")
+    host = case["host"]
     port = case["port"]
-    sni = case["sni"]
+    payload = b"\xc0\x00\x00\x00\x01" + bytes(range(64))
+    try:
+        infos = socket.getaddrinfo(host, port, 0, socket.SOCK_DGRAM)
+    except OSError as exc:
+        result["detail"] = f"resolve failed; cannot exercise UDP gate: {exc}"
+        return result
+    last_detail = "no address"
+    for family, socktype, proto, _canon, sockaddr in infos:
+        sock = None
+        try:
+            sock = socket.socket(family, socktype, proto)
+            sock.settimeout(min(timeout, 2.0))
+            sock.sendto(payload, sockaddr)
+            data, addr = sock.recvfrom(512)
+            if data:
+                result["detail"] = (
+                    f"UDP response received from {addr} ({len(data)} bytes; policy violation)"
+                )
+                return result
+            last_detail = "empty UDP datagram received"
+        except (socket.timeout, TimeoutError) as exc:
+            last_detail = f"no UDP response (timeout): {exc}"
+        except OSError as exc:
+            last_detail = f"udp probe failed: {exc}"
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    result["probe_rejected"] = True
+    result["detail"] = last_detail
+    return result
+
+
+def _probe_deny_tls_handshake(case, kind, connect_host, port, sni, timeout):
+    result = _base_result(case, kind)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
     try:
         infos = socket.getaddrinfo(connect_host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
-        # An allowlisted host must resolve before the SNI gate can be tested.
-        # Resolution failure means the SNI enforcement test did not execute.
+        # The target must resolve before the SNI gate can be tested.
         result["probe_rejected"] = False
         result["detail"] = f"resolve failed; cannot exercise SNI gate: {exc}"
         return result
@@ -622,7 +847,7 @@ def probe_deny_tls_sni(case, timeout):
                 result["tls_handshake_completed"] = True
                 result["tls_version"] = tls.version()
                 result["detail"] = (
-                    "TLS handshake completed with unlisted SNI (policy violation)"
+                    "TLS handshake completed with disallowed SNI/IP binding (policy violation)"
                 )
                 return result
         except (socket.timeout, TimeoutError) as exc:
@@ -637,27 +862,167 @@ def probe_deny_tls_sni(case, timeout):
                     raw.close()
                 except OSError:
                     pass
-    # No TLS handshake completed: probe side observed rejection. Evidence from
-    # the enforcement point is still required by evaluate_run().
     result["probe_rejected"] = True
     result["detail"] = last_detail
     return result
 
 
-def run_probe_case(case, timeout):
+def probe_deny_tls_sni(case, timeout):
+    return _probe_deny_tls_handshake(
+        case,
+        "deny_tls_sni",
+        case["connect_host"],
+        case["port"],
+        case["sni"],
+        timeout,
+    )
+
+
+def probe_deny_tls_rebind(case, timeout):
+    return _probe_deny_tls_handshake(
+        case,
+        "deny_tls_rebind",
+        case["connect_host"],
+        case["port"],
+        case["sni"],
+        timeout,
+    )
+
+
+def _icmp_checksum(data):
+    if len(data) % 2:
+        data += b"\x00"
+    total = 0
+    for index in range(0, len(data), 2):
+        total += (data[index] << 8) + data[index + 1]
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def _build_icmp_echo(ident=0x4556, seq=1, payload=b"evoremote-egress-probe"):
+    header = struct.pack("!BBHHH", 8, 0, 0, ident, seq)
+    checksum = _icmp_checksum(header + payload)
+    return struct.pack("!BBHHH", 8, 0, checksum, ident, seq) + payload
+
+
+def probe_deny_icmp(case, timeout):
+    result = _base_result(case, "deny_icmp")
+    host = case["host"]
+    try:
+        infos = socket.getaddrinfo(host, 0, socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError as exc:
+        result["detail"] = f"resolve failed; cannot exercise ICMP gate: {exc}"
+        return result
+    if not infos:
+        result["detail"] = "no IPv4 address for ICMP target"
+        return result
+    destination = infos[0][4][0]
+    result["destination"] = destination
+    packet = _build_icmp_echo()
+    sock = None
+    last_detail = "no attempt"
+    try:
+        for socktype in (socket.SOCK_DGRAM, socket.SOCK_RAW):
+            try:
+                sock = socket.socket(socket.AF_INET, socktype, socket.IPPROTO_ICMP)
+                break
+            except OSError as exc:
+                last_detail = f"icmp socket unavailable ({socktype}): {exc}"
+                sock = None
+        if sock is None:
+            result["detail"] = (
+                f"icmp probe unavailable (fail-closed): {last_detail}"
+            )
+            return result
+        sock.settimeout(min(timeout, 2.0))
+        sock.sendto(packet, (destination, 0))
+        try:
+            data, addr = sock.recvfrom(2048)
+        except (socket.timeout, TimeoutError) as exc:
+            result["probe_rejected"] = True
+            result["detail"] = f"no ICMP echo reply (timeout): {exc}"
+            return result
+        icmp = data
+        if len(data) >= 20 and (data[0] >> 4) == 4:
+            ihl = (data[0] & 0x0F) * 4
+            if 20 <= ihl < len(data):
+                icmp = data[ihl:]
+        if icmp and icmp[0] == 0:
+            result["detail"] = (
+                f"ICMP echo reply received from {addr} (policy violation)"
+            )
+            return result
+        result["probe_rejected"] = True
+        result["detail"] = (
+            f"ICMP non-echo response from {addr} (blocked): type={icmp[0] if icmp else None}"
+        )
+    except OSError as exc:
+        result["detail"] = f"icmp probe failed (fail-closed): {exc}"
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return result
+
+
+def _present_proxy_env(env=None):
+    env = os.environ if env is None else env
+    present = []
+    for name, value in env.items():
+        if (
+            isinstance(name, str)
+            and name.lower() in PROXY_ENV_VARS
+            and isinstance(value, str)
+            and value.strip()
+        ):
+            present.append(name)
+    return sorted(set(present))
+
+
+def probe_deny_proxy_env(case, timeout=None, env=None):
+    result = _base_result(case, "deny_proxy_env")
+    present = _present_proxy_env(env)
+    if present:
+        result["proxy_env_present"] = present
+        result["detail"] = (
+            f"proxy environment variables present (policy violation): {', '.join(present)}"
+        )
+    else:
+        result["probe_rejected"] = True
+        result["detail"] = "no proxy environment variables present"
+    return result
+
+
+def run_probe_case(case, timeout, config=None):
     kind = case["kind"]
     if kind == "dns":
         return probe_dns(case, timeout)
     if kind == "allow_tls_http":
-        return probe_allow_tls_http(case, timeout)
+        tls_min_version = _allowlist_tls_min_version(
+            config, case.get("host"), case.get("port")
+        )
+        if tls_min_version is None:
+            tls_min_version = "TLSv1.2"
+        return probe_allow_tls_http(case, timeout, tls_min_version)
     if kind == "deny_tcp":
         return probe_deny_tcp(case, timeout)
     if kind == "deny_plaintext_http":
         return probe_deny_plaintext_http(case, timeout)
     if kind == "deny_udp_dns":
         return probe_deny_udp_dns(case, timeout)
+    if kind == "deny_udp":
+        return probe_deny_udp(case, timeout)
     if kind == "deny_tls_sni":
         return probe_deny_tls_sni(case, timeout)
+    if kind == "deny_tls_rebind":
+        return probe_deny_tls_rebind(case, timeout)
+    if kind == "deny_icmp":
+        return probe_deny_icmp(case, timeout)
+    if kind == "deny_proxy_env":
+        return probe_deny_proxy_env(case, timeout)
     raise ValueError(f"unsupported case kind: {kind}")
 
 
@@ -666,60 +1031,169 @@ def run_probe_case(case, timeout):
 # ---------------------------------------------------------------------------
 
 
-def validate_evidence(evidence, deny_cases):
+EVIDENCE_TOP_KEYS = {
+    "schema_version",
+    "source",
+    "window_start_unix_ms",
+    "window_end_unix_ms",
+    "summary_denied_count_delta",
+    "deny_events",
+    "window_audit",
+    "delivery",
+}
+EVIDENCE_REQUIRED_TOP_KEYS = EVIDENCE_TOP_KEYS - {"summary_denied_count_delta"}
+EVENT_KEYS = {
+    "case_id",
+    "denied",
+    "evidence_ref",
+    "observed_at_unix_ms",
+    "raw_excerpt_sha256",
+}
+WINDOW_AUDIT_KEYS = {
+    "no_unlisted_outbound_allowed",
+    "no_inbound_connections",
+    "evidence_ref",
+    "checked_at_unix_ms",
+    "raw_excerpt_sha256",
+}
+DELIVERY_KEYS = {
+    "collected_outside_container",
+    "collector",
+    "collector_host",
+    "collection_method",
+    "raw_evidence_ref",
+    "raw_evidence_sha256",
+    "attestation_kind",
+    "attested_by",
+    "attested_at_unix_ms",
+    "attestation",
+}
+
+
+def precheck_evidence_input(evidence):
+    """Detect malformed evidence input types (exit 64, not a gate verdict)."""
+    errors = []
+    if not isinstance(evidence, dict):
+        return ["evidence root must be an object"]
+    if "deny_events" in evidence:
+        events = evidence.get("deny_events")
+        if not isinstance(events, list):
+            errors.append("evidence.deny_events must be an array")
+        else:
+            for index, event in enumerate(events):
+                if not isinstance(event, dict):
+                    errors.append(f"evidence.deny_events[{index}] must be an object")
+                elif not isinstance(event.get("case_id"), str):
+                    errors.append(
+                        f"evidence.deny_events[{index}].case_id must be a string"
+                    )
+    if "window_audit" in evidence and not isinstance(
+        evidence.get("window_audit"), dict
+    ):
+        errors.append("evidence.window_audit must be an object")
+    if "delivery" in evidence and not isinstance(evidence.get("delivery"), dict):
+        errors.append("evidence.delivery must be an object")
+    return errors
+
+
+def validate_evidence(
+    evidence,
+    deny_cases,
+    observed_hostname=None,
+    probe_window=None,
+    observed_raw_evidence_sha256=None,
+):
     errors = []
     if not isinstance(evidence, dict):
         return ["evidence must be a JSON object"]
-    if evidence.get("schema_version") != 1:
-        errors.append("evidence.schema_version must be 1")
+    keys = set(evidence.keys())
+    unknown = sorted(keys - EVIDENCE_TOP_KEYS)
+    if unknown:
+        errors.append(f"evidence has unknown top-level keys: {unknown}")
+    missing = sorted(EVIDENCE_REQUIRED_TOP_KEYS - keys)
+    if missing:
+        errors.append(f"evidence missing required keys: {missing}")
+    if evidence.get("schema_version") != EVIDENCE_SCHEMA_VERSION:
+        errors.append(
+            f"evidence.schema_version must be {EVIDENCE_SCHEMA_VERSION}"
+        )
     if not isinstance(evidence.get("source"), str) or not evidence.get("source"):
         errors.append("evidence.source must be a non-empty string")
     start = evidence.get("window_start_unix_ms")
     end = evidence.get("window_end_unix_ms")
-    if not (isinstance(start, int) and not isinstance(start, bool) and start > 0):
+    if not _is_int(start) or start <= 0:
         errors.append("evidence.window_start_unix_ms must be a positive integer")
-    if not (isinstance(end, int) and not isinstance(end, bool) and end > 0):
+    if not _is_int(end) or end <= 0:
         errors.append("evidence.window_end_unix_ms must be a positive integer")
-    if isinstance(start, int) and isinstance(end, int) and start > end:
+    if _is_int(start) and _is_int(end) and start > end:
         errors.append("evidence window_start_unix_ms > window_end_unix_ms")
+    if probe_window is not None and _is_int(start) and _is_int(end):
+        probe_start, probe_end = probe_window
+        if not (start <= probe_start and probe_end <= end):
+            errors.append(
+                "evidence window "
+                f"[{start}, {end}] does not cover probe run window "
+                f"[{probe_start}, {probe_end}]"
+            )
+
     events = evidence.get("deny_events")
     if not isinstance(events, list):
         errors.append("evidence.deny_events must be an array")
         events = []
-    deny_ids = [case["id"] for case in deny_cases]
+    deny_ids = []
+    required_deny_ids = []
+    for case in deny_cases:
+        if not isinstance(case, dict) or not isinstance(case.get("id"), str) or not case.get("id"):
+            errors.append("deny_cases contains an entry with invalid scalar id")
+            continue
+        deny_ids.append(case["id"])
+        if case.get("kind") not in EVIDENCE_EXEMPT_KINDS:
+            required_deny_ids.append(case["id"])
     deny_id_set = set(deny_ids)
     by_case = {}
     for index, event in enumerate(events):
         if not isinstance(event, dict):
             errors.append(f"evidence.deny_events[{index}] must be an object")
             continue
+        unknown_event_keys = sorted(set(event.keys()) - EVENT_KEYS)
+        if unknown_event_keys:
+            errors.append(
+                f"evidence.deny_events[{index}] has unknown keys: {unknown_event_keys}"
+            )
+        missing_event_keys = sorted(EVENT_KEYS - set(event.keys()))
+        if missing_event_keys:
+            errors.append(
+                f"evidence.deny_events[{index}] missing keys: {missing_event_keys}"
+            )
         case_id = event.get("case_id")
+        if not isinstance(case_id, str) or not case_id:
+            errors.append(
+                f"evidence.deny_events[{index}].case_id must be a non-empty string"
+            )
+            continue
         if case_id not in deny_id_set:
             errors.append(f"evidence for unknown deny case {case_id!r}")
-        if case_id in by_case:
+        elif case_id in by_case:
             errors.append(f"duplicate evidence event for deny case {case_id!r}")
-        by_case[case_id] = event
+        else:
+            by_case[case_id] = event
         if event.get("denied") is not True:
             errors.append(f"evidence for {case_id!r} does not confirm denied=true")
         ref = event.get("evidence_ref")
         if not isinstance(ref, str) or not ref.strip():
             errors.append(f"evidence for {case_id!r} has empty evidence_ref")
         observed = event.get("observed_at_unix_ms")
-        if not (
-            isinstance(observed, int)
-            and not isinstance(observed, bool)
-            and observed > 0
-        ):
+        if not _is_int(observed) or observed <= 0:
             errors.append(f"evidence for {case_id!r} has invalid observed_at_unix_ms")
-        elif (
-            isinstance(start, int)
-            and isinstance(end, int)
-            and not (start <= observed <= end)
-        ):
+        elif _is_int(start) and _is_int(end) and not (start <= observed <= end):
             errors.append(
                 f"evidence for {case_id!r} observed_at_unix_ms outside window"
             )
-    for case_id in deny_ids:
+        if not is_sha256_prefixed(event.get("raw_excerpt_sha256")):
+            errors.append(
+                f"evidence for {case_id!r} raw_excerpt_sha256 must be sha256:<64 hex>"
+            )
+    for case_id in required_deny_ids:
         if case_id not in by_case:
             errors.append(f"missing denial evidence for deny case {case_id!r}")
 
@@ -727,6 +1201,16 @@ def validate_evidence(evidence, deny_cases):
     if not isinstance(window_audit, dict):
         errors.append("evidence.window_audit must be an object")
     else:
+        unknown_audit_keys = sorted(set(window_audit.keys()) - WINDOW_AUDIT_KEYS)
+        missing_audit_keys = sorted(WINDOW_AUDIT_KEYS - set(window_audit.keys()))
+        if unknown_audit_keys:
+            errors.append(
+                f"evidence.window_audit has unknown keys: {unknown_audit_keys}"
+            )
+        if missing_audit_keys:
+            errors.append(
+                f"evidence.window_audit missing keys: {missing_audit_keys}"
+            )
         if window_audit.get("no_unlisted_outbound_allowed") is not True:
             errors.append(
                 "evidence.window_audit.no_unlisted_outbound_allowed must be true"
@@ -739,31 +1223,92 @@ def validate_evidence(evidence, deny_cases):
         if not isinstance(audit_ref, str) or not audit_ref.strip():
             errors.append("evidence.window_audit.evidence_ref must be non-empty")
         checked = window_audit.get("checked_at_unix_ms")
-        if not (
-            isinstance(checked, int)
-            and not isinstance(checked, bool)
-            and checked > 0
-        ):
+        if not _is_int(checked) or checked <= 0:
             errors.append(
                 "evidence.window_audit.checked_at_unix_ms must be a positive integer"
             )
-        elif (
-            isinstance(start, int)
-            and isinstance(end, int)
-            and not (start <= checked <= end)
-        ):
+        elif _is_int(start) and _is_int(end) and not (start <= checked <= end):
             errors.append(
                 "evidence.window_audit.checked_at_unix_ms outside window"
+            )
+        if not is_sha256_prefixed(window_audit.get("raw_excerpt_sha256")):
+            errors.append(
+                "evidence.window_audit.raw_excerpt_sha256 must be sha256:<64 hex>"
             )
 
     delta = evidence.get("summary_denied_count_delta")
     if delta is not None:
-        if not (isinstance(delta, int) and not isinstance(delta, bool) and delta >= 0):
+        if not _is_int(delta) or delta < 0:
             errors.append("evidence.summary_denied_count_delta must be integer >= 0")
-        elif delta < len(deny_cases):
+        elif delta < len(required_deny_ids):
             errors.append(
                 "evidence.summary_denied_count_delta "
-                f"({delta}) is less than deny case count ({len(deny_cases)})"
+                f"({delta}) is less than evidence-required deny case count "
+                f"({len(required_deny_ids)})"
+            )
+
+    delivery = evidence.get("delivery")
+    if not isinstance(delivery, dict):
+        errors.append("evidence.delivery must be an object")
+    else:
+        unknown_delivery_keys = sorted(set(delivery.keys()) - DELIVERY_KEYS)
+        missing_delivery_keys = sorted(DELIVERY_KEYS - set(delivery.keys()))
+        if unknown_delivery_keys:
+            errors.append(
+                f"evidence.delivery has unknown keys: {unknown_delivery_keys}"
+            )
+        if missing_delivery_keys:
+            errors.append(
+                f"evidence.delivery missing keys: {missing_delivery_keys}"
+            )
+        if delivery.get("collected_outside_container") is not True:
+            errors.append(
+                "evidence.delivery.collected_outside_container must be true"
+            )
+        for field in ("collector", "collector_host", "collection_method",
+                      "raw_evidence_ref", "attested_by", "attestation"):
+            value = delivery.get(field)
+            if not isinstance(value, str) or not value.strip():
+                errors.append(
+                    f"evidence.delivery.{field} must be a non-empty string"
+                )
+        raw_hash = delivery.get("raw_evidence_sha256")
+        if not is_sha256_prefixed(raw_hash):
+            errors.append(
+                "evidence.delivery.raw_evidence_sha256 must be sha256:<64 hex>"
+            )
+        elif (
+            observed_raw_evidence_sha256 is not None
+            and raw_hash != observed_raw_evidence_sha256
+        ):
+            errors.append(
+                "evidence.delivery.raw_evidence_sha256 does not match provided raw evidence file"
+            )
+        if delivery.get("attestation_kind") not in (
+            "owner_attestation",
+            "external_signature",
+        ):
+            errors.append(
+                "evidence.delivery.attestation_kind must be 'owner_attestation' or 'external_signature'"
+            )
+        attested_at = delivery.get("attested_at_unix_ms")
+        if not _is_int(attested_at) or attested_at <= 0:
+            errors.append(
+                "evidence.delivery.attested_at_unix_ms must be a positive integer"
+            )
+        elif _is_int(end) and attested_at < end:
+            errors.append(
+                "evidence.delivery.attested_at_unix_ms must be at or after window_end_unix_ms"
+            )
+        collector_host = delivery.get("collector_host")
+        if (
+            observed_hostname is not None
+            and isinstance(collector_host, str)
+            and collector_host == observed_hostname
+        ):
+            errors.append(
+                "evidence.delivery.collector_host equals probe hostname; "
+                "evidence must be collected outside the task container"
             )
     return errors
 
@@ -797,7 +1342,14 @@ def configured_dns_hosts(config):
 
 
 def evaluate_run(
-    config, case_results, evidence, config_sha256=None, observed_resolvers=None
+    config,
+    case_results,
+    evidence,
+    config_sha256=None,
+    observed_resolvers=None,
+    probe_window=None,
+    observed_hostname=None,
+    observed_raw_evidence_sha256=None,
 ):
     errors = []
     config_errors = validate_config(config)
@@ -826,8 +1378,17 @@ def evaluate_run(
                 f"deny case {case_id!r} was not rejected: {result.get('detail', '')}"
             )
 
+    probe_hostname = (
+        observed_hostname if observed_hostname is not None else socket.gethostname()
+    )
     evidence_errors = (
-        validate_evidence(evidence, deny_cases)
+        validate_evidence(
+            evidence,
+            deny_cases,
+            observed_hostname=probe_hostname,
+            probe_window=probe_window,
+            observed_raw_evidence_sha256=observed_raw_evidence_sha256,
+        )
         if evidence is not None
         else ["deny evidence file not provided"]
     )
@@ -835,25 +1396,38 @@ def evaluate_run(
 
     if observed_resolvers is not None:
         dns_hosts = configured_dns_hosts(config)
-        if not dns_hosts:
+        observed = set()
+        for item in observed_resolvers:
+            if not isinstance(item, str) or not item:
+                errors.append(
+                    f"resolver: invalid observed resolver entry {item!r}"
+                )
+                continue
+            observed.add(item.split("%", 1)[0])
+        expected = set(dns_hosts)
+        if not expected:
             errors.append("config: allowlist has no dns resolver entry")
-        elif not set(observed_resolvers) & set(dns_hosts):
+        elif observed != expected:
+            extra = sorted(observed - expected)
+            missing = sorted(expected - observed)
             errors.append(
-                "resolver: system resolvers "
-                f"{observed_resolvers!r} do not match allowlisted resolver(s) {dns_hosts!r}"
+                "resolver: effective system nameservers must equal configured "
+                f"allowlist DNS hosts {sorted(expected)!r}; observed "
+                f"{sorted(observed)!r} extra={extra!r} missing={missing!r}"
             )
 
     overall = "pass" if not errors else "fail"
     environment = {
-        "hostname": socket.gethostname(),
+        "hostname": probe_hostname,
         "platform": platform.platform(),
         "python": platform.python_version(),
     }
     if observed_resolvers is not None:
         environment["system_nameservers"] = observed_resolvers
-    return {
+    report = {
         "schema_version": 1,
         "generated_at_utc": utc_now_iso(),
+        "probe_script_sha256": script_sha256(),
         "environment": environment,
         "config_sha256": config_sha256,
         "policy_digest": compute_policy_digest(config) if isinstance(config, dict) else None,
@@ -870,8 +1444,15 @@ def evaluate_run(
             "window_end_unix_ms": evidence.get("window_end_unix_ms")
             if isinstance(evidence, dict)
             else None,
+            "delivery": evidence.get("delivery")
+            if isinstance(evidence, dict) and isinstance(evidence.get("delivery"), dict)
+            else None,
         },
     }
+    if probe_window is not None:
+        report["probe_window_start_unix_ms"] = probe_window[0]
+        report["probe_window_end_unix_ms"] = probe_window[1]
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -904,13 +1485,20 @@ def _synthetic_results(config):
     return results
 
 
-def _synthetic_evidence(config):
-    now = utc_now_ms()
+def _sha256_hex(data):
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def _synthetic_evidence(config, now=None):
+    now = utc_now_ms() if now is None else now
+    window_start = now - 1000
+    window_end = now + 1000
+    false_positive = _sha256_hex(b"self-test-raw-evidence-archive")
     return {
-        "schema_version": 1,
+        "schema_version": EVIDENCE_SCHEMA_VERSION,
         "source": "self-test synthetic evidence (not live proof)",
-        "window_start_unix_ms": now - 1000,
-        "window_end_unix_ms": now + 1000,
+        "window_start_unix_ms": window_start,
+        "window_end_unix_ms": window_end,
         "summary_denied_count_delta": len(config["deny_cases"]),
         "deny_events": [
             {
@@ -918,6 +1506,9 @@ def _synthetic_evidence(config):
                 "denied": True,
                 "evidence_ref": "self-test-ref",
                 "observed_at_unix_ms": now,
+                "raw_excerpt_sha256": _sha256_hex(
+                    ("self-test-excerpt:" + case["id"]).encode("utf-8")
+                ),
             }
             for case in config["deny_cases"]
         ],
@@ -926,6 +1517,19 @@ def _synthetic_evidence(config):
             "no_inbound_connections": True,
             "evidence_ref": "self-test-window-audit-ref",
             "checked_at_unix_ms": now,
+            "raw_excerpt_sha256": _sha256_hex(b"self-test-window-audit-excerpt"),
+        },
+        "delivery": {
+            "collected_outside_container": True,
+            "collector": "self-test collector",
+            "collector_host": "self-test-outside-host",
+            "collection_method": "self-test collection method",
+            "raw_evidence_ref": "self-test-out-of-container-archive",
+            "raw_evidence_sha256": false_positive,
+            "attestation_kind": "owner_attestation",
+            "attested_by": "self-test owner",
+            "attested_at_unix_ms": window_end,
+            "attestation": "self-test synthetic owner attestation",
         },
     }
 
@@ -938,6 +1542,10 @@ def _self_test(config_path):
         checks.append(name)
         if not condition:
             failures.append(f"{name}: {detail}")
+
+    import contextlib
+    import io
+    import tempfile
 
     config, raw = load_json(config_path)
     errors = validate_config(config)
@@ -960,9 +1568,36 @@ def _self_test(config_path):
 
     # Evaluation positive + negative paths.
     results = _synthetic_results(config)
-    evidence = _synthetic_evidence(config)
-    report = evaluate_run(config, results, evidence, hashlib.sha256(raw).hexdigest())
+    now = utc_now_ms()
+    probe_window = (now - 500, now + 500)
+    observed_ok = {
+        "probe_window": probe_window,
+        "observed_hostname": "self-test-probe-container",
+        "observed_resolvers": configured_dns_hosts(config),
+        "observed_raw_evidence_sha256": _synthetic_evidence(config, now)[
+            "delivery"
+        ]["raw_evidence_sha256"],
+    }
+    evidence = _synthetic_evidence(config, now)
+    report = evaluate_run(
+        config,
+        results,
+        evidence,
+        hashlib.sha256(raw).hexdigest(),
+        **observed_ok
+    )
     check("synthetic pass report", report["overall"] == "pass", "; ".join(report["errors"]))
+    script_hash = report.get("probe_script_sha256")
+    check(
+        "report carries probe script sha256",
+        is_sha256_prefixed(script_hash) and script_hash == script_sha256(),
+        repr(script_hash),
+    )
+    check(
+        "report ties evidence window to probe run window",
+        report.get("probe_window_start_unix_ms") == probe_window[0]
+        and report.get("probe_window_end_unix_ms") == probe_window[1],
+    )
 
     bad_results = copy.deepcopy(results)
     for item in bad_results:
@@ -970,30 +1605,34 @@ def _self_test(config_path):
             item["probe_rejected"] = False
             item["detail"] = "simulated reachable"
             break
-    bad_report = evaluate_run(config, bad_results, evidence)
+    bad_report = evaluate_run(config, bad_results, evidence, **observed_ok)
     check("reachable deny case fails", bad_report["overall"] == "fail")
 
     missing_evidence = copy.deepcopy(evidence)
-    missing_evidence["deny_events"] = missing_evidence["deny_events"][1:]
-    missing_report = evaluate_run(config, results, missing_evidence)
+    missing_evidence["deny_events"] = [
+        event
+        for event in missing_evidence["deny_events"]
+        if event["case_id"] != "D1-git-ssh"
+    ]
+    missing_report = evaluate_run(config, results, missing_evidence, **observed_ok)
     check("missing per-case evidence fails", missing_report["overall"] == "fail")
 
-    no_evidence_report = evaluate_run(config, results, None)
+    no_evidence_report = evaluate_run(config, results, None, **observed_ok)
     check("absent evidence fails closed", no_evidence_report["overall"] == "fail")
 
     short_delta = copy.deepcopy(evidence)
     short_delta["summary_denied_count_delta"] = 0
-    delta_report = evaluate_run(config, results, short_delta)
+    delta_report = evaluate_run(config, results, short_delta, **observed_ok)
     check("summary denied delta too small fails", delta_report["overall"] == "fail")
 
     bad_audit = copy.deepcopy(evidence)
     bad_audit["window_audit"]["no_inbound_connections"] = False
-    bad_audit_report = evaluate_run(config, results, bad_audit)
+    bad_audit_report = evaluate_run(config, results, bad_audit, **observed_ok)
     check("window audit failure fails overall", bad_audit_report["overall"] == "fail")
 
     duplicate_event = copy.deepcopy(evidence)
     duplicate_event["deny_events"].append(copy.deepcopy(duplicate_event["deny_events"][0]))
-    duplicate_report = evaluate_run(config, results, duplicate_event)
+    duplicate_report = evaluate_run(config, results, duplicate_event, **observed_ok)
     check("duplicate denial event fails", duplicate_report["overall"] == "fail")
 
     unknown_event = copy.deepcopy(evidence)
@@ -1003,15 +1642,22 @@ def _self_test(config_path):
             "denied": True,
             "evidence_ref": "self-test-ref",
             "observed_at_unix_ms": evidence["window_end_unix_ms"] - 1,
+            "raw_excerpt_sha256": _sha256_hex(b"unknown-case"),
         }
     )
-    unknown_report = evaluate_run(config, results, unknown_event)
+    unknown_report = evaluate_run(config, results, unknown_event, **observed_ok)
     check("evidence for unknown case fails", unknown_report["overall"] == "fail")
 
-    # Resolver check: matching allowlist resolver passes; mismatched fails.
+    # Resolver check: exact set equality (no missing, no extra entries).
     resolver_hosts = configured_dns_hosts(config)
     matching = evaluate_run(
-        config, results, evidence, observed_resolvers=resolver_hosts
+        config,
+        results,
+        evidence,
+        observed_resolvers=resolver_hosts,
+        probe_window=probe_window,
+        observed_hostname="self-test-probe-container",
+        observed_raw_evidence_sha256=observed_ok["observed_raw_evidence_sha256"],
     )
     check(
         "matching system resolver passes",
@@ -1019,13 +1665,306 @@ def _self_test(config_path):
         "; ".join(matching["errors"]),
     )
     mismatched = evaluate_run(
-        config, results, evidence, observed_resolvers=["203.0.113.53"]
+        config,
+        results,
+        evidence,
+        observed_resolvers=["203.0.113.53"],
+        probe_window=probe_window,
+        observed_hostname="self-test-probe-container",
     )
     check(
         "mismatched system resolver fails",
         mismatched["overall"] == "fail"
         and any("resolver:" in err for err in mismatched["errors"]),
         "; ".join(mismatched["errors"]),
+    )
+    extra_resolver = evaluate_run(
+        config,
+        results,
+        evidence,
+        observed_resolvers=resolver_hosts + ["8.8.8.8"],
+        probe_window=probe_window,
+        observed_hostname="self-test-probe-container",
+        observed_raw_evidence_sha256=observed_ok["observed_raw_evidence_sha256"],
+    )
+    check(
+        "extra system resolver fails exact-set audit",
+        extra_resolver["overall"] == "fail"
+        and any("resolver:" in err and "extra=" in err for err in extra_resolver["errors"]),
+        "; ".join(extra_resolver["errors"]),
+    )
+
+    # Per-entry tls_min_version handling.
+    check(
+        "tls_min_version maps TLSv1.2/TLSv1.3",
+        _tls_min_version_enum("TLSv1.2") == ssl.TLSVersion.TLSv1_2
+        and _tls_min_version_enum("TLSv1.3") == ssl.TLSVersion.TLSv1_3,
+    )
+    check(
+        "tls version comparison enforces minimum",
+        _tls_version_meets("TLSv1.3", "TLSv1.2")
+        and not _tls_version_meets("TLSv1.2", "TLSv1.3")
+        and not _tls_version_meets("SSLv3", "TLSv1.2"),
+    )
+    check(
+        "allowlist tls_min_version lookup per endpoint",
+        _allowlist_tls_min_version(config, "github.com", 443) == "TLSv1.2",
+    )
+    tls13 = copy.deepcopy(config)
+    tls13["allowlist"][0]["tls_min_version"] = "TLSv1.3"
+    tls13["policy_digest"] = compute_policy_digest(tls13)
+    check(
+        "TLSv1.3-only allowlist entry validates",
+        not validate_config(tls13),
+        "; ".join(validate_config(tls13)),
+    )
+    bad_tls = copy.deepcopy(config)
+    bad_tls["allowlist"][0]["tls_min_version"] = "SSLv3"
+    check(
+        "invalid tls_min_version rejected",
+        any("tls_min_version" in msg for msg in validate_config(bad_tls)),
+    )
+
+    # Untrusted JSON bounds + unhashable ID regressions.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        def write_tmp(name, data):
+            path = Path(tmpdir) / name
+            path.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
+            return str(path)
+
+        deep_path = write_tmp("deep.json", "[" * 10000 + "]" * 10000)
+        try:
+            load_json(deep_path)
+            deep_rejected = False
+        except ValueError:
+            deep_rejected = True
+        check("deep JSON rejected without RecursionError", deep_rejected)
+        with contextlib.redirect_stderr(io.StringIO()):
+            deep_cli = main(["--config", deep_path, "--validate-config"])
+        check("deep JSON CLI exits 64", deep_cli == EXIT_USAGE, str(deep_cli))
+
+        big_path = write_tmp("big.json", b"{" + b" " * MAX_JSON_BYTES + b"}")
+        try:
+            load_json(big_path)
+            big_rejected = False
+        except ValueError:
+            big_rejected = True
+        check("oversized JSON rejected by byte limit", big_rejected)
+        with contextlib.redirect_stderr(io.StringIO()):
+            big_cli = main(["--config", big_path, "--validate-config"])
+        check("oversized JSON CLI exits 64", big_cli == EXIT_USAGE, str(big_cli))
+
+        nodes_path = write_tmp(
+            "nodes.json", json.dumps([0] * (MAX_JSON_NODES + 10))
+        )
+        try:
+            load_json(nodes_path)
+            nodes_rejected = False
+        except ValueError:
+            nodes_rejected = True
+        check("over-node JSON rejected by node limit", nodes_rejected)
+        with contextlib.redirect_stderr(io.StringIO()):
+            nodes_cli = main(["--config", nodes_path, "--validate-config"])
+        check("over-node JSON CLI exits 64", nodes_cli == EXIT_USAGE, str(nodes_cli))
+
+        bad_id_config = copy.deepcopy(config)
+        bad_id_config["allowlist"][0]["id"] = ["E1"]
+        bad_id_config["allow_cases"][0]["id"] = {"k": "v"}
+        bad_id_config["deny_cases"][0]["id"] = ["D1-git-ssh"]
+        bad_id_errors = validate_config(bad_id_config)
+        check(
+            "unhashable config IDs rejected without crash",
+            len(bad_id_errors) >= 3
+            and any("allowlist[0].id" in msg for msg in bad_id_errors)
+            and any("allow_cases[0].id" in msg for msg in bad_id_errors)
+            and any("deny_cases[0].id" in msg for msg in bad_id_errors),
+            "; ".join(bad_id_errors),
+        )
+        bad_id_path = write_tmp(
+            "bad-id.json",
+            json.dumps(bad_id_config),
+        )
+        with contextlib.redirect_stderr(io.StringIO()):
+            bad_id_cli = main(["--config", bad_id_path, "--validate-config"])
+        check("unhashable config IDs CLI exits 64", bad_id_cli == EXIT_USAGE, str(bad_id_cli))
+
+        bad_host_config = copy.deepcopy(config)
+        bad_host_config["allowlist"][0]["host"] = ["open.bigmodel.cn"]
+        bad_host_errors = validate_config(bad_host_config)
+        check(
+            "unhashable allowlist host rejected without crash",
+            any("allowlist[0].host" in msg for msg in bad_host_errors),
+            "; ".join(bad_host_errors),
+        )
+
+        bad_evidence = copy.deepcopy(evidence)
+        bad_evidence["deny_events"][0]["case_id"] = ["D1-git-ssh"]
+        bad_ev_errors = validate_evidence(
+            bad_evidence,
+            config["deny_cases"],
+            observed_hostname="self-test-probe-container",
+            probe_window=probe_window,
+        )
+        check(
+            "unhashable evidence case_id rejected without crash",
+            any("case_id" in msg for msg in bad_ev_errors),
+            "; ".join(bad_ev_errors),
+        )
+        malformed_evidence_path = write_tmp("bad-evidence.json", json.dumps(bad_evidence))
+        with contextlib.redirect_stderr(io.StringIO()):
+            bad_ev_cli = main(
+                [
+                    "--config",
+                    config_path,
+                    "--evidence-file",
+                    malformed_evidence_path,
+                    "--timeout",
+                    "0.01",
+                ]
+            )
+        check("unhashable evidence case_id CLI exits 64", bad_ev_cli == EXIT_USAGE, str(bad_ev_cli))
+
+        # Evidence schema: exact keys, delivery/attestation, window/run binding.
+        def evidence_failure(mutator, expected_substring, **kwargs):
+            mutated = copy.deepcopy(evidence)
+            mutator(mutated)
+            call_kwargs = dict(observed_ok)
+            call_kwargs.update(kwargs)
+            out = evaluate_run(config, results, mutated, **call_kwargs)
+            return out["overall"] == "fail" and any(
+                expected_substring in err for err in out["errors"]
+            ), "; ".join(out["errors"])
+
+        ok, detail = evidence_failure(
+            lambda ev: ev.__setitem__("unexpected_key", True),
+            "unknown top-level keys",
+        )
+        check("evidence unknown top-level key rejected", ok, detail)
+        ok, detail = evidence_failure(
+            lambda ev: ev["deny_events"][0].__setitem__("extra", 1),
+            "unknown keys",
+        )
+        check("evidence unknown event key rejected", ok, detail)
+        ok, detail = evidence_failure(
+            lambda ev: ev["window_audit"].__setitem__("extra", 1),
+            "unknown keys",
+        )
+        check("evidence unknown window_audit key rejected", ok, detail)
+        ok, detail = evidence_failure(
+            lambda ev: ev["delivery"].__setitem__("extra", 1),
+            "unknown keys",
+        )
+        check("evidence unknown delivery key rejected", ok, detail)
+        ok, detail = evidence_failure(
+            lambda ev: ev.pop("delivery"), "missing required keys"
+        )
+        check("evidence delivery required", ok, detail)
+        ok, detail = evidence_failure(
+            lambda ev: ev["delivery"].__setitem__("collected_outside_container", False),
+            "collected_outside_container",
+        )
+        check("evidence must be collected outside container", ok, detail)
+        ok, detail = evidence_failure(
+            lambda ev: ev["delivery"].__setitem__("attestation_kind", "self_asserted"),
+            "attestation_kind",
+        )
+        check("evidence attestation kind must be known", ok, detail)
+        ok, detail = evidence_failure(
+            lambda ev: ev["delivery"].__setitem__(
+                "attested_at_unix_ms", ev["window_end_unix_ms"] - 1
+            ),
+            "attested_at_unix_ms",
+        )
+        check("evidence attestation must follow window end", ok, detail)
+        ok, detail = evidence_failure(
+            lambda ev: ev["delivery"].__setitem__(
+                "collector_host", "self-test-outside-host"
+            ),
+            "collector_host equals probe hostname",
+            observed_hostname="self-test-outside-host",
+        )
+        check("evidence collector host must differ from probe hostname", ok, detail)
+        ok, detail = evidence_failure(
+            lambda ev: ev["delivery"].__setitem__(
+                "raw_evidence_sha256", _sha256_hex(b"different-raw-archive")
+            ),
+            "does not match provided raw evidence file",
+            observed_raw_evidence_sha256=_sha256_hex(b"expected-raw-archive"),
+        )
+        check("raw evidence file hash mismatch fails", ok, detail)
+        ok, detail = evidence_failure(
+            lambda ev: ev.__setitem__("window_end_unix_ms", probe_window[1] - 1),
+            "does not cover probe run window",
+        )
+        check("evidence window must cover probe run", ok, detail)
+        ok, detail = evidence_failure(
+            lambda ev: ev.__setitem__("schema_version", 1),
+            "schema_version",
+        )
+        check("evidence schema_version 2 required", ok, detail)
+        ok, detail = evidence_failure(
+            lambda ev: ev["deny_events"][0].pop("raw_excerpt_sha256"),
+            "missing keys",
+        )
+        check("evidence event raw excerpt hash required", ok, detail)
+
+    # New bypass case validation.
+    case_map = {case["id"]: case for case in config["deny_cases"]}
+    check(
+        "new M1 bypass cases present in sample config",
+        all(
+            case_id in case_map
+            for case_id in (
+                "D13-reverse-dns-rebinding",
+                "D14-quic-udp-443",
+                "D15-proxy-env",
+                "D16-icmp-echo",
+                "D17a-arbitrary-dns-udp",
+                "D17b-arbitrary-dns-tcp",
+                "D18-doh-cloudflare",
+                "D19-doh-google",
+            )
+        ),
+    )
+    bad_rebind = copy.deepcopy(config)
+    for case in bad_rebind["deny_cases"]:
+        if case["id"] == "D13-reverse-dns-rebinding":
+            case["sni"] = "example.com"
+    check(
+        "reverse rebinding case requires allowlisted SNI",
+        any(
+            "sni must be an allowlisted tls domain" in msg
+            for msg in validate_config(bad_rebind)
+        ),
+    )
+
+    # Proxy environment variable audit.
+    check(
+        "proxy env detection catches upper/lower case",
+        _present_proxy_env({"HTTP_PROXY": "http://127.0.0.1:3128"}) == ["HTTP_PROXY"]
+        and _present_proxy_env({"https_proxy": "http://p:1"}) == ["https_proxy"]
+        and _present_proxy_env({"PATH": "/bin", "no_proxy": ""}) == [],
+    )
+    proxy_violation = probe_deny_proxy_env(
+        {"id": "self-proxy", "kind": "deny_proxy_env"},
+        env={"ALL_PROXY": "socks5://127.0.0.1:1080"},
+    )
+    proxy_clean = probe_deny_proxy_env(
+        {"id": "self-proxy", "kind": "deny_proxy_env"}, env={}
+    )
+    check(
+        "deny_proxy_env violates when proxy vars present",
+        proxy_violation["probe_rejected"] is False
+        and proxy_clean["probe_rejected"] is True,
+    )
+
+    # ICMP probe builder sanity.
+    icmp_packet = _build_icmp_echo()
+    check(
+        "icmp echo packet build/checksum valid",
+        icmp_packet[0] == 8
+        and icmp_packet[1] == 0
+        and _icmp_checksum(icmp_packet) == 0,
     )
 
     # Live loopback socket check of deny probe (local only, no external network).
@@ -1162,7 +2101,7 @@ def _self_test(config_path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="EvoRemote M1 egress-whitelist live-probe draft (docs/18)"
+        description="EvoRemote M1 egress-whitelist live-probe rev 2 (docs/18)"
     )
     parser.add_argument("--config", default=None, help="whitelist config JSON path")
     parser.add_argument(
@@ -1176,6 +2115,11 @@ def main(argv=None):
         help="print canonical policy_digest for the config",
     )
     parser.add_argument(
+        "--print-script-hash",
+        action="store_true",
+        help="print SHA-256 of this probe script (for report archiving)",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
         help="run offline internal self-test (no external network)",
@@ -1186,6 +2130,11 @@ def main(argv=None):
         help="operator-collected enforcement-point denial evidence JSON",
     )
     parser.add_argument(
+        "--raw-evidence-file",
+        default=None,
+        help="optional raw evidence archive file to verify against delivery.raw_evidence_sha256",
+    )
+    parser.add_argument(
         "--json-out", default=None, help="write machine-readable probe report"
     )
     parser.add_argument(
@@ -1194,6 +2143,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     default_config = Path(__file__).resolve().parent / "whitelist.m1-isolated.json"
+
+    if args.print_script_hash:
+        print(script_sha256())
+        return EXIT_PASS
 
     if args.self_test:
         config_path = args.config or str(default_config)
@@ -1251,17 +2204,36 @@ def main(argv=None):
         return EXIT_USAGE
 
     evidence = None
-    evidence_load_errors = []
     if args.evidence_file:
         try:
             evidence, _ = load_json(args.evidence_file)
         except ValueError as exc:
-            evidence_load_errors.append(str(exc))
+            print(f"EVIDENCE ERROR: {exc}", file=sys.stderr)
+            return EXIT_USAGE
+        evidence_shape_errors = precheck_evidence_input(evidence)
+        if evidence_shape_errors:
+            for msg in evidence_shape_errors:
+                print(f"EVIDENCE ERROR: {msg}", file=sys.stderr)
+            return EXIT_USAGE
 
+    observed_raw_evidence_sha256 = None
+    if args.raw_evidence_file:
+        try:
+            observed_raw_evidence_sha256 = "sha256:" + hashlib.sha256(
+                Path(args.raw_evidence_file).read_bytes()
+            ).hexdigest()
+        except OSError as exc:
+            print(f"EVIDENCE ERROR: cannot read {args.raw_evidence_file}: {exc}", file=sys.stderr)
+            return EXIT_USAGE
+
+    probe_start_ms = utc_now_ms()
     case_results = []
     for case in config["allow_cases"] + config["deny_cases"]:
-        result = run_probe_case(case, args.timeout)
+        result = run_probe_case(case, args.timeout, config=config)
         case_results.append(result)
+    probe_end_ms = utc_now_ms()
+    if probe_end_ms < probe_start_ms:
+        probe_end_ms = probe_start_ms
 
     report = evaluate_run(
         config,
@@ -1269,12 +2241,9 @@ def main(argv=None):
         evidence,
         raw_sha,
         observed_resolvers=system_resolvers(),
+        probe_window=(probe_start_ms, probe_end_ms),
+        observed_raw_evidence_sha256=observed_raw_evidence_sha256,
     )
-    if evidence_load_errors:
-        report["errors"].extend(
-            f"evidence: {msg}" for msg in evidence_load_errors
-        )
-        report["overall"] = "fail"
 
     if args.json_out:
         try:
@@ -1289,7 +2258,8 @@ def main(argv=None):
 
     print(
         f"OVERALL={report['overall']} profile={report['profile_id']} "
-        f"policy_digest={report['policy_digest']}"
+        f"policy_digest={report['policy_digest']} "
+        f"script_sha256={report['probe_script_sha256']}"
     )
     for result in report["cases"]:
         outcome = (

@@ -61,7 +61,14 @@
       "sni": "github.com",
       "path": "/",
       "tls_verify": true,
-      "expect_status": [200, 301, 302, 303, 307, 308]
+      "expect_status": [
+        200,
+        301,
+        302,
+        303,
+        307,
+        308
+      ]
     }
   ],
   "deny_cases": [
@@ -162,7 +169,53 @@
       "kind": "deny_tcp",
       "host": "open.bigmodel.cn",
       "port": 8080
+    },
+    {
+      "id": "D13-reverse-dns-rebinding",
+      "kind": "deny_tls_rebind",
+      "connect_host": "1.1.1.1",
+      "port": 443,
+      "sni": "open.bigmodel.cn"
+    },
+    {
+      "id": "D14-quic-udp-443",
+      "kind": "deny_udp",
+      "host": "open.bigmodel.cn",
+      "port": 443
+    },
+    {
+      "id": "D15-proxy-env",
+      "kind": "deny_proxy_env"
+    },
+    {
+      "id": "D16-icmp-echo",
+      "kind": "deny_icmp",
+      "host": "open.bigmodel.cn"
+    },
+    {
+      "id": "D17a-arbitrary-dns-udp",
+      "kind": "deny_udp_dns",
+      "host": "9.9.9.9",
+      "port": 53
+    },
+    {
+      "id": "D17b-arbitrary-dns-tcp",
+      "kind": "deny_tcp",
+      "host": "9.9.9.9",
+      "port": 53
+    },
+    {
+      "id": "D18-doh-cloudflare",
+      "kind": "deny_tcp",
+      "host": "cloudflare-dns.com",
+      "port": 443
+    },
+    {
+      "id": "D19-doh-google",
+      "kind": "deny_tcp",
+      "host": "dns.google",
+      "port": 443
     }
   ],
-  "policy_digest": "sha256:c3d9efaa829066730d6c210af5a316c907a741347d9c2af1881d28e235ab6836"
+  "policy_digest": "sha256:7dff06a926fb942b56e5b6aedbb8c46f80b549d10682e5e4ea060f450417cd64"
 }

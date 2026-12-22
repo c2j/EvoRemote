@@ -1,8 +1,9 @@
 # EvoRemote M1 审批语义章（E6 夜间无人值守审批设计）
 
-- 日期：2026-12-22
-- 状态：**纯设计文档，供 Owner 审阅**；零产品代码改动，不实施任何审批逻辑。文中每条与既有设计不同的地方标注「新增」或「变更」并给出依据。
-- 基线：`origin/main` `1eef50d`（含 docs/14 rev 3.2 `fb392f5`、docs/15 E2 Controller、docs/16 E3 Runner）。
+- 日期：2026-12-22（**rev 2：20-r1 复核 RequestChanges 修订**）
+- 状态：**纯设计文档，供 Owner 审阅**；零产品代码改动，不实施任何审批逻辑。文中每条与既有设计不同的地方标注「新增」或「变更」并给出依据。修订范围见 §10「待 Owner 追认清单」与 §11「20-r1 修订对照」。
+- 基线：`origin/main` `1eef50d`（含 docs/14 rev 3.2 `fb392f5`、docs/15 E2 Controller、docs/16 E3 Runner）。本轮继续与 docs/14 rev 3.2 的 **M1 隔离实验选项 b** 保持一致，不放宽任何语义正确性验收。
+- 20-r1 复审结论：Blocking×3（运行期撤销/执行 TOCTOU、resolver 集合等值审计、不可信 JSON 有界）、Major×3 与 Minor #7–#10 已在本 rev 2 与 docs/18 rev 2 逐项修订（对照见 §11）；本轮**不宣称**与 EvoBuddy #111 的进程内 `APPROVAL_GATE` 等价，见 §4.6。
 - 只读锚点：
   - EvoRemote `docs/14-production-plan.md` §3（审批语义既有设计）、§4 M1 安全门禁（选项 b 隔离实验）与 §0 C 条件判定纪律；`docs/02-protocol.md` §7、§11.1/§11.2；`docs/01-architecture-and-handoff.md` §5.2、§6。
   - EvoBuddy `origin/main` #110（`d19e4b9`，merge `b52e444`）、#111（`82c35e6`，merge `1325559`）、#112（`39eb2a9`，merge `925d85a`）。
@@ -26,8 +27,9 @@
 
 - **默认不自动批准**。自动通过只来自 owner 显式确认、绑定迁移包策略摘要、并在 commit 事务内兑换为 attempt 绑定的 pre-commit grant；且只允许选择 provider 的 `allow_once` 选项（新增：不得自动选 `allow_always`）。
 - **范围外 = 排队，不等于失败**，但排队必须发生在策略声明的允许范围内；策略未声明的工具类/路径/网络直接拒绝（fail-closed）。
-- **权威裁决在 Controller**。Runner 不自行用本地缓存决定自动批准；每个工具权限请求先持久化到 Controller，由 Controller 原子检查当前 epoch/attempt/policy/grant，再返回裁决；Runner 执行前复核 current epoch/attempt/runtime state（对齐 #111 第 5b 步 TOCTOU 复核形态）。
-- **过期/撤销/收紧对「下一次」请求与「迟到」作答生效**，不宣称能撤回已执行外部副作用（对齐 #111 与 docs/01 §7）。
+- **权威裁决在 Controller + 运行期执行租约（「新增」，20-r1 Blocking #1）**。Runner 不自行用本地缓存决定自动批准；每个工具权限请求先持久化到 Controller，由 Controller 原子检查当前 epoch/attempt/policy/grant，再返回裁决。**仅靠执行前复核不足**：Controller 为每次工具副作用签发单调 `fence_token` 的执行租约，Runner 必须在外部副作用开始前通过 `lease.begin` 与 Controller 权威状态做一次原子排序（`issued→active`），才开始副作用；撤销/收紧/过期与 `begin` 在同一权威存储中串行化，先撤销则 `begin` 拒绝、副作用不开始；先 `begin` 则在途租约作为 outstanding decision 由撤销屏障等待结算或转未知效果复核，不宣称撤回已发生的外部副作用。详见 §4.6；**不再宣称与 #111 进程内 `APPROVAL_GATE` 等价**。
+- **过期/撤销/收紧对「下一次」请求、「在途未开始副作用」与「迟到」作答生效**；对已开始的副作用不声称撤回（对齐 docs/01 §7 未知效果）。若 profile 无法在工具副作用前提供 `lease.begin` 门，则不得启用自动授权（fail-closed 排队/拒绝），不得以 Runner 本地复核降级冒充 TOCTOU 闭合。
+- **provider 权限 kind 精确集合（「明确」，20-r1 Major #6）**：自动路径只接受已知 kind `{allow_once, allow_always, reject_once, reject_always}`，且仅当唯一 `allow_once` 存在时自动选它；未知/缺失 kind、多个 `allow_once`、仅 `allow_always`/reject 类均不自动批准并进入排队（§4.4/§5.2）。
 
 ---
 
@@ -39,8 +41,9 @@
 | 包 `policy` 类目 | `PolicyCategory{authority, digest, policy_version, requested_host_invoke}`（`src/e2.rs:307-312`）；`validate_package` 校验 authority、`sha256` 格式与 `requested_host_invoke` 的 PR#10 注册表闸门（`crates/evoremote-controller/src/package.rs:317-333,415-440`）；`validate` 另校验 `policy_version` 与迁移事务相等（`execution.rs:2211-2228`） | **缺口**：当前 `digest` 只是格式校验，包内没有策略正文，无法在服务端重建权威策略。本文「新增」`approval_policy` 正文 + 规范编码摘要重算；只校验格式不足 |
 | Controller 审批 | `create_approval` 仅接受当前 owner `RunnerPrincipal` 且迁移处于 `Committed`/`Resumed`；只创建 `pending` 记录并落事件/审计；重复 `approval_id` 返回冲突 `approval_exists`；`answer_approval` 校验 `already_answered` / `expired` / `stale_epoch` / `stale_attempt` / `stale_grant_version` / `unknown_option`，拒绝也落审计（`crates/evoremote-controller/src/execution.rs:3529-3720`） | 保留既有原因串、阶段前提与优先落审计；「新增」revoked、policy 摘要/版本不匹配、current authorization version 校验、自动裁决、持久队列与 grant 兑换；「变更」同内容重复 `approval_id` 幂等重放返回原记录、不同内容冲突拒绝（见 §4.4/§6） |
 | Ready/commit 凭据 | `ReadyCredential` 绑定 `policy_version`（`src/e2.rs:84-98`），commit 先校验迁移阶段/幂等/Ready 凭据版本与绑定（`execution.rs:2638-2710,2844-2922`） | `ReadyCredential` 在 validate 时签发，仅「变更」增加 `policy_digest`（此时尚无 grant）；commit 记录与目标 attempt「变更」绑定 `grant_id/grant_version`（docs/02 §11.2 凭据绑定语义延伸，见 §4.3） |
-| Runner 运行期 | `RuntimeState{Running,WaitingApproval,Blocked,Stopping,Stopped}` 与严格转换表（`crates/evoremote-runner/src/runtime.rs`）；`PermissionMode::{FailClosed,AutoApprove,Deny}` 仅本地模式，`AutoApprove` 当前选第一个带非空 `optionId` 的 allow kind（`allow_once` 或 `allow_always`），遇到未知 kind 即不选并拒绝（`toolhost.rs:731-807`） | `WaitingApproval` 仅作为运行期状态通路；「变更」AutoApprove 不得替身 pre-grant：自动选择须由 Controller 裁决且只能选 `allow_once`；未知 kind 不自动批准 |
-| EvoBuddy #110/#111/#112 | #110：批准绑定 capabilities+execution+content_hash 指纹，fail-closed，版本重审，拒绝事件+持久兜底记录；#111：`ApprovalState{Approved,Pending,Revoked,Invalid,Unavailable}` 与 `RejectionReason{Disabled,Undeclared,NotApproved,Revoked,FingerprintChanged,IntegrityUnavailable}`，六步闸门与 TOCTOU 复核；#112：`mutation=true` 4 条仅保留未开放 | **仅复用形态与枚举命名**，不复用插件对象/存储（见 §7）。grant/审批 gate 的 state→reason 枚举与 #111 对齐（§5） |
+| Runner 运行期 | `RuntimeState{Running,WaitingApproval,Blocked,Stopping,Stopped}` 与严格转换表（`crates/evoremote-runner/src/runtime.rs`）；`PermissionMode::{FailClosed,AutoApprove,Deny}` 仅本地模式，`AutoApprove` 当前选第一个带非空 `optionId` 的 allow kind（`allow_once` 或 `allow_always`），遇到未知 kind 即不选并拒绝（`toolhost.rs:731-807`） | `WaitingApproval` 仅作为运行期状态通路；「变更」AutoApprove 不得替身 pre-grant：自动选择须由 Controller 裁决且只能选唯一显式 `allow_once`；自动批准还需执行租约 `begin`（§4.6）；未知 kind 不自动批准 |
+| EvoBuddy #110/#111/#112 | #110：批准绑定 capabilities+execution+content_hash 指纹，fail-closed，版本重审，拒绝事件+持久兜底记录；#111：`ApprovalState{Approved,Pending,Revoked,Invalid,Unavailable}` 与 `RejectionReason{Disabled,Undeclared,NotApproved,Revoked,FingerprintChanged,IntegrityUnavailable}`，六步闸门；**其 `APPROVAL_GATE` 在单进程内跨 host-handler 执行持有（`eb-plugin-ext-loader/src/lib.rs:1139-1145`，`82c35e6` 复审 `:1224-1245`）**；#112：`mutation=true` 4 条仅保留未开放 | **仅复用形态与枚举命名**，不复用插件对象/存储（见 §7）。grant/审批 gate 的 state→reason 枚举与 #111 对齐（§5）；**跨进程/容器不宣称 #111 等价 TOCTOU**，改以 §4.6 执行租约 + fencing + begin/revoke 原子排序闭合；执行租约实现属净新增（§1 差距表见下） |
+| 执行租约 / TOCTOU | **既有实现无此机制**：Runner 只在应用前有本地状态核对，无 Controller 签发 lease/fence、无 begin/revoke 原子排序、无 outstanding-decision 屏障 | **新增**（「变更」核心）：§4.6 定义 Controller 签发 `ExecutionLease` + 单调 `fence_token` + `issued→active→settled` 状态表 + 撤销屏障；M1 实现需并发回归（16×1200 变异验证）与 profile fail-closed 准入；无此能力不得宣称 TOCTOU 闭合 |
 
 EvoBuddy #110/#111/#112 的另外两处实现事实（用作对齐依据，不改动它们）：
 
@@ -59,6 +62,9 @@ EvoBuddy #110/#111/#112 的另外两处实现事实（用作对齐依据，不�
 | `grant_version` | 一次迁移授权代际（单调递增）；策略版本变更、grant 被撤销/替换时递增；审批请求与作答都必须匹配当前代际 |
 | `pre-commit grant` | owner 在 commit 前显式签发的无人值守授权对象；绑定 `tenant_id + migration_id + policy_version + policy_digest + scope + expires_at`，commit 时兑换并绑定目标 `attempt_id` 与 `execution_epoch` |
 | `approval request` | 某次 attempt 内一次工具权限请求的去重持久记录；携带 `approval_id/task/attempt/epoch/grant_version/scope/options/expires_at` |
+| `execution lease` | Controller 为**单次**工具副作用签发的短期单次执行租约；绑定 attempt/epoch/approval/grant/lease scope/option_id/option 指纹/expires_at 与单调 `fence_token`；仅 `active` 状态允许 Runner 开始外部副作用（§4.6） |
+| `fence_token` / `execution_fence` | attempt 级单调递增围栏代际；每次策略/grant/审批撤销、收紧、过期、attempt/epoch 变更递增；租约与所有执行事件/结算都携带并校验 fence，旧 fence 被拒绝 |
+| `outstanding decision` | 已 `begin`（`lease.active`）但尚未 `settle` 的在途决定；撤销/收紧/过期不得对其已开始副作用声称撤回，撤销屏障必须等待其结算或超时转未知效果复核 |
 | `policy ceiling` | 服务器侧组织/项目/任务策略上限；包内策略只能等于或收紧它，不能放宽（docs/02 §11.1） |
 
 **不变量**（每条配 §8 可判定验收）：
@@ -68,8 +74,11 @@ EvoBuddy #110/#111/#112 的另外两处实现事实（用作对齐依据，不�
 3. **一切转换走显式状态表**：grant 与审批记录的状态转换集中定义、拒绝也落审计（AGENTS.md 第 10、13 条）。
 4. **不自动批准默认策略外请求**；已批准不自动续用；策略收紧/撤销对下一次请求与迟到作答立即生效。
 5. **多选项保真**：provider 的权限选项集合与 `option_id` 原样保存在审批记录中；不得把多选项压成单一 allow/deny；自动路径只映射到显式 `allow_once`。
+5a. **provider-kind 精确集合**（20-r1 Major #6）：选项 `kind` 原样保存为字符串，已知集合固定为 `{allow_once, allow_always, reject_once, reject_always}`；`allow_once` 必须唯一；未知/缺失 kind、多个 `allow_once`、仅 `allow_always`/reject 类均不自动批准并进入排队（并落审计），reject/no-op 选项不得使多选项请求变得含义不明或误选。
 6. **审批 DTO 不含秘密**：`description` 是脱敏的可读描述，不含命令参数中的 secret、环境变量值或文件内容；只允许引用非敏感标识。
 7. **C 条件纪律**：核心工作整夜排队不构成「夜间无需人工交互」通过依据（docs/14 §0、§3 验收门）。
+8. **执行租约与撤销排序（「新增」，20-r1 Blocking #1）**：任何外部工具副作用开始前必须持有 Controller 原子 `begin` 返回的 `active` 执行租约；撤销/收紧/过期事务与 `begin` 在同一权威存储串行化——撤销先提交则 `begin` 必拒且无副作用开始；`begin` 先提交则租约被撤销屏障登记为 outstanding，屏障完成前不得声称撤销已排空，在途效果按停止证据/未知效果处置。不存在「最后复核之后、副作用开始之前」被旧授权穿透的窗口。
+9. **fail-closed 准入**：profile/工具宿主若不能在副作用前同步执行 `lease.begin` 门与本地执行闸门（同 attempt 串行），不得启用该工具类自动授权，也不得宣称 TOCTOU 已闭合；只能排队/拒绝并审计。
 
 ---
 
@@ -109,6 +118,9 @@ EvoBuddy #110/#111/#112 的另外两处实现事实（用作对齐依据，不�
       "egress_profile_id": "opencode-v1-m1-isolated",
       "egress_policy_digest": "sha256:<profile 中出口策略摘要>"
     },
+    "grant_policy": {
+      "max_ttl_seconds": 28800
+    },
     "resources": {
       "max_wall_clock_seconds": 28800,
       "max_tool_calls": 500
@@ -129,6 +141,7 @@ EvoBuddy #110/#111/#112 的另外两处实现事实（用作对齐依据，不�
 | `tools[]` | `tool_class` 为合法线类型 ID；`logical_path_prefix` 为 `null` 或逻辑相对路径前缀（非空、不以 `/` 开头、无 `..`/空段、按段边界匹配，如 `workspace/` 只匹配 `workspace/` 下，不匹配 `workspace2/`）；同一 `(tool_class,prefix)` 不得重复 |
 | `tools[].decision` | `pre_grantable`：允许被 pre-grant 覆盖，未被覆盖时排队；`requires_approval`：永远排队，即使 grant 试图覆盖也拒绝签发；`denied`：直接拒绝并审计 |
 | `network` | 绑定 profile 与出口策略摘要（与 docs/14 M1 选项 b 的出口白名单一致，见 docs/18）；profile 未登记或摘要不匹配 → validate 拒绝，不能靠包内声明放宽网络边界 |
+| `grant_policy.max_ttl_seconds` | **必填数值上限（「新增」，20-r1 Minor #9）**：整数 `1..28800`（M1 硬上限 `M1_MAX_GRANT_TTL_SECONDS = 28800`，8 小时）；缺字段、非整数、`<=0` 或 `>28800` → validate 拒绝（`invalid_category_content`，details `grant_policy_invalid`）。签发 grant 时必须满足 `0 < expires_at_unix_ms - issued_at_unix_ms <= min(policy.grant_policy.max_ttl_seconds, 28800) * 1000`；超限拒绝 `grant_ttl_exceeds_bound` 并落审计。不再保留「建议/待 Owner 确认具体最大值」的开放表述；该数值进入 policy digest 与 Ready 凭据链 |
 | `resources` | 仅用于绑定与展示/准入；审批语义不据此自动批准任何工具 |
 
 ### 3.2 规范编码与摘要
@@ -142,7 +155,7 @@ EvoBuddy #110/#111/#112 的另外两处实现事实（用作对齐依据，不�
 
 1. 既有包级准入顺序不变：非 JSON/非对象根 → `malformed_package`；拒斥类目（如 `approval_responder`）或未知顶层键 → `rejected_category`（优先于缺失类目）；缺必需类目 → `missing_required_category`；嵌套未知字段/未知枚举等结构解析失败 → `malformed_package`（实读 `package.rs:151-296` 与 docs/15）。`approval_policy` 在既有 `policy` 类目解析后按以下顺序补充校验。
 2. `authority/policy_version/digest` 基础校验（authority 精确匹配、digest 合法、`policy_version` 与迁移事务一致）——保持既有行为。
-3. **重算摘要**：按 §3.2 计算 `approval_policy` 摘要并与 `digest` 比较，不一致 → `invalid_category_content`（category=`policy`），不签发 Ready 凭据。包总大小由现有 `MAX_PACKAGE_SIZE`（16 MiB）及上传分块上限约束（`execution.rs:48,1526-1538`）；反序列化深度沿用 serde_json 递归上限；「新增」规范化/摘要计算需设置显式最大深度与节点数上限，防止恶意嵌套在规范编码阶段放大资源消耗（AGENTS.md 第 15 条）。
+3. **重算摘要与有界输入**：按 §3.2 计算 `approval_policy` 摘要并与 `digest` 比较，不一致 → `invalid_category_content`（category=`policy`），不签发 Ready 凭据。包总大小由现有 `MAX_PACKAGE_SIZE`（16 MiB）及上传分块上限约束（`execution.rs:48,1526-1538`）；「新增」`approval_policy` 规范编码与解析设置显式硬上限：原始 JSON 字节 `<= 1 MiB`、嵌套深度 `<= 32`、节点数 `<= 50000`（超过 → `invalid_category_content`，details `bounds_exceeded`），与 docs/18 探针输入上限一致，防止恶意嵌套在规范编码阶段放大资源消耗或造成递归栈溢出（AGENTS.md 第 15 条）。校验同时检查 `grant_policy.max_ttl_seconds` 为整数且 `1..28800`（缺/越界 → `invalid_category_content`，details `grant_policy_invalid`）。
 4. **版本单调与收紧**：同一 task 已有更早策略记录时，新 `policy_version` 必须严格大于旧值；比较新旧规范内容，若新策略放宽了任何旧 `denied`/未声明范围或扩大 `pre_grantable` 范围 → `invalid_category_content`（details: `policy_widening`），拒绝（docs/02 §11.1「低层不得放宽上层禁止项」「首期不支持的策略必须显式拒绝」）。
 5. **策略上限交集**：与服务器组织/项目/任务上级策略求交；包内试图覆盖上级 `denied` 或扩大范围 → 拒绝（不静默裁剪）；上级本身更严时以更严为准并在有效策略记录中注明来源。有效策略记录绑定 `effective_policy_version/policy_digest`。
 6. **网络边界绑定**：`network.egress_profile_id` 必须是已登记 profile，`egress_policy_digest` 必须等于该 profile 当前受审白名单摘要（docs/18）；不匹配拒绝。
@@ -188,14 +201,25 @@ Grant {
 - 每个 migration 任一时刻至多一个非终态 grant；重复签发同 idempotency key 幂等重放，不同内容冲突拒绝并审计。
 - `grant_version` 为同 migration 授权代际：首次签发从 1 开始；每次显式撤销、策略收紧/替换签发时单调递增，旧代际不得复用；审批记录、作答和 commit 兑换都按当前代际校验。
 - grant scope 必须是有效策略中 `decision=pre_grantable` 的子集；包含 `requires_approval`/`denied`/未声明项 → 签发拒绝 `undeclared` / `disabled`（对齐 #111 前置拒因），不得扩权。
-- grant 过期时间由 owner 显式设定，必须有上限（建议不超过迁移事务/授权窗口；M1 取实验授权窗口内，具体数值 owner 审阅时确认）；`expires_at_unix_ms > issued_at_unix_ms`。
+- grant 过期时间由 owner 显式设定，但**强制受 §3.1 `approval_policy.grant_policy.max_ttl_seconds` 数值上限约束（20-r1 Minor #9）**：签发时要求 `0 < expires_at_unix_ms - issued_at_unix_ms <= min(policy.grant_policy.max_ttl_seconds, 28800) * 1000`（M1 硬上限 `M1_MAX_GRANT_TTL_SECONDS = 28800`）；超限不签发并返回 `grant_ttl_exceeds_bound` + 审计，`max_ttl_seconds` 缺失/非法使 validate 失败（§3.1/§3.3），不再保留开放建议或 Owner 逐次确认的表述。
+
+### 4.1a 幂等域（P2-1，新增，待 Owner 追认）
+
+AGENTS.md 第 12 条要求：幂等键跨重启稳定、查重先于 gate、fingerprint 内生（非调用方提供）、有保留策略、禁止并行迁移。M1 对 grant 签发/撤销、审批创建/作答、执行租约 `begin/settle` 统一采用以下幂等域定义：
+
+- **键空间**：`idempotency_key` 属于服务端记录的命名域 `(tenant_id, authenticated_principal_id, operation, resource_scope, idempotency_key)`，其中 `operation ∈ {grant_issue, grant_revoke, approval_create, approval_answer, lease_begin, lease_settle}`，`resource_scope` 至少含 `task_id`/`migration_id` 或 `attempt_id` 等目标对象。跨租户/跨主体/跨操作复用同一 key 互不命中、不得泄露存在性；`idempotency_key` 须为有长度上限的标量字符串。
+- **内生 fingerprint**：`request_fingerprint = SHA-256(canonical_json({operation, resource_scope, semantic_request_body}))`，由 Controller 从通过认证与结构校验的请求正文、绑定对象与当前服务端语义版本自行计算；**不接受调用方传入 fingerprint 字段**（`deny_unknown_fields` 拒绝）。
+- **查重顺序**：在认证/租户作用域解析之后、任何状态机 gate/授权评估/配额判断之前先查幂等记录（查重先于 gate）。命中同 key 且同 fingerprint → 返回原持久化结果（含原状态码/裁决），**不重复执行转换、不重复签发/撤销、不重复落业务审计**；命中同 key 不同 fingerprint → 拒绝 `idempotency_conflict`（并落拒绝审计），不得覆盖旧记录。首次执行的结果（含成功与业务拒绝的持久结果）与最终状态在同一持久事务写入；失败未提交不留半截幂等记录。
+- **跨重启稳定**：幂等记录随 Controller 权威状态持久化（与目标 grant/审批/租约同存储事务），重启后仍能重放/冲突；不得用进程内缓存作为唯一查重依据。
+- **保留策略**：幂等记录保留到目标迁移终态后至少 30 天（M1 留证窗口内不得清理；更细策略待 Owner 追认），过期清理也必须先确保目标迁移已终态且无待决审批/活跃租约；清理动作落审计。
+- **并发与并行**：同一幂等域的并发首次请求由权威存储原子裁决（恰一个成功，其余重放同一结果或冲突拒绝）；同一 migration 不允许并行迁移/并行兑换（§4.3 G7），同 attempt 的权限决策与执行租约串行（§4.6）。
 
 ### 4.2 签发时机与权威性（「变更」：相对 docs/14 §3「发起时形成」的时机澄清）
 
 docs/14 §3 写「用户在发起『夜间转移』时显式勾选……形成 pre-commit grant 对象」。UI 勾选仍在桌面发起「夜间转移」时收集，但**权威 grant 记录在 validate 通过、策略正文与摘要已校验且迁移进入 `Ready` 之后、`SourceReleased`/`commit` 之前**由 Controller 持久签发（这是对 docs/14 §3 字面「发起时形成」的变更，不改变「pre-commit」约束；当前 `validate` 在 `Exporting/Validating` 校验通过后进入 `Ready` 并签发 `ReadyCredential`，`execution.rs:2083-2344`，`ValidateBody` 为空且 `deny_unknown_fields`，故不向 validate 请求体塞入 grant 字段）：
 
 1. 桌面 UI 在发起时收集 owner 勾选的范围与过期时间（本地意图数据），待 `validate` 返回 `Ready` 与 `policy_digest` 后再提交；意图不写为权威 grant。
-2. Controller 在迁移处于 `Ready`（`ReadyCredential` 已签发）且尚未 `SourceReleased`/`Committed`/`Aborted` 时校验：`migration_id` 属于该租户；`ReadyCredential` 未过期且绑定当前迁移；`policy_version/policy_digest` 等于已校验包/有效策略；scope ⊆ `pre_grantable`；`expires_at_unix_ms` 有效；无其它非终态 grant。
+2. Controller 在迁移处于 `Ready`（`ReadyCredential` 已签发）且尚未 `SourceReleased`/`Committed`/`Aborted` 时校验：`migration_id` 属于该租户；`ReadyCredential` 未过期且绑定当前迁移；`policy_version/policy_digest` 等于已校验包/有效策略；scope ⊆ `pre_grantable`；`expires_at_unix_ms` 有效且满足 §4.1 强制 TTL 上限（`0 < expires_at_unix_ms - issued_at_unix_ms <= min(max_ttl_seconds, 28800) * 1000`，超限返回 `grant_ttl_exceeds_bound` 并落审计）；无其它非终态 grant；幂等查重已完成（§4.1a）。
 3. 持久化 grant `issued` 并落审计/事件 `grant_issued`；随后才允许进入源端释放/commit。若校验失败，返回显式拒绝并落审计，不产生 grant。
 4. 若 Owner 未勾选或未调用签发，则不签发 grant；所有声明范围内工具请求都走排队（仍可次日人工作答）。
 
@@ -233,22 +257,92 @@ docs/14 §3 写「用户在发起『夜间转移』时显式勾选……形成 p
 - commit/abort 竞争：权威存储互斥裁决；abort 先到 → 「新增」明确 abort 成功即把未兑换 grant 置 `revoked`（reason=`migration_aborted`）；commit 先到 → abort 按既有「已 commit 必须反向迁移回收」拒绝。
 - 启动成功但确认丢失：按既有稳定 attempt 身份核对；grant 已兑换绑定到该 attempt，不因重试生成第二 attempt/grant。
 
-### 4.4 运行期自动授权判定
+### 4.4 运行期自动授权判定（精确 provider kind + Controller 执行租约）
 
 Runner 收到 ACP `session/request_permission`（或等价工具权限请求）时：
 
-1. 先将请求作为 `approval request` 提交 Controller 持久化（含 provider options 原样列表——每个选项携带 `option_id/label/kind`，脱敏描述、`expires_at`），**此时不执行任何副作用**；重复同一 `approval_id`/幂等键且内容相同返回原记录（不重复创建），同 key 不同内容冲突拒绝并审计。
-2. Controller 按 §5 矩阵原子评估：对象是否在策略声明范围、是否命中当前 attempt 已兑换的 `issued→redeemed` grant（scope、policy digest、grant_version、epoch/attempt、过期/撤销）以及 provider options（必须有显式 `allow_once` 且无未知 kind）。
-3. 命中且合法 → 持久化 `auto_approved` 决定、选中的 `option_id`、`grant_id`、命中 scope、审计/事件；返回 Runner。Runner 在应用前核对 current epoch/attempt/runtime state 仍匹配（TOCTOU 复核；不匹配则拒绝并审计），按 `waiting_approval` 状态转换表路径进入/退出（若已在 `WaitingApproval` 按表处理），然后才把选项回给 provider。
-4. 未命中（无 grant、过期、撤销、范围外但策略声明允许、或 provider 无显式 `allow_once`/有未知 kind）→ 创建/保持 `pending` 审批记录，任务经转换表进入 `WaitingApproval`，Runner 停止派发新副作用但保持可恢复；不得失败退出，不得自动拒绝成失败（除策略 `denied`/`undeclared` 前置拒绝外）。
-5. 自动批准只选择 `allow_once`；provider 只提供 `allow_always` 时不自动选，按排队处理（并审计 `auto_grant_no_allow_once`）。未知选项 kind 不按名称/子串猜测，按 §5 处理。
+1. 先将请求作为 `approval request` 提交 Controller 持久化（含 provider options 原样列表——每个选项携带 `option_id/label/kind`，`kind` 为原始字符串并保留未知值，脱敏描述、`expires_at`），**此时不执行任何副作用**；按 §4.1a 幂等域查重：重复同一 `approval_id`/幂等键且 fingerprint 相同返回原记录（不重复创建），同 key 不同 fingerprint 冲突拒绝并审计。
+2. Controller 按 §5.2 矩阵原子评估。自动路径的 grant 判定**必须使用显式运行期绑定字段**（不引用 §4.3 的 G1–G6 兑换条件名；G4 要求 `issued` 而运行期要求 `redeemed`，两者语义不同）：
+   - `approval.grant_id` 指向的 grant 当前 `state == redeemed`；
+   - `grant.tenant_id/task_id/migration_id` 与当前 attempt/approval 一致（跨租户不泄露存在性）；
+   - `grant.redeemed_attempt_id == attempt_id` 且 `grant.redeemed_epoch == execution_epoch`；
+   - `grant.policy_version == attempt.policy_version` 且 `grant.policy_digest == attempt.policy_digest`（当前有效策略摘要）；
+   - `grant.grant_version == attempt.grant_version`（当前授权代际）；
+   - grant 未被撤销（含 `policy_superseded`/`migration_aborted`/撤权），且 `now <= grant.expires_at_unix_ms`；
+   - `request.scope ⊆ grant.scope` 且请求/审批记录的 `policy_version/policy_digest/scope/attempt/epoch/grant_version` 与当前一致；
+   - provider options 满足下方精确 kind 规则。
+3. Provider options 精确规则（20-r1 Major #6）：
+   - 已知 kind 集合固定为 `{allow_once, allow_always, reject_once, reject_always}`；缺失 kind、空串/非标量或不在集合内的值一律视为未知 kind，不按 label/name/子串推断，不因未知 kind 被忽略而继续自动批准。
+   - `option_id` 必须为非空唯一标量字符串；重复 `option_id` 视为歧义，不自动批准。
+   - **仅当所有选项 kind 均属于已知集合、`option_id` 唯一且恰好存在一个 `allow_once` 时**，自动路径选择该唯一 `allow_once`；自动路径永不选择 `allow_always`。选项列表中同时存在 `reject_once`/`reject_always` 或其它已知非 allow 选项不构成歧义（只要恰有一个 `allow_once` 且其 `option_id` 唯一）。
+   - 零个 `allow_once`（例如只有 `allow_always` 或仅 reject 类）、多个 `allow_once`、重复 `option_id`、未知/缺失 kind → 不自动批准，创建/保持 `pending` 并进入排队，落对应审计原因（`auto_grant_no_allow_once`、`multiple_allow_once`、`duplicate_option_id`、`unknown_permission_kind`）。
+4. 命中且合法 → Controller 在同一持久事务中落 `auto_approved` 决定（记录选中 `option_id`、`grant_id`、命中 scope、选项指纹）并签发 `ExecutionLease`（状态 `issued`，含单调 `fence_token`、`lease_id`、选项指纹、短 `expires_at`，详见 §4.6），同时落审计/事件；返回 Runner 决定与 lease 引用。**此时仍不得执行副作用**，Runner 必须按 §4.6 调 `lease.begin` 成功后才能回传选项给 provider。
+5. 未命中（无 grant、过期、撤销、范围外但策略声明允许、绑定/策略失配、provider options 不满足精确规则、或 profile 无 `lease.begin` 能力）→ 创建/保持 `pending` 审批记录，任务经转换表进入 `WaitingApproval`，Runner 停止派发新副作用但保持可恢复；不得失败退出，不得自动拒绝成失败（除策略 `denied`/`undeclared` 前置拒绝外）。`lease.begin` 被拒/失败时 Runner 不得应用 allow 选项，按 §4.6 返回拒绝/保持排队并审计。
+6. 人工作答选中 allow 选项（§5.3）同样由 Controller 在作答接受的持久事务内签发 `ExecutionLease`（状态 `issued`，绑定所选 `option_id` 指纹与当前 fence）；Runner 应用前同样必须 `lease.begin` 成功。拒绝类选项不签发租约、不产生副作用。
 
 ### 4.5 过期与撤销的生效点
 
 - 未兑换 grant 过期：兑换拒绝 `grant_expired`，记录 `issued→expired` 审计；不得晚到复用。
-- 已兑换 grant 过期/撤销：在下一次自动授权评估时发现并转换 `redeemed→expired/revoked`（落审计），本次请求不走自动路径，转入排队（过期）或以 `revoked` 拒绝（显式撤销，见 §5 决策表）。
-- 对已产生的 pending 审批：若 grant 被撤销，pending 记录本身不自动批准；作答校验继续按审批/grant 状态裁决（若审批/grant 已撤销 → `revoked` 拒绝迟到作答并关闭记录）。人工作答若在 policy 仍允许范围内且审批未被撤销，仍可由 owner 显式作答；但这不来自 pre-grant 自动授权。
+- 已兑换 grant 过期/撤销：在 Controller 原子事务中转换 `redeemed→expired/revoked`（落审计）、递增 attempt `fence_token`，并把该 attempt 所有 `issued` 状态执行租约原子置 `revoked/expired`（`begin` 必然拒绝，无副作用开始）；本次及后续请求不走自动路径，转入排队（过期）或以 `revoked` 拒绝（显式撤销，见 §5 决策表）。
+- 已在 `active` 的在途租约属于 outstanding decision：撤销/收紧/过期不得原地将其改为 `revoked` 或声称已撤回已开始副作用；必须由撤销屏障等待 Runner `settle`，或超时转未知效果复核（docs/01 §7），期间不得宣称「撤销已排空/无在途执行」（§4.6）。
+- 对已产生的 pending 审批：若 grant 被撤销，pending 记录本身不自动批准；作答校验继续按审批/grant 状态裁决（若审批/grant 已撤销 → `revoked` 拒绝迟到作答并关闭记录）。人工作答若在 policy 仍允许范围内且审批未被撤销，仍可由 owner 显式作答（并按下条走执行租约）；但这不来自 pre-grant 自动授权。
 - 撤销/过期不追溯撤销已执行的工具副作用；待核查的外部效果沿用 docs/01 §7 未知效果语义。
+
+### 4.6 执行租约 / fencing / 撤销屏障（「新增」，20-r1 Blocking #1，待 Owner 追认 P1-1）
+
+**与 #111 的诚实关系**：EvoBuddy #111 的 `APPROVAL_GATE` 在单进程内持有批准状态跨 host-handler 执行（`eb-plugin-ext-loader/src/lib.rs:1139-1145`；`82c35e6:1224-1245`），因此其「批准→执行」之间不存在分布式撤销窗口。EvoRemote 的 Controller 与 Runner 跨进程/跨容器，不能在一个进程内持有锁跨越外部工具副作用；**本设计不宣称与 #111 等价，也不通过本地复核冒充等价**。闭合方式是把「授权裁决」与「副作用开始」之间的顺序性显式化为 Controller 权威存储中的租约状态转换与单调 fence；若该机制未实现或 profile 不支持，按下方 fail-closed 准入，不启用自动授权，也不宣称 TOCTOU 闭合。
+
+**对象**：
+
+```text
+ExecutionLease {
+  lease_id, tenant_id, task_id, migration_id, attempt_id, execution_epoch,
+  approval_id, decision_kind: auto_approved | human_answered,
+  grant_id | null, grant_version,
+  policy_version, policy_digest,
+  option_id, option_fingerprint, lease_scope,
+  fence_token,                     // 签发时 attempt.current_fence 的快照
+  state: issued | active | settled | cancelled | revoked | expired,
+  issued_at_unix_ms, expires_at_unix_ms,
+  begun_at_unix_ms | null, settled_at_unix_ms | null,
+  settlement: null | applied | not_applied | unknown,
+  revoke_requested_at_unix_ms | null,
+  outstanding_timeout_at_unix_ms | null,
+  unknown_effect_review_id | null
+}
+```
+
+`fence_token` 是 attempt 级单调递增 uint64（从 1 起）：每次策略收紧/版本变更、grant 撤销/过期/替换、审批撤销、迁移 abort、attempt/epoch 切换或管理性撤权时，在**同一权威事务**中 `current_fence += 1`；所有租约的签发、`begin`、`settle`、事件与审计均携带并校验 `fence_token`，旧 fence 一律拒绝（`fence_mismatch`）。
+
+**固定状态表**（全部经显式状态表，非法转换拒绝并审计；终态不允许复活）：
+
+| from | to | 触发 | 语义 / 副作用许可 |
+|---|---|---|---|
+| `issued` | `active` | Runner 调用 `lease.begin`，权威事务校验通过 | 唯一允许 Runner 开始外部副作用的转换；进入即记为 outstanding decision |
+| `issued` | `revoked` | grant/审批撤销、策略收紧、abort、权限撤权（同事务 `fence_token += 1`） | 未开始副作用；后续 `begin` 必拒 `lease_revoked`（或 `fence_mismatch`） |
+| `issued` | `expired` | `now > expires_at_unix_ms` 或该 attempt 授权过期 | 未开始副作用；`begin` 必拒 `lease_expired` |
+| `issued` | `cancelled` | Runner 在 begin 前明确放弃（如请求已过期/上游取消）且无副作用 | 不产生效果；审计保留 |
+| `active` | `settled` | Runner 调 `lease.settle` 报告结果 | 记录 `settlement`（`applied`/`not_applied`/`unknown`）；释放该 outstanding decision，更新撤销屏障 |
+| `active` | `expired` | `now > lease_timeout` 或撤销屏障截止仍无 settle | **超时转未知效果**：写入 `unknown_effect_review_required` / `unknown_effect_review_id`（docs/01 §7），不得标记为未执行或已撤回；释放屏障为 unknown-effect-escalated |
+| `active` | `revoked` | 不允许直接转换 | 在途 effect 不可被撤回；撤销仅登记 `revoke_requested_at`，等待 settle 或超时进入未知效果复核 |
+
+**`begin` 与撤销的原子排序（核心不变量）**：`lease.begin` 的校验与 `issued→active` 转换、以及撤销/收紧/过期事务的 `fence_token += 1` + issued 租约撤销，必须在**同一权威存储的同一串行化事务/锁**（AGENTS.md 第 6–8 条：持久化存储互斥或 flock/事务序列化；16 线程 × 1200 轮回归与变异验证见 §8 G1）内执行。校验字段：租户/task/migration/attempt/epoch 为当前 owner；审批决定存在且未被撤销；grant 路径仍满足 §4.4 显式绑定（若为 pre-grant）；`lease.state == issued`；`lease.fence_token == attempt.current_fence`；`now <= lease.expires_at`；请求/选项指纹一致；profile 声明支持执行前 gate。因此：
+
+- **撤销先提交** → `current_fence` 递增且该 lease 已 `revoked/expired`，`begin` 校验失败（`lease_revoked`/`lease_expired`/`fence_mismatch`），Runner 不获得 `active`，**不产生外部副作用**。
+- **`begin` 先提交** → 事务返回 `active` 并记录 outstanding decision；随后提交的撤销递增 fence、拒绝任何旧 fence 的新 `begin`/`settle`，但不得把该 `active` 租约改成 `revoked`，而是登记撤销屏障等待其 `settle`；撤销事务/事件不得声称在途效果已撤回，只能表述为 `revocation_pending_unknown_inflight`，直到结算或超时转未知效果复核（`unknown_effect_escalated`）。
+- Runner 不得在 `begin` 成功前把 allow 选项交给 provider；`begin` 失败时不得执行副作用（可按 §5.3/转换表拒绝该请求并保持/进入排队或 Blocked，落审计）。
+
+**撤销屏障**：每个 attempt 持久化 `revocation_barrier { barrier_id, triggered_by, fence_at_trigger, state: draining | drained | unknown_effect_escalated, pending_lease_ids, started_at, deadline }`。当撤销/收紧/过期事务提交后：所有旧 fence 的 `issued` 租约已原子撤销；屏障状态初始为 `draining` 若存在 `active` outstanding leases，否则 `drained`。屏障仅在：所有登记 `active` 租约均 `settled` 时转 `drained`；或到达 timeout 且未结算租约各生成未知效果复核记录后转 `unknown_effect_escalated`。任何 API 响应、审计摘要或迁移步骤凡声称撤销已生效/已无旧授权执行，必须读取屏障状态：`draining` 时返回/记录 `revocation_pending` 且不得声称排空；`unknown_effect_escalated` 时标明未知效果清单。屏障不阻塞已完成的权威状态转换持久化，但阻塞「撤销已完成」的对外声明与依赖排空前提的后续步骤；崩溃重启后从持久记录恢复屏障并继续等待/超时升级。
+
+**Runner 本地执行闸门（同 attempt 串行）**：
+
+1. 每个 attempt 同时至多一个 `active` execution lease；收到 `active` 后，Runner 在本地执行闸门中原子登记该 lease 与 fence，核对当前 attempt/epoch/runtime 状态与 `WaitingApproval` 转换表路径（若需进入/退出 `WaitingApproval` 按既有转换表执行，非法转换拒绝并审计）。
+2. Runner 只把该 lease 绑定的 `option_id` 原样回给 provider，且只应用一次；不得用本地 `AutoApprove` 或缓存推断其它选项/ grant。若把选项交给 provider 失败或确定未发生副作用，调 `lease.settle(not_applied)`；副作用已发生/结果不确定则 `applied`/`unknown`（对应外部效果核查语义）。
+3. Runner 在外部副作用开始前不得提前释放该 lease；若控制通道中断，Runner 不得凭旧 lease 继续开始新的副作用（已有 `active` 的调用按既有运行期容错仅完成该单次动作并在恢复后补 settle；无法确认则按 unknown 结算）。Runner 重启后不重建内存授权，按 Controller 权威 lease 状态核对，未知一律进复核。
+
+**Profile fail-closed 准入（不变量 9）**：运行期 profile 必须声明 `execution_gate: { lease_begin_required: true, adapter: <受支持适配器> }`，且工具宿主在同一执行路径上提供同步 pre-effect 钩子以完成 `lease.begin` 与本地执行闸门；缺少该能力、声明未知/不匹配、或适配器无法在副作用前完成调用时，Controller/ Runner 对相应工具类**不得进入自动批准路径**（`auto` 路径关闭；请求保持 pending 排队或按策略拒绝），落审计 `lease_begin_unsupported`，不得以「Runner 执行前再查一次」降级冒充闭合。M1 隔离实验选项 b 的 profile 若尚未具备该钩子，则 M1 自动授权门保持关闭（仅排队兜底 + 人工作答；人工作答同样经 lease begin），直到实现并满足 §8 G1–G6。
+
+**控制面接线（实现期需在 docs/02 §3 路由表补项）**：除 §4.2 的 grant 路由外，新增 RunnerPrincipal 认证操作 `POST /v1/tasks/{task_id}/leases/{lease_id}/begin` 与 `POST /v1/tasks/{task_id}/leases/{lease_id}/settle`（请求体 `deny_unknown_fields`，含 `attempt_id/execution_epoch/fence_token/idempotency_key`；settle 另含 `settlement`）；`GET /v1/tasks/{task_id}/attempts/{attempt_id}/barrier`（当前 owner 可读）返回撤销屏障/在途租约状态（不泄露跨租户）。跨租户/错误 attempt/旧 fence 的 begin 拒绝且不泄露存在性；路由名可在 M1 实施评审定稿，但原子排序、持久化与 fail-closed 语义不可省略。
 
 ---
 
@@ -276,24 +370,27 @@ EvoRemote 的「指纹」对象从插件的 `{capabilities, execution, content_h
 | 前置禁用/未声明/策略拒绝 | 不入审批态；`disabled` / `undeclared` | 不适用（请求在创建审批前被拒并审计） |
 | 请求级校验（非审批态） | 不适用 | `already_answered` / `unknown_option` / 404 `approval_not_found`/`task_not_found` |
 
+**显式策略 `denied` 的结构化区分（20-r1 Minor #10）**：为保持与 #111 `RejectionReason` 6 枚举兼容，命中策略显式 `denied` 的拒因顶层仍为 `state=disabled, reason=disabled`；同时在错误 `details`、事件与审计中写入结构化 `details: { policy_denied: true, denial_kind: "policy_denied", matched_rule: "<tool_class,logical_path_prefix|null>", policy_version, policy_digest }`；而通用任务禁用/冻结/非当前 owner/Stopping 等使用 `details: { policy_denied: false, denial_kind: "disabled", ... }`。消费方以 `details.policy_denied` + `denial_kind` 区分显式策略拒绝与一般禁用，不依赖自由文本；`undeclared` 亦带 `policy_denied: false, denial_kind: "undeclared"`。该结构化字段同时进入审计/事件（拒绝也落审计，AGENTS 第 13 条）。
+
 ### 5.2 工具请求授权判定矩阵（固定优先级，命中即停）
 
 本表用于 Controller 对 Runner 送达的 `approval request` 做**自动授权裁决**；次日人工作答走 §5.3，不由本表自动批准。
 
 | 顺序 | 条件（同时成立取序号小者） | ApprovalState | 拒因 / 结果 |
 |---|---|---|---|
-| 1 | 任务/attempt 处于禁用、冻结、`Stopping/Stopped`，或请求 epoch/attempt 不是当前 owner | 前置（#111 第 1 步语义） | `disabled`，拒绝并审计（不排队） |
-| 2 | 请求 scope 不在策略声明集合内（未声明工具类/路径越界） | 前置（#111 第 4 步语义） | `undeclared`，拒绝并审计（不排队） |
-| 2a | 请求 scope 命中策略显式 `denied` 项 | 前置 | `disabled`，拒绝并审计（不排队） |
+| 1 | 任务/attempt 处于禁用、冻结、`Stopping/Stopped`，或请求 epoch/attempt 不是当前 owner | 前置（#111 第 1 步语义） | `disabled` + details `{policy_denied:false, denial_kind:"disabled"}`，拒绝并审计（不排队） |
+| 2 | 请求 scope 不在策略声明集合内（未声明工具类/路径越界） | 前置（#111 第 4 步语义） | `undeclared` + details `{policy_denied:false, denial_kind:"undeclared"}`，拒绝并审计（不排队） |
+| 2a | 请求 scope 命中策略显式 `denied` 项 | 前置 | `disabled` + 结构化 details `{policy_denied:true, denial_kind:"policy_denied", matched_rule, policy_version, policy_digest}`，拒绝并审计（不排队）；与条件 1 一般禁用严格区分 |
 | 3 | Controller 权威存储/策略记录/approval 或 grant 记录不可读、损坏，或时钟/授权代际不可判定 | `unavailable` | `integrity_unavailable`，fail-closed 保持阻塞/待核查；不自动批准、不假装成功 |
 | 4 | approval 记录或 grant 被**显式撤销**（含 `policy_superseded` / `migration_aborted` / 权限撤权） | `revoked` | `revoked`，拒绝并审计；不自动批准、不降级为排队 |
 | 5 | 记录绑定与当前状态不一致：policy_version/policy_digest/scope/attempt/epoch/grant_version 失配，或请求绑定后 provider options 指纹变化 | `invalid` | `fingerprint_changed`，拒绝旧授权并审计；按当前有效策略将本请求重新受理（如仍在声明范围则作为新记录排队） |
 | 6 | 无 approval 记录 / 审批仍待决 / 无已兑换 grant / grant 尚未兑换或已过期（自动路径无有效授权）/ 在策略声明内但不在当前 grant scope 内 | `pending` | `not_approved`：持久化 pending 审批记录，Runner 经转换表进入 `WaitingApproval` 排队（不是任务失败） |
-| 7 | 命中有效已兑换 grant，G1–G6 全部 match（本表 1–6 均不命中，且未过期/未撤销），provider options 含显式 `allow_once` 且无未知 kind | `approved` | 不拒绝；自动选择 `allow_once`（仅 `allow_once`）并落 `auto_approved` + 审计 |
-| 7a | 条件 7 的 grant/binding 全匹配，但 provider 仅有 `allow_always` 或含未知 kind | `pending`（不自动通过） | `not_approved` + 审计 `auto_grant_no_allow_once` / `unknown_permission_kind`；进入排队等待人工处理（未知 kind 不应答 allow） |
+| 7 | 命中有效已兑换 grant，且显式运行期绑定字段全部成立：`state==redeemed`；同 tenant/task/migration；`redeemed_attempt_id==attempt_id`；`redeemed_epoch==execution_epoch`；`policy_version/policy_digest` 等于 attempt 当前有效策略；`grant_version` 等于当前代际；未撤销；`now<=expires_at`；scope 覆盖请求；provider options 全部 kind ∈ `{allow_once,allow_always,reject_once,reject_always}`、`option_id` 非空唯一且恰有一个 `allow_once` | `approved` | 不拒绝；持久化 `auto_approved`（仅选择该唯一 `allow_once`）+ 签发 `ExecutionLease(issued)` + 审计；Runner 必须 `lease.begin` 成功后才执行（§4.6） |
+| 7a | 显式运行期绑定字段全匹配（或条件 6 排队场景），但 provider options 含未知/缺失 kind、重复 `option_id`、零个/多个 `allow_once`（如仅有 `allow_always` 或仅 reject 类） | `pending`（不自动通过） | `not_approved` + 审计原因：`unknown_permission_kind` / `duplicate_option_id` / `auto_grant_no_allow_once` / `multiple_allow_once`；进入排队等待人工处理（未知 kind 不应答 allow；多个 `allow_once` 不猜测） |
 
 说明：
 
+- **运行期显式绑定字段而非 G1–G6**（20-r1 Major #6）：commit 兑换表（§4.3）中的 G4 要求 grant 为 `issued`，而运行期只接受已兑换的 `redeemed` grant 且要求 `redeemed_attempt_id/redeemed_epoch` 与当前一致；因此本表条件 7 逐项列出运行期字段，不复用歧义的「G1–G6」表述。provider kind 接受集精确为 `{allow_once, allow_always, reject_once, reject_always}`；自动路径还须 option_id 唯一且恰有一个 `allow_once`，reject/no-op 等已知选项并存不造成歧义；未知/缺失 kind、多个/零个 `allow_once` 均不自动批准。
 - **优先级要点**：显式撤销（序号 4）与绑定失配（序号 5）必须先于「无有效授权 → pending」（序号 6）判断；否则被撤销的 grant 会被误归为排队，违反 docs/14 §3「grant 过期/撤销生效后旧授权被拒」。
 - **过期在运行期矩阵中的归类**：未兑换/已过期的 pre-grant 不构成有效授权，归 `pending`/`not_approved` 并走排队（序号 6）；在 commit 兑换接口上按 §4.3/§5.4 给出具体拒绝原因 `grant_expired`，在人类作答接口上保留既有 `expired`（见 §5.3）。这样既不把过期误报为指纹篡改或撤销，也保持 #111 五态枚举不被扩张。
 - **拒因落审计**：条件 1–6 与 7a 的拒绝/降级都要落审计与持久拒因记录（对齐 #111 兜底记录）；审批 DTO 与事件不泄露秘密。
@@ -314,7 +411,7 @@ EvoRemote 的「指纹」对象从插件的 `{capabilities, execution, content_h
 | 7 | 请求绑定的 `policy_version/policy_digest` ≠ 当前 attempt 有效策略 | `fingerprint_changed`（「新增」，对齐 #111 映射） |
 | 8 | `body.grant_version` ≠ 审批记录 `grant_version`，或 ≠ 当前授权代际 | `stale_grant_version`（既有 + 补 current 代际校验） |
 | 9 | `option_id` 不在审批记录的 options 中 | `unknown_option`（既有） |
-| 10 | 全部通过 | 接受；仅当 Runner 当前仍为 `WaitingApproval` 且 epoch/attempt 匹配时 Runner 应用，否则 Runner 拒绝并落审计 |
+| 10 | 全部通过 | 接受并在同一持久事务签发 `ExecutionLease(issued)`（绑定所选 allow `option_id` 指纹与当前 `fence_token`；拒绝类选项不签发）；仅当 Runner 当前仍为 `WaitingApproval` 且 epoch/attempt/fence 匹配且 `lease.begin` 原子返回 `active` 时 Runner 才应用，否则 Runner 拒绝并落审计（§4.6） |
 
 批处理语义：「新增」多作答逐条独立验证与原子提交；不因一条失败回滚其它条；每个拒绝都落审计；同一条并发作答先到持久者生效、后到者按 `already_answered` 拒绝并审计。
 
@@ -337,10 +434,10 @@ EvoRemote 的「指纹」对象从插件的 `{capabilities, execution, content_h
 
 ## 6. 排队兜底（无人值守审批队列）
 
-- **持久记录**：每个权限请求在 Controller 权威状态落一条 `ApprovalRecord`（`approval_id` 为稳定幂等键，绑定 tenant/task/attempt/epoch/grant_version/policy_version+digest/scope/description/options/expires_at/created_at/status）。记录落盘成功后才通知 Runner 进入等待；落盘失败不进入 `WaitingApproval`、不执行工具、返回显式失败并审计（persist-first）。
+- **持久记录**：每个权限请求在 Controller 权威状态落一条 `ApprovalRecord`（`approval_id` 为稳定幂等键，绑定 tenant/task/attempt/epoch/grant_version/policy_version+digest/scope/description/options/expires_at/created_at/status；options 保留原始 `kind` 字符串）。幂等域与查重顺序按 §4.1a（跨重启稳定、fingerprint 内生、查重先于 gate、冲突审计、保留策略）；同一 attempt 仅允许一个活跃 `ApprovalRecord`/执行租约，禁止并行迁移/并行兑换。记录落盘成功后才通知 Runner 进入等待；落盘失败不进入 `WaitingApproval`、不执行工具、返回显式失败并审计（persist-first）。
 - **运行期转换**：Runner 通过 `transition_attempt` 执行 `Running → WaitingApproval`，落 applied 审计与 `approval_waiting` 事件；期间停止派发新副作用、保持心跳与控制通道可恢复、不退出、不释放执行权、不新建 writer。作答/过期/拒绝后经转换表 `WaitingApproval → Running`（或 `Blocked`/`Stopping`），非法转换拒绝并审计。
-- **离线语义**（docs/02 §7）：笔记本离线时审批保持 `pending` 直到 `expires_at`；默认不自动批准，也不静默自动拒绝。到期由 Controller 原子置过期、发 `cancelled/deny` 裁决给 Runner（不得执行工具）；Runner 记 `approval_expired`、转回 `Running` 并把拒绝结果交给 Agent（Agent 可继续其它不越权工作或进入 Blocked）；审计留痕。
-- **次日批量作答**：桌面重新上线后按 task/attempt 列出 pending 队列，逐条提交 `option_id`；校验按 §5.3；作答持久化后事件 `approval_answered`，Runner 下次拉取/通知时校验后应用；旧 epoch/attempt、过期、撤销后的作答一律拒绝并审计。
+- **离线语义**（docs/02 §7）：笔记本离线时审批保持 `pending` 直到 `expires_at`；默认不自动批准，也不静默自动拒绝；已有 `active` 租约的在途效果在离线/超时后按 §4.6 未知效果复核，不宣称撤回。到期由 Controller 原子置过期、发 `cancelled/deny` 裁决给 Runner（不得执行工具）；Runner 记 `approval_expired`、转回 `Running` 并把拒绝结果交给 Agent（Agent 可继续其它不越权工作或进入 Blocked）；审计留痕。
+- **次日批量作答**：桌面重新上线后按 task/attempt 列出 pending 队列，逐条提交 `option_id`；校验按 §5.3（幂等域 §4.1a）；作答持久化并签发 `ExecutionLease(issued)`（仅 allow 选项）后事件 `approval_answered`，Runner 下次拉取/通知时校验并完成 `lease.begin` 后才应用，结束后 `lease.settle`；旧 epoch/attempt/fence、过期、撤销后的作答一律拒绝并审计；撤销屏障按 §4.6 观察在途租约。
 - **重启与恢复**：Controller 重启不丢 pending 记录；启动时对账（同 attempt 仍等待则保持队列；已过期则补落过期/关闭；attempt 已终止/被新 epoch fencing 则关闭 `invalid`/`revoked` 并审计，不复活旧请求）。Runner 重启按既有 attempt 恢复语义重新连接，不基于本地内存重建审批。
 - **队列可见性与公平性**：按任务/attempt 查询；多请求同一 attempt 串行排队（一次只有一个活跃 `WaitingApproval` 决策，或队列 FIFO 记录多个请求，但不并发自动批准多个）；事件/审计保留到 M1 留证所需期限。
 - **C 条件边界**：排队是兜底，不是「夜间无需人工交互」的通过依据；M1 实跑核心任务必须在 pre-grant 范围内达成 0 人工自动通过并留审计链（docs/14 §3 验收门）。
@@ -381,19 +478,31 @@ EvoRemote 的「指纹」对象从插件的 `{capabilities, execution, content_h
 | A1 | 包内 policy 摘要校验 | 篡改 `approval_policy` 任一字段但保留旧 digest / 缺字段 / 未知字段 / 未知枚举 → validate 拒绝（HTTP 422，category=policy），不签发 Ready 凭据 |
 | A2 | 策略收紧与放宽 | 同 task 用旧 version 提交放宽内容 → 拒绝 `policy_widening`；上级策略 `denied` 被包内声明放宽 → 拒绝 |
 | A3 | 网络边界绑定 | `egress_profile_id` 未登记或摘要不匹配 → validate 拒绝 |
+| A4 | grant TTL 强制数值上限（20-r1 m9） | `approval_policy.grant_policy.max_ttl_seconds` 缺失/非整数/`<=0`/`>28800` → validate 拒绝 `invalid_category_content` details `grant_policy_invalid`；签发 TTL 超 `min(max_ttl_seconds,28800)` 秒 → 拒绝 `grant_ttl_exceeds_bound` 并审计；等于上限允许；该字段进入 policy digest 与 Ready 凭据链 |
+| A5 | 有界 JSON 解析（20-r1 m8/Blocking #3） | `approval_policy` 原始 JSON >1 MiB、嵌套深度 >32、节点数 >50000 → validate 拒绝 `invalid_category_content` details `bounds_exceeded`；未知顶层/嵌套字段与重复键拒绝；非标量/不可哈希 ID 不崩溃并结构化拒绝 |
+| B5 | 幂等域（P2-1） | 同 key 同内生 fingerprint 跨重启重放原响应且不重复落业务审计/转换；同 key 不同内容 → `idempotency_conflict` + 审计；跨租户/跨主体同 key 不命中；查重先于 gate；调用方提供 fingerprint 字段被 `deny_unknown_fields` 拒绝；保留策略与并发首次请求原子裁决有回归 |
 | B1 | grant 签发子集 | scope 含 `requires_approval`/`denied`/未声明项 → 签发拒绝 `undeclared`/`disabled`，留审计 |
 | B2 | commit 兑换原子性 | 正常 commit 后 grant=`redeemed` 且绑定新 `attempt_id`/epoch；commit 持久化失败回滚：grant 仍 `issued`、迁移不前移、无部分生效 |
 | B3 | 过期/撤销兑换 | `issued→expired` 后 commit → `grant_expired` 拒绝 + 审计；`issued→revoked` → `grant_revoked`；重复 commit 幂等重放不二次兑换 |
 | B4 | 凭据绑定 | Ready/commit 凭据绑定 `policy_version + policy_digest + grant_id/grant_version`；跨迁移/跨 epoch 复用 grant 或交付旧 digest 被拒并审计 |
 | C1 | 范围内自动通过 | 有效 grant 覆盖的 `fs_write`/terminal 请求 0 人工自动通过，只选 `allow_once`，事件/审计链（`approval_requested`/`auto_approved`/`grant_redeemed`）完整，副作用落地 |
-| C2 | 仅 `allow_always`/未知 kind | 不自动批准（`auto_grant_no_allow_once`/`unknown_permission_kind`），进入 `WaitingApproval` 排队，不产生副作用 |
+| C2 | provider-kind 精确集与歧义 | 精确接受集 `{allow_once,allow_always,reject_once,reject_always}` + 唯一非空 `option_id` + 恰一个 `allow_once` 才自动；未知/缺失 kind、多个/零个 `allow_once`、仅 `allow_always`/reject、重复 `option_id` 均不自动批准并落对应审计原因，进入 `WaitingApproval` 排队，不产生副作用；已知 reject/no-op 并存且恰一个 `allow_once` 可自动 |
+| C3 | 执行租约 begin/撤销顺序 | 撤销/收紧/过期先提交 → `begin` 必拒（`lease_revoked`/`lease_expired`/`fence_mismatch`），Runner 不获得 `active`、无副作用开始、拒绝落审计；`begin` 后撤销 → 租约为 outstanding decision，屏障等待 settle 或超时转未知效果复核，不声称撤回/排空 |
+| C4 | fail-closed profile 准入 | profile 缺 `execution_gate.lease_begin_required=true`/适配器不支持/无同步 pre-effect 钩子 → 不启用自动授权，请求排队或拒绝并审计 `lease_begin_unsupported`，绝不本地复核降级；人工 allow 作答同样须 lease begin |
 | D1 | 范围外排队 | 策略声明为 `requires_approval` 的请求 → `WaitingApproval`（运行期状态，不是迁移 phase、不是失败）；无副作用派发；重启 Controller/Runner 后队列仍在 |
 | D2 | 离线/过期 | 客户端离线期间保持 pending；到达 `expires_at` 自动关单、不自动批准、不执行工具、落审计 |
 | E1 | 迟到作答 | 过期后作答 `expired`；撤销后作答 `revoked`；旧 epoch `stale_epoch`；旧 attempt `stale_attempt`；旧 grant_version `stale_grant_version`；策略变更 `fingerprint_changed`；跨租户不可见 |
 | E2 | 多选项保真 | 多选项 provider 选项集合原样保存；作答按 `option_id` 映射；不得压缩为单一 allow/deny |
 | E3 | 策略收紧运行期裁决 | 收紧后未兑换 grant 自动 `revoked`，已兑换 grant 下次自动请求按矩阵拒绝/排队；旧版本待决作答被拒；拒绝全落审计 |
 | F1 | 秘密与边界 | 审批 DTO/事件/审计不含秘密值；`requested_host_invoke` 申请 4 条 `mutation=true` 任一 → 422 `host_invoke_gated`；读路径仍可用 |
+| E4 | 显式策略拒绝结构化区分（20-r1 m10） | 命中 `denied` 项：顶层 `disabled` + details `{policy_denied:true, denial_kind:"policy_denied", matched_rule, policy_version, policy_digest}` 并落审计；通用任务禁用：`{policy_denied:false, denial_kind:"disabled"}`；二者可机器区分 |
 | F2 | C 条件纪律 | 预授予范围内审批 0 人工通过并有审计链；整夜仅排队不被记录为 C 条件通过 |
+| G1 | 并发排序与变异验证（Blocking #1，AGENTS 6–8） | 16 线程 × 1200 轮并发 revoke/tighten/expire 与 `lease.begin` 压测：不变式「撤销提交后无旧 fence begin 成功；无副作用在未获 active 时开始」零违反；改回 check-then-act/无原子串行或允许撤销后 begin 的旧实现（变异）必须使该回归失败（记录变异验证）；flock/权威存储持锁者不得 unlink 锁文件（若用 flock） |
+| G2 | fence 单调与时间/状态 | 每次撤销/收紧/过期/切换递增 `current_fence`；旧 fence 的 begin/settle/事件一律 `fence_mismatch`；active 租约不可直接转 revoked；非法状态转换拒绝并审计 |
+| G3 | active outstanding 屏障 | begin 先于撤销时屏障 `draining` 直至 settle→`drained` 或超时→`unknown_effect_escalated` 并生成未知效果复核（docs/01 §7）；draining 时对外不得声称撤销完成/已排空；崩溃重启恢复屏障 |
+| G4 | TTL 与过期竞态 | `issued` 租约到期 `begin` 拒绝 `lease_expired`；`active` 租约超时不能当成未执行，必须转未知效果复核；grant 过期/撤销时同事务撤销 issued 租约并递增 fence |
+| G5 | Runner 崩溃/重启 | active 租约在 Runner 重启后不基于本地内存重建；未 settle 到期转未知效果复核；重复 settle 幂等（同 lease/同 fingerprint 返回原结果；冲突拒绝） |
+| G6 | 人工作答/租约绑定 | 人工作答接受事务签发的 lease 绑定所选 option、当前 attempt/epoch/fence 与 policy digest；apply 前必须 begin；旧 epoch/attempt/fence 或撤销后作答被拒并审计 |
 
 ---
 
@@ -407,9 +516,54 @@ EvoRemote 的「指纹」对象从插件的 `{capabilities, execution, content_h
 | docs/14 §3 策略版本收紧不可放宽；旧 grant/迟到答案拒绝 | 一致；收紧原子递增版本并撤销旧 grant | §3.3、§3.4、§5 |
 | docs/02 §7 审批 DTO 不含秘密、多选项不压缩、离线不自动批准、迁移不携带 responder、旧批准重验 | 一致 | §2、§4.4、§6、§7.2 |
 | docs/01 §5.2 policy 类目（工具/路径/网络/资源/审批范围） | 一致；如实说明 §5.2 是状态包类目而非完整审批章 | 文首核对、§3.1 |
-| #111 闸门 state 枚举与拒因 | 复用 5 态 + 6 拒因命名/语义；前置条件 disabled/undeclared 顺序一致；过期归类 pending/not_approved，作答/兑换保留具体 reason | §5.1–§5.4 |
-| #111 兜底记录/拒因审计/TOCTOU 复核形态 | 采用：拒绝全落审计 + Runner 应用前复核 | §4.4、§5.2 |
+| #111 闸门 state 枚举与拒因 | 复用 5 态 + 6 拒因命名/语义（顶层不扩张枚举）；前置条件 disabled/undeclared 顺序一致；显式策略 denied 以结构化 details `policy_denied` 区分；过期归类 pending/not_approved，作答/兑换保留具体 reason | §5.1–§5.4 |
+| #111 兜底记录/拒因审计 | 采用：拒绝全落审计、持久拒因记录；不把单进程内 `APPROVAL_GATE` 当作跨进程等价物 | §5.1、§5.2 |
+| 运行期撤销/执行 TOCTOU（#111 等价声明） | **不宣称与 #111 等价**；净新增 §4.6 执行租约/fencing/begin 原子排序/撤销屏障与 fail-closed profile 准入；**本轮为设计，尚未实现**，实现须先通过 §8 G1–G6（含 16×1200 并发与变异验证）才可宣称该不变量成立 | §1、§4.4、§4.6、§8 |
+| provider-kind 精确集与歧义 | 已知集 `{allow_once,allow_always,reject_once,reject_always}`，恰一个 `allow_once`+唯一 option_id 才自动；未知/缺失/多个/仅 allow_always/reject 不自动；不选 allow_always | §2 5a、§4.4、§5.2 |
+| grant TTL 强制上限 | `grant_policy.max_ttl_seconds` 必填整数 `1..28800`，进 digest/Ready 链；签发超限 `grant_ttl_exceeds_bound` | §3.1、§3.3、§4.1、§4.2 |
+| 幂等域（P2-1） | 键空间含租户/主体/操作/资源；内生 fingerprint；查重先于 gate；冲突审计；跨重启与保留策略；禁并行迁移 | §4.1a、§6、§8 B5 |
+| 有界输入 | approval_policy 1 MiB/深度 32/节点 50000、拒未知键/重复键/非标量 ID | §3.3、§8 A5 |
 | #110 指纹+fail-closed+版本重审形态 | 采用为 policy digest + 版本单调 + fail-closed；不复用插件对象 | §3、§7.2 |
 | EvoPlugin-Spec PR#9 §6.7 / PR#10 授权面边界 | 明确分离；`mutation=true` 4 条未开放不阻塞 M1，且不被打开发；validate 拒绝 `host_invoke_gated` | §7 |
 | 既有实现差距如实标注 | 已列：policy 正文缺失、digest 未重算、无 grant、answer 缺 revoked/current grant 校验、Runner AutoApprove 本地模式待替换 | §1、§5、§9 |
-| 零产品代码改动 | 满足（仅新增文档，脚本另见 docs/18） | git diff 核对 |
+| 零产品代码改动 | 满足（仅文档修订与 docs/18 探针脚本/白名单草案；未改产品代码） | git diff 核对 |
+| 20-r1 Owner 追认项 | 已列 §10 待 Owner 追认清单（P1-1/P2-1 等）；不静默生效 | §10、§11 |
+
+---
+
+## 10. 待 Owner 追认清单（20-r1 要求，标记「待 Owner 追认」）
+
+下列事项是本轮为闭合 20-r1 审核而采用的设计/默认值，属于净新增能力或需 Owner 明确追认的实施范围；在追认前它们以本文明示的 fail-closed 默认形式约束实现（不静默放宽、不宣称未实现的能力已生效）：
+
+| ID | 事项 | 本文当前默认（已写入） | 追认状态 |
+|---|---|---|---|
+| P1-1 | 执行租约 / fencing / 撤销屏障方案（20-r1 Blocking #1） | Controller 签发 `ExecutionLease` + 单调 `fence_token`；所有 allow 决定（自动 + 人工）执行前经 `lease.begin` 原子排序；撤销屏障等待 settle/超时转未知效果复核；profile 无 pre-effect 钩子 fail-closed；新增 lease 路由与并发回归 G1–G6。实现属净新增、范围较大，需 Owner 追认方案与实现计划 | **待 Owner 追认** |
+| P2-1 | 幂等域作用域与保留策略（AGENTS #12） | 键空间 `(tenant_id, authenticated_principal_id, operation, resource_scope, idempotency_key)`；内生 fingerprint；查重先于 gate；冲突 `idempotency_conflict`；保留至迁移终态后至少 30 天；跨重启持久；并发首次请求原子裁决；禁并行迁移。保留期具体天数与清理策略需 Owner 追认 | **待 Owner 追认** |
+| P1-2 | 人工作答 allow 也经执行租约 begin（docs/02 §11.4） | §4.4 第 6 条 + §5.3 第 10 步把人工 allow 作答纳入 lease begin/settle 与撤销屏障；扩大租约适用面，需 Owner 追认 | **待 Owner 追认** |
+| P1-3 | 新增控制面路由 | grant 签发/撤销与 `leases/{id}/begin|settle`、`barrier` 查询路由（§4.2、§4.6）；最终路由名/线类型在 M1 E2/E6 实现评审定稿，需 Owner 追认接线范围 | **待 Owner 追认** |
+| P3-1 | provider-kind 精确接受集与歧义规则（20-r1 Major #6） | `{allow_once, allow_always, reject_once, reject_always}` + 唯一 `option_id` + 恰一个 `allow_once`；未知/缺失/多个/仅 allow_always/reject 不自动并排队审计；不选 `allow_always` | **待 Owner 追认** |
+| P3-2 | 显式策略 `denied` 结构化 details（20-r1 Minor #10） | 顶层保持 `disabled`（#111 枚举不扩张），details 增加 `policy_denied/denial_kind/matched_rule/policy_version/policy_digest` 区分一般禁用；需 Owner 确认外部消费方契约 | **待 Owner 追认** |
+| P3-3 | 证据容器外交付与 Attestation 口径（20-r1 Major #5，详见 docs/18） | 证据须容器外收集/交付、Owner 对原始日志摘要 attest；`deny_proxy_env` 为自观测项豁免外部拒绝事件证据；需 Owner 追认交付流程与豁免 | **待 Owner 追认** |
+| P3-4 | grant TTL 硬上限数值 28800 秒（20-r1 Minor #9） | 已设为强制数值上限（非开放建议）；值 28800s 作为 M1 默认硬上限，若 Owner 需要不同组织上限应通过策略上限收紧；本项作为已采用的 M1 数值请 Owner 追认记录 | **待 Owner 追认（已强制生效，非开放项）** |
+
+说明：`grant_policy.max_ttl_seconds` 的必填性与 `1..28800` 校验（§3.1/§3.3）已作为强制设计生效，不存在「待 Owner 确认上限是否存在」的开放建议；上面仅记录具体数值 28800s 的追认纪要。
+
+## 11. 20-r1 复核修订对照表
+
+复核全文：`https://github.com/c2j/EvoRemote/pull/20#issuecomment-7940575111`（20-r1，verdict RequestChanges）。逐项落实位置（脚本/白名单文档见 docs/18）：
+
+| 复核项 | 级别 | 本轮修订 | 位置 |
+|---|---|---|---|
+| #1 运行期撤销/执行 TOCTOU 未闭合，「#111 等价」失实 | Blocking | 撤回等价宣称；新增 Controller `ExecutionLease` + 单调 `fence_token` + `issued→active` 原子 begin/撤销排序 + outstanding decision 撤销屏障 + 超时未知效果复核 + profile fail-closed + 人工 allow 同路径；新增 G1–G6 并发/变异验收；列为 P1-1 待 Owner 追认 | §0、§1、§2（术语/不变量 8–9）、§4.4、§4.5、§4.6、§5.3、§8 C3–C4/G1–G6、§9、§10 P1-1/P1-2 |
+| #2 Resolver 集合等值审计（多余 resolver 必须失败 + 回归） | Blocking | docs/18 改为精确集合相等（规范化 `/etc/resolv.conf` 实际 nameserver 集合 == 配置 DNS allowlist hosts 集合，多/少均 fail）；`probe_egress.py` `evaluate_run` 精确比较并输出 extra/missing；自测含多余/缺失 resolver 回归 | docs/18 rev 2；`experiments/m1/egress-whitelist/probe_egress.py`（`evaluate_run`） |
+| #3 不可信 JSON 有界（字节/深度/节点 + 不可哈希 ID + 三类回归） | Blocking | docs/17 §3.3 与 docs/18 探针输入设 1 MiB/深度 32/节点 50000 上限；`probe_egress.py` 有界读取、字符串感知深度预扫、重复键拒绝、迭代节点计数、标量 ID 校验先于集合/字典插入、捕获 `ValueError/RecursionError/TypeError/MemoryError` 退出 64；自测覆盖三类恶意输入 | §3.3、§8 A5；docs/18；probe_egress.py 自测 |
+| #4 绕过面清单补全（反向 DNS rebinding、UDP/QUIC 443、任意非白名单 DNS/DoH、代理环境变量/透明代理、ICMP 默认拒绝） | Major | docs/18 新增 D13–D19 用例（共 24 deny 用例）；脚本新增 `deny_tls_rebind`、`deny_udp`、`deny_icmp`、`deny_proxy_env` 探针与配置校验；透明代理/DNS 隧道/ICMPv6/内容层等无法在本探针闭合的项明确列为 residual risk（不宣称已覆盖） | docs/18 rev 2；whitelist JSON（24 deny，digest 更新）；probe_egress.py |
+| #5 证据防伪造（认证/哈希、脚本 SHA-256 入报告与归档、时间窗绑定探针运行、容器外交付或 Owner attestation 原始日志摘录） | Major | 证据 schema v2：顶层/事件/窗口/delivery 精确键集（拒未知键）；`probe_script_sha256` 入报告/归档，归档含脚本副本、原始证据、摘要；事件时间戳在探针窗口内、窗口覆盖探针运行、`attested_at >= window_end`；容器外收集/交付字段 + Owner attestation；原始日志摘录摘要校验；`deny_proxy_env` 自观测豁免 | docs/18 rev 2；probe_egress.py（`EVIDENCE_SCHEMA_VERSION=2`、`validate_evidence`、self-test） |
+| #6 grant 条件歧义（G1–G6 混用）+ provider-kind 精确集合 | Major | §5.2 条件 7 改为显式运行期绑定字段（state=redeemed、attempt/epoch、policy digest、grant_version、未撤销、过期、scope 覆盖）；§4.4 给出精确 kind 集与唯一 `allow_once`/唯一 option_id 规则及失败审计原因；不选 `allow_always` | §2 5a、§4.4、§5.2、§8 C2、§10 P3-1 |
+| #7 `probe_allow_tls_http()` 未按条目 `tls_min_version`（硬编码 1.2，TLS1.3-only profile 假通过） | Minor | 白名单每条 TLS 条目 `tls_min_version ∈ {TLSv1.2,TLSv1.3}`；`probe_allow_tls_http` 按条目设置 SSLContext 最低版本并校验协商版本满足最低要求；配置校验强制该字段；自测含 TLS1.3-only 校验分支 | docs/18；whitelist JSON；probe_egress.py（`_allowlist_tls_min_version`、`_tls_version_meets`、self-test） |
+| #8 证据顶层/事件/窗口对象未知键 | Minor | schema v2 定义精确键集：顶层/事件/窗口/delivery 多余或缺失键均 reject；`precheck_evidence_input` 畸形类型退出 64；自测覆盖未知键回归 | docs/18；probe_egress.py（`EVIDENCE_TOP_KEYS`、`EVENT_KEYS`、`WINDOW_AUDIT_KEYS`、`DELIVERY_KEYS`、self-test） |
+| #9 grant 过期上限强制数值（移除开放建议/Owner 确认） | Minor | §3.1 `grant_policy.max_ttl_seconds` 必填整数 `1..28800`；§3.3 validate 校验 `grant_policy_invalid`；§4.1/§4.2 签发超限 `grant_ttl_exceeds_bound`；移除「建议/owner 审阅时确认」开放表述；入 digest/Ready 链；§10 仅作数值追认纪要 | §3.1、§3.3、§4.1、§4.2、§8 A4、§10 P3-4 |
+| #10 显式策略拒绝结构化 detail `policy_denied` | Minor | 顶层保持 `disabled`（#111 枚举）；details 增 `{policy_denied:true, denial_kind:"policy_denied", matched_rule, policy_version, policy_digest}`；与一般禁用 `{policy_denied:false, denial_kind:"disabled"}` 及 undeclared 区分，落审计/事件；新增 E4 验收 | §5.1、§5.2、§8 E4、§10 P3-2 |
+| Owner 追认清单（P1-1、P2-1 等） | Owner | 新增 §10「待 Owner 追认清单」条目表（P1-1 租约方案、P2-1 幂等域、P1-2/P1-3/P3-1..P3-4） | §10 |
+
+注：任务简报写「Minor×7」，实读 20-r1 评论（`gh api repos/c2j/EvoRemote/issues/comments/7940575111`）实际列出 Minor #7–#10 共 4 项；本表按评论原文逐项覆盖（另含 Blocking #2/#3 对应的 docs/18 脚本项与 Owner 追认项）。
