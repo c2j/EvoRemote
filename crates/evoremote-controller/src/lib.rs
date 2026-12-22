@@ -67,6 +67,10 @@ pub const DEFAULT_AUDIT_RETENTION_EVENTS: usize = 10_000;
 pub const OWNER_LOCK_FILE: &str = "owner.lock";
 
 pub mod session_portability;
+pub mod registry;
+pub mod package;
+pub mod execution;
+pub mod daemon;
 
 /// Persisted controller state. Private: callers can only change it through
 /// the checked operations on [`Controller`].
