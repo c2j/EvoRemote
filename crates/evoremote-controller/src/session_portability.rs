@@ -1644,7 +1644,7 @@ pub fn rebuild_artifacts(
 /// any failure the temp file is removed and the destination is untouched —
 /// no write happens through a symlinked destination or parent directory.
 #[cfg(unix)]
-fn write_contained(workspace: &Path, relative: &str, bytes: &[u8]) -> Result<(), AdapterError> {
+pub(crate) fn write_contained(workspace: &Path, relative: &str, bytes: &[u8]) -> Result<(), AdapterError> {
     use std::ffi::{CString, OsStr};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
@@ -1851,7 +1851,7 @@ fn write_contained(workspace: &Path, relative: &str, bytes: &[u8]) -> Result<(),
 }
 
 #[cfg(not(unix))]
-fn write_contained(workspace: &Path, relative: &str, bytes: &[u8]) -> Result<(), AdapterError> {
+pub(crate) fn write_contained(workspace: &Path, relative: &str, bytes: &[u8]) -> Result<(), AdapterError> {
     let error = |reason: String| AdapterError::Io(std::io::Error::other(reason));
     let normalized = normalize_relative_path(relative)
         .map_err(|reason| error(format!("{relative:?}: {reason}")))?;

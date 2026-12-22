@@ -4693,3 +4693,49 @@ fn legacy_state_with_recovery_credential_fields_loads_and_drops_them_on_rewrite(
         .iter()
         .all(|fence| fence.get("recovery_credential_id").is_none()));
 }
+
+#[test]
+fn daemon_accepts_delayed_requests_without_inheriting_nonblocking() {
+    let env = TestEnv::new("nonblock");
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let mut stream = TcpStream::connect(addr).expect("connect daemon");
+    stream
+        .set_read_timeout(Some(Duration::from_millis(1000)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut early = [0u8; 512];
+    match stream.read(&mut early) {
+        Ok(0) => panic!("daemon closed the connection before receiving a request"),
+        Ok(read) => panic!(
+            "daemon responded before any request bytes were sent (accepted stream inherited nonblocking?): {}",
+            String::from_utf8_lossy(&early[..read])
+        ),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) => {}
+        Err(error) => panic!("unexpected pre-request read error: {error}"),
+    }
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let request = format!(
+        "GET /v1/capabilities HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        env.token
+    );
+    stream
+        .write_all(request.as_bytes())
+        .expect("write delayed request");
+    stream.flush().unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read delayed response");
+    let response = String::from_utf8_lossy(&raw);
+    assert!(
+        response.starts_with("HTTP/1.1 200 "),
+        "delayed request must succeed after accept normalization, got: {response}"
+    );
+}
