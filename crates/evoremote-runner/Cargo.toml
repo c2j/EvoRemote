@@ -1,0 +1,26 @@
+[package]
+name = "evoremote-runner"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+evoremote-protocol = { version = "0.1.0", path = "../evoremote-protocol" }
+evoremote-controller = { version = "0.1.0", path = "../evoremote-controller" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[[bin]]
+name = "evoremote-fake-acp-agent"
+path = "src/bin/fake_acp_agent.rs"
+
+[[bin]]
+name = "evoremote-runner-lock-probe"
+path = "src/bin/lock_probe.rs"
+
+[[bin]]
+name = "evoremote-process-tree-fixture"
+path = "src/bin/process_tree_fixture.rs"
