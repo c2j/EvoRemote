@@ -98,6 +98,17 @@ id_type!(AgentId);
 id_type!(AgentVersion);
 id_type!(StreamEpoch);
 id_type!(ToolClass);
+id_type!(DeviceId);
+id_type!(PlatformInstanceId);
+id_type!(UploadId);
+id_type!(CredentialId);
+id_type!(CaptureId);
+id_type!(ToolCallId);
+id_type!(IntentId);
+id_type!(ControlSessionId);
+id_type!(OperationId);
+
+pub mod e2;
 
 /// Wire protocol version. Deserialization fails for any version other than
 /// [`API_VERSION`], so handlers never see a request in an unknown dialect.

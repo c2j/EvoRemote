@@ -1,0 +1,5117 @@
+//! Net-new execution-right transaction core for the networked controller.
+//!
+//! This is deliberately not the legacy [`crate::Controller`] state machine:
+//! the legacy crate remains the local handoff skeleton, while this module owns
+//! the authoritative execution-right transaction store exposed by the daemon.
+//!
+//! Invariants:
+//! - Every mutation is computed on a cloned candidate, persisted atomically
+//!   (private temp file, fsync, rename) and only then applied in memory.
+//!   Persistence failure leaves memory and disk unchanged and latches an
+//!   explicit service-blocked state.
+//! - `owner`, `execution epoch`, target attempt, platform instance binding and
+//!   the one-time start intent are written in one authoritative record. A
+//!   commit is one durable transition; a failed persist cannot leave partial
+//!   execution rights behind.
+//! - External command surface has named operations only. There is no generic
+//!   phase-transition operation; phase advances are internal effects of
+//!   named, evidence-checked operations.
+//! - Release and commit evidence are verified before rights change. Credentials
+//!   are bound to migration/task/epoch/manifest/image/policy and are single-use
+//!   with expiry; rejected evidence and rejected callers are audited.
+//! - Old epochs are persistently fenced. A fence is written on source release
+//!   and retained across commit/restart. Old epoch credentials, start messages
+//!   and write requests are rejected and audited. A commit reply loss never
+//!   unfreezes the source. SourceReleased has no abort edge in the transition
+//!   table (`released_source_is_never_aborted_on_any_path`), so no recovery
+//!   credential is issued and source unfreeze remains denied.
+//! - Runner control identities are bound to the controller incarnation.
+//!   Restart rotates the incarnation and revokes old runner credentials.
+
+use crate::package::{self, PackageRejection};
+use crate::registry;
+use evoremote_protocol::e2::*;
+use evoremote_protocol::{
+    ApprovalId, ApprovalOption, ApprovalScope, AttemptId, CaptureId, CredentialId, EventId,
+    ExecutionId, ExecutionOwner, IdempotencyKey, IntentId, MigrationId, MigrationPhase,
+    OperationId, OwnerKind, PlatformInstanceId, RunnerId, TaskId, TenantId, ToolClass, UploadId,
+    UserId, valid_sha256,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const AUTHORITY_SCHEMA_VERSION: u32 = 1;
+pub const UPLOAD_CHUNK_SIZE: usize = 64 * 1024;
+pub const MAX_PACKAGE_SIZE: u64 = 16 * 1024 * 1024;
+pub const MAX_CHUNKS: usize = 256;
+pub const MAX_EVENT_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_IDEMPOTENCY_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ProtocolError {
+    pub code: String,
+    pub message: String,
+    pub status: u16,
+    pub authoritative_state_required: bool,
+    pub details: Value,
+}
+
+impl ProtocolError {
+    pub fn new(
+        code: impl Into<String>,
+        status: u16,
+        message: impl Into<String>,
+        authoritative_state_required: bool,
+        details: Value,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            status,
+            authoritative_state_required,
+            details,
+        }
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::new("bad_request", 400, message, false, json!({}))
+    }
+
+    pub fn unauthenticated(message: impl Into<String>) -> Self {
+        Self::new("unauthenticated", 401, message, false, json!({}))
+    }
+
+    pub fn runner_credential_rejected() -> Self {
+        Self::new(
+            "runner_credential_rejected",
+            401,
+            "runner credential is unknown, revoked, or tied to an old controller incarnation",
+            false,
+            json!({}),
+        )
+    }
+
+    pub fn not_found(code: &str, message: impl Into<String>) -> Self {
+        Self::new(code, 404, message, false, json!({}))
+    }
+
+    pub fn conflict(code: &str, message: impl Into<String>) -> Self {
+        Self::new(code, 409, message, true, json!({}))
+    }
+
+    pub fn conflict_details(code: &str, message: impl Into<String>, details: Value) -> Self {
+        Self::new(code, 409, message, true, details)
+    }
+
+    pub fn frozen(code: &str, message: impl Into<String>, details: Value) -> Self {
+        Self::new(code, 423, message, true, details)
+    }
+
+    pub fn package_rejected(rejection: &PackageRejection) -> Self {
+        Self::new(
+            "package_rejected",
+            422,
+            rejection.message.clone(),
+            false,
+            json!({
+                "kind": rejection.kind.as_str(),
+                "category": rejection.category,
+                "message": rejection.message,
+            }),
+        )
+    }
+
+    pub fn persistence_failed(cause: impl Into<String>) -> Self {
+        Self::new(
+            "persistence_failed",
+            503,
+            format!("authoritative persistence failed: {}", cause.into()),
+            true,
+            json!({"blocked": true}),
+        )
+    }
+
+    pub fn service_blocked() -> Self {
+        Self::new(
+            "service_blocked",
+            503,
+            "controller is explicitly blocked after a persistence failure; reopen required",
+            true,
+            json!({"blocked": true}),
+        )
+    }
+}
+
+impl std::fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for ProtocolError {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Direction {
+    Forward,
+    Reverse,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StartIntentState {
+    Issued,
+    ClaimedUnknown,
+    Confirmed,
+    Canceled,
+}
+
+impl StartIntentState {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Issued => "issued",
+            Self::ClaimedUnknown => "claimed_unknown",
+            Self::Confirmed => "confirmed",
+            Self::Canceled => "canceled",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceReleaseRecord {
+    source_runner_id: RunnerId,
+    source_epoch: u64,
+    manifest_digest: String,
+    stop_proof_digest: String,
+    released_at_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommitRecord {
+    old_owner: ExecutionOwner,
+    new_owner: ExecutionOwner,
+    old_epoch: u64,
+    new_epoch: u64,
+    committed_at_unix_ms: u64,
+    credential_id: CredentialId,
+    start_intent_id: IntentId,
+    manifest_digest: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartIntent {
+    intent_id: IntentId,
+    migration_id: MigrationId,
+    task_id: TaskId,
+    execution_id: ExecutionId,
+    runner_id: RunnerId,
+    attempt_id: AttemptId,
+    platform_instance_id: PlatformInstanceId,
+    execution_epoch: u64,
+    manifest_digest: String,
+    issued_at_unix_ms: u64,
+    state: StartIntentState,
+    claimed_at_unix_ms: Option<u64>,
+    confirmed_at_unix_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorityMigration {
+    tenant_id: TenantId,
+    task_id: TaskId,
+    execution_id: ExecutionId,
+    migration_id: MigrationId,
+    direction: Direction,
+    phase: MigrationPhase,
+    review_origin: Option<MigrationPhase>,
+    state_version: u64,
+    source_owner: ExecutionOwner,
+    owner: ExecutionOwner,
+    target_kind: OwnerKind,
+    target_runner_id: RunnerId,
+    target_attempt_id: AttemptId,
+    platform_instance_id: PlatformInstanceId,
+    image_digest: String,
+    policy_version: u64,
+    manifest_digest: Option<String>,
+    package_verified: bool,
+    upload_id: Option<UploadId>,
+    ready_credential: Option<ReadyCredential>,
+    source_release: Option<SourceReleaseRecord>,
+    commit: Option<CommitRecord>,
+    start_intent: Option<StartIntent>,
+    recovery_credential: Option<RecoveryCredential>,
+    needs_review_reason: Option<String>,
+    created_at_unix_ms: u64,
+    updated_at_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChunkRecord {
+    index: u64,
+    offset: u64,
+    len: u64,
+    digest: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadSession {
+    upload_id: UploadId,
+    tenant_id: TenantId,
+    migration_id: MigrationId,
+    manifest_digest: String,
+    total_size: u64,
+    chunks: Vec<ChunkRecord>,
+    completed: bool,
+    created_at_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredReadyCredential {
+    tenant_id: TenantId,
+    credential: ReadyCredential,
+    consumed: bool,
+    consumed_at_unix_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredRecoveryCredential {
+    tenant_id: TenantId,
+    credential: RecoveryCredential,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FenceState {
+    Active,
+    Unfrozen,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FenceRecord {
+    tenant_id: TenantId,
+    task_id: TaskId,
+    execution_id: ExecutionId,
+    migration_id: MigrationId,
+    fenced_epoch: u64,
+    new_epoch: Option<u64>,
+    state: FenceState,
+    reason: String,
+    recovery_credential_id: Option<CredentialId>,
+    created_at_unix_ms: u64,
+    unfrozen_at_unix_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunnerCredentialRecord {
+    token_hash: String,
+    tenant_id: TenantId,
+    runner_id: RunnerId,
+    incarnation: String,
+    active: bool,
+    created_at_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunnerControlRecord {
+    tenant_id: TenantId,
+    runner_id: RunnerId,
+    incarnation: String,
+    last_heartbeat_unix_ms: Option<u64>,
+    frozen_since_unix_ms: Option<u64>,
+    requires_reconcile: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DispatchDisposition {
+    AcceptedInFlight,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DispatchRecord {
+    tenant_id: TenantId,
+    runner_id: RunnerId,
+    task_id: TaskId,
+    attempt_id: AttemptId,
+    execution_epoch: u64,
+    operation_id: OperationId,
+    class: SideEffectClass,
+    accepted_at_unix_ms: u64,
+    disposition: DispatchDisposition,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CancelState {
+    Requested,
+    Acknowledged,
+    ExitConfirmed,
+    ExitUnconfirmed,
+}
+
+impl CancelState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Requested => "requested",
+            Self::Acknowledged => "acknowledged",
+            Self::ExitConfirmed => "exit_confirmed",
+            Self::ExitUnconfirmed => "exit_unconfirmed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskCancelRecord {
+    tenant_id: TenantId,
+    task_id: TaskId,
+    state: CancelState,
+    execution_epoch: Option<u64>,
+    attempt_id: Option<AttemptId>,
+    requested_at_unix_ms: u64,
+    updated_at_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalRecord {
+    tenant_id: TenantId,
+    approval_id: ApprovalId,
+    task_id: TaskId,
+    attempt_id: AttemptId,
+    execution_epoch: u64,
+    grant_version: u64,
+    scope: ApprovalScope,
+    description: String,
+    options: Vec<ApprovalOption>,
+    expires_at_unix_ms: u64,
+    answered_option: Option<String>,
+    answered_at_unix_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlSessionRecord {
+    session_id: evoremote_protocol::ControlSessionId,
+    tenant_id: TenantId,
+    device_id: evoremote_protocol::DeviceId,
+    subject: UserId,
+    device_label: String,
+    opened_at_unix_ms: u64,
+    closed_at_unix_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskEventRecord {
+    sequence: u64,
+    stream_epoch: String,
+    tenant_id: TenantId,
+    task_id: TaskId,
+    execution_id: ExecutionId,
+    attempt_id: AttemptId,
+    execution_epoch: u64,
+    event_type: String,
+    payload: Value,
+    occurred_at_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdempotencyRecord {
+    tenant_id: TenantId,
+    key: IdempotencyKey,
+    operation: String,
+    request_fingerprint: String,
+    migration_id: Option<MigrationId>,
+    response: Value,
+    created_at_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AuditOutcome {
+    Applied,
+    Rejected(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditRecord {
+    sequence: u64,
+    tenant_id: TenantId,
+    actor: String,
+    task_id: Option<TaskId>,
+    migration_id: Option<MigrationId>,
+    operation: String,
+    outcome: AuditOutcome,
+    detail: String,
+    occurred_at_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorityState {
+    schema_version: u32,
+    incarnation: String,
+    next_audit_sequence: u64,
+    next_event_sequence: u64,
+    migrations: Vec<AuthorityMigration>,
+    uploads: Vec<UploadSession>,
+    credentials: Vec<StoredReadyCredential>,
+    recovery_credentials: Vec<StoredRecoveryCredential>,
+    fences: Vec<FenceRecord>,
+    used_stop_proofs: Vec<String>,
+    runner_credentials: Vec<RunnerCredentialRecord>,
+    runner_controls: Vec<RunnerControlRecord>,
+    dispatches: Vec<DispatchRecord>,
+    task_cancels: Vec<TaskCancelRecord>,
+    approvals: Vec<ApprovalRecord>,
+    control_sessions: Vec<ControlSessionRecord>,
+    events: Vec<TaskEventRecord>,
+    idempotency: Vec<IdempotencyRecord>,
+    audits: Vec<AuditRecord>,
+}
+
+impl AuthorityState {
+    fn new(incarnation: String) -> Self {
+        Self {
+            schema_version: AUTHORITY_SCHEMA_VERSION,
+            incarnation,
+            next_audit_sequence: 1,
+            next_event_sequence: 1,
+            migrations: Vec::new(),
+            uploads: Vec::new(),
+            credentials: Vec::new(),
+            recovery_credentials: Vec::new(),
+            fences: Vec::new(),
+            used_stop_proofs: Vec::new(),
+            runner_credentials: Vec::new(),
+            runner_controls: Vec::new(),
+            dispatches: Vec::new(),
+            task_cancels: Vec::new(),
+            approvals: Vec::new(),
+            control_sessions: Vec::new(),
+            events: Vec::new(),
+            idempotency: Vec::new(),
+            audits: Vec::new(),
+        }
+    }
+}
+
+fn sha256_tag(bytes: &[u8]) -> String {
+    format!("sha256:{}", crate::session_portability::sha256_hex(bytes))
+}
+
+fn hash_token(token: &str) -> String {
+    crate::session_portability::sha256_hex(token.as_bytes())
+}
+
+fn stream_epoch_for(task_id: &TaskId) -> String {
+    format!(
+        "stream_{}",
+        &crate::session_portability::sha256_hex(task_id.as_str().as_bytes())[..16]
+    )
+}
+
+fn new_id<T: TryFrom<String, Error = evoremote_protocol::WireError>>(prefix: &str) -> T {
+    let raw = crate::random_token(prefix);
+    T::try_from(raw).expect("generated token is a valid id")
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+pub type Clock = Box<dyn Fn() -> u64 + Send + Sync>;
+
+pub struct Authority {
+    path: PathBuf,
+    state: AuthorityState,
+    clock: Clock,
+    owner: crate::OwnerGuard,
+    blocked: bool,
+    idempotency_retention_ms: u64,
+}
+
+impl Authority {
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, ProtocolError> {
+        Self::open_with_clock(path, Box::new(now_unix_ms))
+    }
+
+    pub fn open_with_clock(path: impl Into<PathBuf>, clock: Clock) -> Result<Self, ProtocolError> {
+        let path = path.into();
+        let dir = crate::data_dir(&path).to_path_buf();
+        crate::create_private_dir(&dir)
+            .map_err(|error| ProtocolError::persistence_failed(error.to_string()))?;
+        let owner = crate::acquire_owner(&dir).map_err(open_error)?;
+        let previous = if path.exists() {
+            let bytes = std::fs::read(&path)
+                .map_err(|error| ProtocolError::persistence_failed(error.to_string()))?;
+            let state: AuthorityState = serde_json::from_slice(&bytes).map_err(|error| {
+                ProtocolError::new(
+                    "corrupt_state",
+                    500,
+                    format!("authority state corrupt: {error}"),
+                    true,
+                    json!({}),
+                )
+            })?;
+            validate_state(&state)?;
+            Some(state)
+        } else {
+            None
+        };
+        let incarnation = format!(
+            "inc-{}-{}",
+            crate::random_token("authority"),
+            std::process::id()
+        );
+        let mut state = match previous {
+            Some(state) => state,
+            None => AuthorityState::new(incarnation.clone()),
+        };
+        state.incarnation = incarnation;
+        // Restart revokes every runner credential issued by an older
+        // incarnation. Records are retained (hashed only) so replays are
+        // rejected and auditable.
+        for credential in &mut state.runner_credentials {
+            if credential.incarnation != state.incarnation {
+                credential.active = false;
+            }
+        }
+        let clock_for_struct = clock;
+        let mut authority = Self {
+            path,
+            state: AuthorityState::new(state.incarnation.clone()),
+            clock: clock_for_struct,
+            owner,
+            blocked: false,
+            idempotency_retention_ms: DEFAULT_IDEMPOTENCY_RETENTION_MS,
+        };
+        authority.commit_state(state)?;
+        Ok(authority)
+    }
+
+    pub fn incarnation(&self) -> String {
+        self.state.incarnation.clone()
+    }
+
+    pub fn now(&self) -> u64 {
+        (self.clock)()
+    }
+
+    pub fn is_blocked(&self) -> bool {
+        self.blocked
+    }
+
+    fn check_blocked(&self) -> Result<(), ProtocolError> {
+        if self.blocked {
+            return Err(ProtocolError::service_blocked());
+        }
+        Ok(())
+    }
+
+    /// Persist first, then apply. Failed persist leaves memory unchanged and
+    /// latches the explicit blocked state.
+    fn commit_state(&mut self, candidate: AuthorityState) -> Result<(), ProtocolError> {
+        if self.blocked {
+            return Err(ProtocolError::service_blocked());
+        }
+        if !self.owner.still_owns_path() {
+            self.blocked = true;
+            return Err(ProtocolError::persistence_failed("owner lock replaced"));
+        }
+        match persist_state(&self.path, &self.owner, &candidate) {
+            Ok(()) => {
+                self.state = candidate;
+                Ok(())
+            }
+            Err(error) => {
+                self.blocked = true;
+                Err(ProtocolError::persistence_failed(error.to_string()))
+            }
+        }
+    }
+
+    fn staging_dir(&self) -> PathBuf {
+        crate::data_dir(&self.path).join("staging")
+    }
+
+    fn upload_dir(&self, upload_id: &UploadId) -> PathBuf {
+        self.staging_dir().join(upload_id.as_str())
+    }
+
+    fn audit_push(
+        state: &mut AuthorityState,
+        tenant_id: &TenantId,
+        actor: &str,
+        task_id: Option<&TaskId>,
+        migration_id: Option<&MigrationId>,
+        operation: &str,
+        outcome: AuditOutcome,
+        detail: impl Into<String>,
+        now: u64,
+    ) {
+        let sequence = state.next_audit_sequence;
+        state.next_audit_sequence += 1;
+        state.audits.push(AuditRecord {
+            sequence,
+            tenant_id: tenant_id.clone(),
+            actor: actor.to_owned(),
+            task_id: task_id.cloned(),
+            migration_id: migration_id.cloned(),
+            operation: operation.to_owned(),
+            outcome,
+            detail: detail.into(),
+            occurred_at_unix_ms: now,
+        });
+    }
+
+    fn audit_apply(
+        state: &mut AuthorityState,
+        tenant_id: &TenantId,
+        actor: &str,
+        task_id: Option<&TaskId>,
+        migration_id: Option<&MigrationId>,
+        operation: &str,
+        detail: impl Into<String>,
+        now: u64,
+    ) {
+        Self::audit_push(
+            state,
+            tenant_id,
+            actor,
+            task_id,
+            migration_id,
+            operation,
+            AuditOutcome::Applied,
+            detail,
+            now,
+        );
+    }
+
+    fn audit_reject_only(
+        &mut self,
+        tenant_id: &TenantId,
+        actor: &str,
+        task_id: Option<&TaskId>,
+        migration_id: Option<&MigrationId>,
+        operation: &str,
+        error: &ProtocolError,
+        now: u64,
+    ) -> Result<(), ProtocolError> {
+        let mut candidate = self.state.clone();
+        Self::audit_push(
+            &mut candidate,
+            tenant_id,
+            actor,
+            task_id,
+            migration_id,
+            operation,
+            AuditOutcome::Rejected(error.code.clone()),
+            error.message.clone(),
+            now,
+        );
+        self.commit_state(candidate)
+    }
+
+    fn reject_audited(
+        &mut self,
+        tenant_id: &TenantId,
+        actor: &str,
+        task_id: Option<&TaskId>,
+        migration_id: Option<&MigrationId>,
+        operation: &str,
+        error: ProtocolError,
+        now: u64,
+    ) -> Result<Value, ProtocolError> {
+        self.audit_reject_only(
+            tenant_id,
+            actor,
+            task_id,
+            migration_id,
+            operation,
+            &error,
+            now,
+        )
+        .map_err(|audit_error| audit_error)?;
+        Err(error)
+    }
+
+    fn push_event(
+        state: &mut AuthorityState,
+        tenant_id: &TenantId,
+        task_id: &TaskId,
+        execution_id: &ExecutionId,
+        attempt_id: &AttemptId,
+        execution_epoch: u64,
+        event_type: &str,
+        payload: Value,
+        now: u64,
+    ) -> u64 {
+        let sequence = state.next_event_sequence;
+        state.next_event_sequence += 1;
+        state.events.push(TaskEventRecord {
+            sequence,
+            stream_epoch: stream_epoch_for(task_id),
+            tenant_id: tenant_id.clone(),
+            task_id: task_id.clone(),
+            execution_id: execution_id.clone(),
+            attempt_id: attempt_id.clone(),
+            execution_epoch,
+            event_type: event_type.to_owned(),
+            payload,
+            occurred_at_unix_ms: now,
+        });
+        sequence
+    }
+
+    fn migration_view(migration: &AuthorityMigration) -> Value {
+        let start_intent = migration.start_intent.as_ref().map(|intent| {
+            json!({
+                "intent_id": intent.intent_id,
+                "runner_id": intent.runner_id,
+                "attempt_id": intent.attempt_id,
+                "platform_instance_id": intent.platform_instance_id,
+                "execution_epoch": intent.execution_epoch,
+                "start_state": intent.state.as_str(),
+                "claimed_at_unix_ms": intent.claimed_at_unix_ms,
+                "confirmed_at_unix_ms": intent.confirmed_at_unix_ms,
+            })
+        });
+        let commit = migration.commit.as_ref().map(|commit| {
+            json!({
+                "old_epoch": commit.old_epoch,
+                "new_epoch": commit.new_epoch,
+                "old_owner": commit.old_owner,
+                "new_owner": commit.new_owner,
+                "committed_at_unix_ms": commit.committed_at_unix_ms,
+                "credential_id": commit.credential_id,
+                "start_intent_id": commit.start_intent_id,
+                "manifest_digest": commit.manifest_digest,
+            })
+        });
+        let source_release = migration.source_release.as_ref().map(|release| {
+            json!({
+                "source_runner_id": release.source_runner_id,
+                "source_epoch": release.source_epoch,
+                "manifest_digest": release.manifest_digest,
+                "stop_proof_digest": release.stop_proof_digest,
+                "released_at_unix_ms": release.released_at_unix_ms,
+            })
+        });
+        json!({
+            "tenant_id": migration.tenant_id,
+            "task_id": migration.task_id,
+            "execution_id": migration.execution_id,
+            "migration_id": migration.migration_id,
+            "direction": migration.direction,
+            "phase": migration.phase,
+            "review_origin": migration.review_origin,
+            "state_version": migration.state_version,
+            "owner": migration.owner,
+            "owner_epoch": migration.owner.execution_epoch,
+            "source_owner": migration.source_owner,
+            "target_kind": migration.target_kind,
+            "target_runner_id": migration.target_runner_id,
+            "target_attempt_id": migration.target_attempt_id,
+            "platform_instance_id": migration.platform_instance_id,
+            "image_digest": migration.image_digest,
+            "policy_version": migration.policy_version,
+            "manifest_digest": migration.manifest_digest,
+            "package_verified": migration.package_verified,
+            "ready_credential_id": migration.ready_credential.as_ref().map(|credential| credential.credential_id.clone()),
+            "source_release": source_release,
+            "commit": commit,
+            "start_intent": start_intent,
+            "recovery_credential_id": migration.recovery_credential.as_ref().map(|credential| credential.credential_id.clone()),
+            "needs_review_reason": migration.needs_review_reason,
+            "created_at_unix_ms": migration.created_at_unix_ms,
+            "updated_at_unix_ms": migration.updated_at_unix_ms,
+        })
+    }
+
+    fn index_by_migration(
+        state: &AuthorityState,
+        tenant_id: &TenantId,
+        migration_id: &MigrationId,
+    ) -> Option<usize> {
+        state
+            .migrations
+            .iter()
+            .position(|m| m.tenant_id == *tenant_id && m.migration_id == *migration_id)
+    }
+
+    fn latest_task_index(
+        state: &AuthorityState,
+        tenant_id: &TenantId,
+        task_id: &TaskId,
+    ) -> Option<usize> {
+        state
+            .migrations
+            .iter()
+            .rposition(|m| m.tenant_id == *tenant_id && m.task_id == *task_id)
+    }
+
+    fn latest_task_exec_index(
+        state: &AuthorityState,
+        tenant_id: &TenantId,
+        task_id: &TaskId,
+        execution_id: &ExecutionId,
+    ) -> Option<usize> {
+        state.migrations.iter().rposition(|m| {
+            m.tenant_id == *tenant_id && m.task_id == *task_id && m.execution_id == *execution_id
+        })
+    }
+
+    fn apply_phase(
+        state: &mut AuthorityState,
+        index: usize,
+        next: MigrationPhase,
+        tenant_id: &TenantId,
+        actor: &str,
+        operation: &str,
+        reason: &str,
+        now: u64,
+    ) -> Result<(), ProtocolError> {
+        let current_phase = state.migrations[index].phase;
+        let current_origin = state.migrations[index].review_origin;
+        let migration_id = state.migrations[index].migration_id.clone();
+        let task_id = state.migrations[index].task_id.clone();
+        if !current_phase.allows(current_origin, next) {
+            return Err(ProtocolError::conflict_details(
+                "invalid_transition",
+                format!("{current_phase:?} -> {next:?} is not allowed"),
+                json!({"from": current_phase, "to": next}),
+            ));
+        }
+        {
+            let migration = &mut state.migrations[index];
+            migration.review_origin =
+                MigrationPhase::next_review_origin(migration.phase, migration.review_origin, next);
+            migration.phase = next;
+            migration.state_version += 1;
+            migration.updated_at_unix_ms = now;
+        }
+        Self::audit_apply(
+            state,
+            tenant_id,
+            actor,
+            Some(&task_id),
+            Some(&migration_id),
+            operation,
+            format!("phase {current_phase:?} -> {next:?}: {reason}"),
+            now,
+        );
+        Ok(())
+    }
+
+    fn is_epoch_fenced(
+        state: &AuthorityState,
+        tenant_id: &TenantId,
+        task_id: &TaskId,
+        execution_id: &ExecutionId,
+        epoch: u64,
+    ) -> bool {
+        state.fences.iter().any(|fence| {
+            fence.tenant_id == *tenant_id
+                && fence.task_id == *task_id
+                && fence.execution_id == *execution_id
+                && fence.fenced_epoch == epoch
+                && fence.state == FenceState::Active
+        })
+    }
+
+    fn ensure_identity_ids(
+        task_id: &TaskId,
+        execution_id: &ExecutionId,
+        migration_id: &MigrationId,
+    ) -> Result<(), ProtocolError> {
+        if task_id.as_str().is_empty()
+            || execution_id.as_str().is_empty()
+            || migration_id.as_str().is_empty()
+        {
+            return Err(ProtocolError::bad_request("identity ids must not be empty"));
+        }
+        Ok(())
+    }
+
+    fn cleanup_idempotency(
+        &self,
+        candidate: &mut AuthorityState,
+        now: u64,
+    ) -> Result<(), ProtocolError> {
+        let retention = self.idempotency_retention_ms;
+        candidate
+            .idempotency
+            .retain(|record| now.saturating_sub(record.created_at_unix_ms) < retention);
+        Ok(())
+    }
+
+    /// Returns the stored response for an exact replay, or `idempotency_conflict`
+    /// for the same key with different request content. `None` means proceed.
+    fn idempotency_lookup(
+        &mut self,
+        tenant_id: &TenantId,
+        key: Option<&IdempotencyKey>,
+        operation: &str,
+        fingerprint: &str,
+        migration_id: Option<&MigrationId>,
+        actor: &str,
+        now: u64,
+    ) -> Result<Option<Value>, ProtocolError> {
+        let Some(key) = key else {
+            return Ok(None);
+        };
+        let existing = self
+            .state
+            .idempotency
+            .iter()
+            .find(|record| record.tenant_id == *tenant_id && record.key == *key)
+            .cloned();
+        if let Some(existing) = existing {
+            if existing.operation != operation || existing.request_fingerprint != fingerprint {
+                let error = ProtocolError::conflict(
+                    "idempotency_conflict",
+                    "idempotency key conflicts with a different request",
+                );
+                self.audit_reject_only(
+                    tenant_id,
+                    actor,
+                    None,
+                    migration_id,
+                    operation,
+                    &error,
+                    now,
+                )?;
+                return Err(error);
+            }
+            return Ok(Some(existing.response));
+        }
+        Ok(None)
+    }
+
+    fn remember_idempotency(
+        &self,
+        candidate: &mut AuthorityState,
+        tenant_id: &TenantId,
+        key: Option<&IdempotencyKey>,
+        operation: &str,
+        fingerprint: &str,
+        migration_id: Option<&MigrationId>,
+        response: &Value,
+        now: u64,
+    ) {
+        let Some(key) = key else {
+            return;
+        };
+        candidate.idempotency.push(IdempotencyRecord {
+            tenant_id: tenant_id.clone(),
+            key: key.clone(),
+            operation: operation.to_owned(),
+            request_fingerprint: fingerprint.to_owned(),
+            migration_id: migration_id.cloned(),
+            response: response.clone(),
+            created_at_unix_ms: now,
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Authentication / runner registration
+    // -----------------------------------------------------------------------
+
+    pub fn register_runner(
+        &mut self,
+        tenant_id: &TenantId,
+        runner_id: &RunnerId,
+    ) -> Result<(RunnerPrincipal, String), ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let token = crate::random_token("rt");
+        let token_hash = hash_token(&token);
+        let mut candidate = self.state.clone();
+        let incarnation = self.state.incarnation.clone();
+        candidate.runner_credentials.push(RunnerCredentialRecord {
+            token_hash,
+            tenant_id: tenant_id.clone(),
+            runner_id: runner_id.clone(),
+            incarnation: incarnation.clone(),
+            active: true,
+            created_at_unix_ms: now,
+        });
+        if !candidate
+            .runner_controls
+            .iter()
+            .any(|record| record.tenant_id == *tenant_id && record.runner_id == *runner_id)
+        {
+            candidate.runner_controls.push(RunnerControlRecord {
+                tenant_id: tenant_id.clone(),
+                runner_id: runner_id.clone(),
+                incarnation: incarnation.clone(),
+                last_heartbeat_unix_ms: None,
+                frozen_since_unix_ms: None,
+                requires_reconcile: false,
+            });
+        }
+        Self::audit_apply(
+            &mut candidate,
+            tenant_id,
+            runner_id.as_str(),
+            None,
+            None,
+            "runner_registered",
+            "runner control credential issued",
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok((
+            RunnerPrincipal {
+                tenant_id: tenant_id.clone(),
+                runner_id: runner_id.clone(),
+                incarnation,
+            },
+            token,
+        ))
+    }
+
+    pub fn authenticate_runner(&mut self, token: &str) -> Result<RunnerPrincipal, ProtocolError> {
+        let now = self.now();
+        let token_hash = hash_token(token);
+        let record = self
+            .state
+            .runner_credentials
+            .iter()
+            .find(|record| record.token_hash == token_hash)
+            .cloned();
+        let Some(record) = record else {
+            return Err(ProtocolError::runner_credential_rejected());
+        };
+        let current = record.active && record.incarnation == self.state.incarnation;
+        if !current {
+            let error = ProtocolError::runner_credential_rejected();
+            let _ = self.audit_reject_only(
+                &record.tenant_id,
+                record.runner_id.as_str(),
+                None,
+                None,
+                "runner_authenticate",
+                &error,
+                now,
+            );
+            return Err(error);
+        }
+        Ok(RunnerPrincipal {
+            tenant_id: record.tenant_id,
+            runner_id: record.runner_id,
+            incarnation: record.incarnation,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // External device operations: create / reverse / upload / validate / release / commit / abort
+    // -----------------------------------------------------------------------
+
+    pub fn create_migration(
+        &mut self,
+        device: &DevicePrincipal,
+        idempotency_key: Option<&IdempotencyKey>,
+        body: CreateMigrationBody,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = device.subject.as_str();
+        let Some(key) = idempotency_key else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&body.migration_id),
+                "create_migration",
+                ProtocolError::bad_request("idempotency_key is required for migration create"),
+                now,
+            );
+        };
+        Self::ensure_identity_ids(
+            &body.task_id,
+            &body.execution_id,
+            &body.migration_id,
+        )?;
+        let fingerprint = format!(
+            "create_migration:{}:{}",
+            body.migration_id,
+            serde_json::to_string(&body).unwrap_or_default()
+        );
+        if let Some(replay) = self.idempotency_lookup(
+            &device.tenant_id,
+            Some(key),
+            "create_migration",
+            &fingerprint,
+            Some(&body.migration_id),
+            actor,
+            now,
+        )? {
+            return Ok(replay);
+        }
+        if !valid_sha256(&body.image_digest) {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&body.migration_id),
+                "create_migration",
+                ProtocolError::new(
+                    "invalid_image_digest",
+                    400,
+                    "image digest must be a pinned sha256",
+                    false,
+                    json!({}),
+                ),
+                now,
+            );
+        }
+        if body.source_epoch == 0 || body.policy_version == 0 {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&body.migration_id),
+                "create_migration",
+                ProtocolError::new(
+                    "invalid_create_fields",
+                    400,
+                    "source_epoch and policy_version must be >= 1",
+                    false,
+                    json!({}),
+                ),
+                now,
+            );
+        }
+        let mut candidate = self.state.clone();
+        self.cleanup_idempotency(&mut candidate, now)?;
+        if Self::index_by_migration(&candidate, &device.tenant_id, &body.migration_id).is_some() {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&body.migration_id),
+                "create_migration",
+                ProtocolError::conflict("migration_exists", "migration id already exists"),
+                now,
+            );
+        }
+        if let Some(active) = candidate.migrations.iter().find(|migration| {
+            migration.tenant_id == device.tenant_id
+                && migration.execution_id == body.execution_id
+                && !migration.phase.is_terminal()
+        }) {
+            let existing_id = active.migration_id.clone();
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&body.migration_id),
+                "create_migration",
+                ProtocolError::conflict_details(
+                    "active_migration_exists",
+                    format!("execution already has active migration {existing_id}"),
+                    json!({"active_migration_id": existing_id}),
+                ),
+                now,
+            );
+        }
+        let source_owner = ExecutionOwner {
+            kind: OwnerKind::LocalRunner,
+            runner_id: body.source_runner_id.clone(),
+            attempt_id: body.source_attempt_id.clone(),
+            execution_epoch: body.source_epoch,
+        };
+        let migration = AuthorityMigration {
+            tenant_id: device.tenant_id.clone(),
+            task_id: body.task_id.clone(),
+            execution_id: body.execution_id.clone(),
+            migration_id: body.migration_id.clone(),
+            direction: Direction::Forward,
+            phase: MigrationPhase::Preparing,
+            review_origin: None,
+            state_version: 1,
+            source_owner: source_owner.clone(),
+            owner: source_owner.clone(),
+            target_kind: OwnerKind::RemoteRunner,
+            target_runner_id: body.target_runner_id.clone(),
+            target_attempt_id: body.target_attempt_id.clone(),
+            platform_instance_id: body.platform_instance_id.clone(),
+            image_digest: body.image_digest.clone(),
+            policy_version: body.policy_version,
+            manifest_digest: None,
+            package_verified: false,
+            upload_id: None,
+            ready_credential: None,
+            source_release: None,
+            commit: None,
+            start_intent: None,
+            recovery_credential: None,
+            needs_review_reason: None,
+            created_at_unix_ms: now,
+            updated_at_unix_ms: now,
+        };
+        candidate.migrations.push(migration);
+        Self::audit_apply(
+            &mut candidate,
+            &device.tenant_id,
+            actor,
+            Some(&body.task_id),
+            Some(&body.migration_id),
+            "create_migration",
+            "execution-right transaction created",
+            now,
+        );
+        let view = Self::migration_view(
+            candidate
+                .migrations
+                .last()
+                .expect("just pushed migration"),
+        );
+        let response = json!({"migration": view});
+        Self::push_event(
+            &mut candidate,
+            &device.tenant_id,
+            &body.task_id,
+            &body.execution_id,
+            &body.source_attempt_id,
+            body.source_epoch,
+            "migration_created",
+            json!({"migration_id": body.migration_id, "phase": "preparing"}),
+            now,
+        );
+        self.remember_idempotency(
+            &mut candidate,
+            &device.tenant_id,
+            Some(key),
+            "create_migration",
+            &fingerprint,
+            Some(&body.migration_id),
+            &response,
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(response)
+    }
+
+    pub fn reverse_migration(
+        &mut self,
+        device: &DevicePrincipal,
+        task_id: &TaskId,
+        idempotency_key: Option<&IdempotencyKey>,
+        body: ReverseMigrationBody,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = device.subject.as_str();
+        let Some(key) = idempotency_key else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(task_id),
+                Some(&body.migration_id),
+                "reverse_migration",
+                ProtocolError::bad_request("idempotency_key is required for reverse migration"),
+                now,
+            );
+        };
+        let fingerprint = format!(
+            "reverse_migration:{}:{}:{}",
+            task_id,
+            body.migration_id,
+            serde_json::to_string(&body).unwrap_or_default()
+        );
+        if let Some(replay) = self.idempotency_lookup(
+            &device.tenant_id,
+            Some(key),
+            "reverse_migration",
+            &fingerprint,
+            Some(&body.migration_id),
+            actor,
+            now,
+        )? {
+            return Ok(replay);
+        }
+        if !valid_sha256(&body.image_digest) || body.policy_version == 0 {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(task_id),
+                Some(&body.migration_id),
+                "reverse_migration",
+                ProtocolError::new(
+                    "invalid_create_fields",
+                    400,
+                    "reverse migration needs a pinned image digest and policy_version >= 1",
+                    false,
+                    json!({}),
+                ),
+                now,
+            );
+        }
+        let Some(current_index) = Self::latest_task_index(&self.state, &device.tenant_id, task_id)
+        else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(task_id),
+                Some(&body.migration_id),
+                "reverse_migration",
+                ProtocolError::not_found("task_not_found", "task not found"),
+                now,
+            );
+        };
+        let current = self.state.migrations[current_index].clone();
+        if current.phase != MigrationPhase::Resumed || current.owner.kind != OwnerKind::RemoteRunner
+        {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(task_id),
+                Some(&body.migration_id),
+                "reverse_migration",
+                ProtocolError::conflict_details(
+                    "reverse_not_ready",
+                    "reverse migration requires a confirmed remote owner (Resumed)",
+                    json!({"phase": current.phase}),
+                ),
+                now,
+            );
+        }
+        if Self::index_by_migration(&self.state, &device.tenant_id, &body.migration_id).is_some() {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(task_id),
+                Some(&body.migration_id),
+                "reverse_migration",
+                ProtocolError::conflict("migration_exists", "migration id already exists"),
+                now,
+            );
+        }
+        let mut candidate = self.state.clone();
+        self.cleanup_idempotency(&mut candidate, now)?;
+        let source_owner = current.owner.clone();
+        let migration = AuthorityMigration {
+            tenant_id: device.tenant_id.clone(),
+            task_id: task_id.clone(),
+            execution_id: current.execution_id.clone(),
+            migration_id: body.migration_id.clone(),
+            direction: Direction::Reverse,
+            phase: MigrationPhase::Preparing,
+            review_origin: None,
+            state_version: 1,
+            source_owner: source_owner.clone(),
+            owner: source_owner,
+            target_kind: OwnerKind::LocalRunner,
+            target_runner_id: body.target_runner_id.clone(),
+            target_attempt_id: body.target_attempt_id.clone(),
+            platform_instance_id: body.platform_instance_id.clone(),
+            image_digest: body.image_digest.clone(),
+            policy_version: body.policy_version,
+            manifest_digest: None,
+            package_verified: false,
+            upload_id: None,
+            ready_credential: None,
+            source_release: None,
+            commit: None,
+            start_intent: None,
+            recovery_credential: None,
+            needs_review_reason: None,
+            created_at_unix_ms: now,
+            updated_at_unix_ms: now,
+        };
+        candidate.migrations.push(migration);
+        Self::audit_apply(
+            &mut candidate,
+            &device.tenant_id,
+            actor,
+            Some(task_id),
+            Some(&body.migration_id),
+            "reverse_migration",
+            "reverse execution-right transaction created from latest state",
+            now,
+        );
+        let view = Self::migration_view(candidate.migrations.last().unwrap());
+        let response = json!({"migration": view});
+        self.remember_idempotency(
+            &mut candidate,
+            &device.tenant_id,
+            Some(key),
+            "reverse_migration",
+            &fingerprint,
+            Some(&body.migration_id),
+            &response,
+            now,
+        );
+        Self::push_event(
+            &mut candidate,
+            &device.tenant_id,
+            task_id,
+            &current.execution_id,
+            &current.owner.attempt_id,
+            current.owner.execution_epoch,
+            "reverse_migration_created",
+            json!({"migration_id": body.migration_id}),
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(response)
+    }
+
+    pub fn create_upload(
+        &mut self,
+        device: &DevicePrincipal,
+        migration_id: &MigrationId,
+        body: CreateUploadBody,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = device.subject.as_str();
+        let Some(index) = Self::index_by_migration(&self.state, &device.tenant_id, migration_id)
+        else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                None,
+                Some(migration_id),
+                "create_upload",
+                ProtocolError::not_found("migration_not_found", "migration not found"),
+                now,
+            );
+        };
+        let migration = self.state.migrations[index].clone();
+        if !valid_sha256(&body.manifest_digest) {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "create_upload",
+                ProtocolError::new(
+                    "invalid_digest",
+                    400,
+                    "manifest digest must be a pinned sha256",
+                    false,
+                    json!({}),
+                ),
+                now,
+            );
+        }
+        if body.total_size == 0 || body.total_size > MAX_PACKAGE_SIZE {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "create_upload",
+                ProtocolError::new(
+                    "upload_size_invalid",
+                    413,
+                    format!("upload size must be 1..={MAX_PACKAGE_SIZE}"),
+                    false,
+                    json!({"max": MAX_PACKAGE_SIZE}),
+                ),
+                now,
+            );
+        }
+        if !matches!(
+            migration.phase,
+            MigrationPhase::Preparing
+                | MigrationPhase::Quiescing
+                | MigrationPhase::Exporting
+                | MigrationPhase::Validating
+        ) {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "create_upload",
+                ProtocolError::conflict_details(
+                    "invalid_phase",
+                    "uploads are only accepted before Ready",
+                    json!({"phase": migration.phase}),
+                ),
+                now,
+            );
+        }
+        if let Some(existing) = &migration.manifest_digest {
+            if existing != &body.manifest_digest {
+                return self.reject_audited(
+                    &device.tenant_id,
+                    actor,
+                    Some(&migration.task_id),
+                    Some(migration_id),
+                    "create_upload",
+                    ProtocolError::conflict(
+                        "manifest_mismatch",
+                        "upload manifest digest differs from the bound package digest",
+                    ),
+                    now,
+                );
+            }
+        }
+        let upload_id: UploadId = new_id("upl");
+        let upload_dir = self.upload_dir(&upload_id);
+        if let Err(error) = crate::create_private_dir(&upload_dir) {
+            return Err(ProtocolError::persistence_failed(error.to_string()));
+        }
+        let mut candidate = self.state.clone();
+        let task_id = {
+            let migration = &mut candidate.migrations[index];
+            if migration.manifest_digest.is_none() {
+                migration.manifest_digest = Some(body.manifest_digest.clone());
+                migration.updated_at_unix_ms = now;
+            }
+            migration.task_id.clone()
+        };
+        candidate.uploads.push(UploadSession {
+            upload_id: upload_id.clone(),
+            tenant_id: device.tenant_id.clone(),
+            migration_id: migration_id.clone(),
+            manifest_digest: body.manifest_digest.clone(),
+            total_size: body.total_size,
+            chunks: Vec::new(),
+            completed: false,
+            created_at_unix_ms: now,
+        });
+        Self::audit_apply(
+            &mut candidate,
+            &device.tenant_id,
+            actor,
+            Some(&task_id),
+            Some(migration_id),
+            "create_upload",
+            format!("upload {upload_id} bound to manifest digest"),
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(json!({
+            "upload_id": upload_id,
+            "manifest_digest": body.manifest_digest,
+            "total_size": body.total_size,
+            "chunk_size": UPLOAD_CHUNK_SIZE,
+            "completed": false,
+        }))
+    }
+
+    fn find_upload_index(
+        &self,
+        tenant_id: &TenantId,
+        migration_id: &MigrationId,
+        upload_id: &UploadId,
+    ) -> Option<usize> {
+        self.state.uploads.iter().position(|upload| {
+            upload.tenant_id == *tenant_id
+                && upload.migration_id == *migration_id
+                && upload.upload_id == *upload_id
+        })
+    }
+
+    pub fn put_chunk(
+        &mut self,
+        device: &DevicePrincipal,
+        migration_id: &MigrationId,
+        upload_id: &UploadId,
+        index: u64,
+        bytes: &[u8],
+        claimed_digest: Option<&str>,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = device.subject.as_str();
+        let Some(migration_index) =
+            Self::index_by_migration(&self.state, &device.tenant_id, migration_id)
+        else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                None,
+                Some(migration_id),
+                "put_chunk",
+                ProtocolError::not_found("migration_not_found", "migration not found"),
+                now,
+            );
+        };
+        let task_id = self.state.migrations[migration_index].task_id.clone();
+        let Some(upload_index) = self.find_upload_index(&device.tenant_id, migration_id, upload_id)
+        else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&task_id),
+                Some(migration_id),
+                "put_chunk",
+                ProtocolError::not_found("upload_not_found", "upload not found"),
+                now,
+            );
+        };
+        let upload = self.state.uploads[upload_index].clone();
+        if upload.completed {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&task_id),
+                Some(migration_id),
+                "put_chunk",
+                ProtocolError::conflict("upload_already_completed", "upload is already complete"),
+                now,
+            );
+        }
+        if index >= MAX_CHUNKS as u64 {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&task_id),
+                Some(migration_id),
+                "put_chunk",
+                ProtocolError::new(
+                    "chunk_index_out_of_bounds",
+                    400,
+                    format!("chunk index must be < {MAX_CHUNKS}"),
+                    false,
+                    json!({}),
+                ),
+                now,
+            );
+        }
+        if bytes.is_empty() || bytes.len() > UPLOAD_CHUNK_SIZE {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&task_id),
+                Some(migration_id),
+                "put_chunk",
+                ProtocolError::new(
+                    "chunk_size_invalid",
+                    400,
+                    format!("chunk length must be 1..={UPLOAD_CHUNK_SIZE}"),
+                    false,
+                    json!({}),
+                ),
+                now,
+            );
+        }
+        let offset = index
+            .checked_mul(UPLOAD_CHUNK_SIZE as u64)
+            .ok_or_else(|| ProtocolError::bad_request("chunk offset overflow"))?;
+        if offset + bytes.len() as u64 > upload.total_size {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&task_id),
+                Some(migration_id),
+                "put_chunk",
+                ProtocolError::new(
+                    "chunk_out_of_bounds",
+                    400,
+                    "chunk exceeds declared upload size",
+                    false,
+                    json!({"offset": offset, "total_size": upload.total_size}),
+                ),
+                now,
+            );
+        }
+        let digest = sha256_tag(bytes);
+        if let Some(claimed) = claimed_digest {
+            if !valid_sha256(claimed) || claimed != digest {
+                return self.reject_audited(
+                    &device.tenant_id,
+                    actor,
+                    Some(&task_id),
+                    Some(migration_id),
+                    "put_chunk",
+                    ProtocolError::conflict("chunk_hash_mismatch", "chunk digest does not match bytes"),
+                    now,
+                );
+            }
+        }
+        let record = ChunkRecord {
+            index,
+            offset,
+            len: bytes.len() as u64,
+            digest: digest.clone(),
+        };
+        if let Some(existing) = upload.chunks.iter().find(|chunk| chunk.index == index) {
+            if existing.offset == record.offset
+                && existing.len == record.len
+                && existing.digest == record.digest
+            {
+                return Ok(json!({
+                    "upload_id": upload_id,
+                    "index": index,
+                    "offset": offset,
+                    "digest": digest,
+                    "replayed": true,
+                }));
+            }
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&task_id),
+                Some(migration_id),
+                "put_chunk",
+                ProtocolError::conflict(
+                    "chunk_conflict",
+                    "chunk index already holds different content",
+                ),
+                now,
+            );
+        }
+        let dir = self.upload_dir(upload_id);
+        if let Err(error) = crate::create_private_dir(&dir) {
+            return Err(ProtocolError::persistence_failed(error.to_string()));
+        }
+        let chunk_path = dir.join(format!("chunk-{index}.bin"));
+        let tmp_path = dir.join(format!("chunk-{index}.tmp"));
+        {
+            use std::io::Write;
+            let mut file = match crate::private_file_options().create(true).truncate(true).open(&tmp_path) {
+                Ok(file) => file,
+                Err(error) => return Err(ProtocolError::persistence_failed(error.to_string())),
+            };
+            if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(ProtocolError::persistence_failed(error.to_string()));
+            }
+        }
+        if let Err(error) = std::fs::rename(&tmp_path, &chunk_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ProtocolError::persistence_failed(error.to_string()));
+        }
+        let mut candidate = self.state.clone();
+        candidate.uploads[upload_index].chunks.push(record.clone());
+        Self::audit_apply(
+            &mut candidate,
+            &device.tenant_id,
+            actor,
+            Some(&task_id),
+            Some(migration_id),
+            "put_chunk",
+            format!("chunk {index} stored"),
+            now,
+        );
+        if let Err(error) = self.commit_state(candidate) {
+            let _ = std::fs::remove_file(&chunk_path);
+            return Err(error);
+        }
+        Ok(json!({
+            "upload_id": upload_id,
+            "index": index,
+            "offset": offset,
+            "digest": digest,
+            "replayed": false,
+        }))
+    }
+
+    pub fn complete_upload(
+        &mut self,
+        device: &DevicePrincipal,
+        migration_id: &MigrationId,
+        upload_id: &UploadId,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = device.subject.as_str();
+        let Some(migration_index) =
+            Self::index_by_migration(&self.state, &device.tenant_id, migration_id)
+        else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                None,
+                Some(migration_id),
+                "complete_upload",
+                ProtocolError::not_found("migration_not_found", "migration not found"),
+                now,
+            );
+        };
+        let task_id = self.state.migrations[migration_index].task_id.clone();
+        let Some(upload_index) = self.find_upload_index(&device.tenant_id, migration_id, upload_id)
+        else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&task_id),
+                Some(migration_id),
+                "complete_upload",
+                ProtocolError::not_found("upload_not_found", "upload not found"),
+                now,
+            );
+        };
+        let upload = self.state.uploads[upload_index].clone();
+        if upload.completed {
+            return Ok(json!({
+                "upload_id": upload_id,
+                "completed": true,
+                "manifest_digest": upload.manifest_digest,
+                "total_size": upload.total_size,
+                "replayed": true,
+            }));
+        }
+        let migration = self.state.migrations[migration_index].clone();
+        if !matches!(
+            migration.phase,
+            MigrationPhase::Preparing | MigrationPhase::Quiescing | MigrationPhase::Exporting
+        ) {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&task_id),
+                Some(migration_id),
+                "complete_upload",
+                ProtocolError::conflict_details(
+                    "invalid_phase",
+                    "upload complete is only valid before validation",
+                    json!({"phase": migration.phase}),
+                ),
+                now,
+            );
+        }
+        let mut chunks = upload.chunks.clone();
+        chunks.sort_by_key(|chunk| chunk.index);
+        let mut expected_offset = 0u64;
+        for (expected_index, chunk) in chunks.iter().enumerate() {
+            if chunk.index != expected_index as u64 || chunk.offset != expected_offset {
+                return self.reject_audited(
+                    &device.tenant_id,
+                    actor,
+                    Some(&task_id),
+                    Some(migration_id),
+                    "complete_upload",
+                    ProtocolError::conflict_details(
+                        "upload_incomplete",
+                        "upload chunks are missing or not contiguous",
+                        json!({"expected_index": expected_index, "found_index": chunk.index}),
+                    ),
+                    now,
+                );
+            }
+            expected_offset += chunk.len;
+        }
+        if expected_offset != upload.total_size {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&task_id),
+                Some(migration_id),
+                "complete_upload",
+                ProtocolError::conflict_details(
+                    "upload_incomplete",
+                    "upload chunks do not cover the declared size",
+                    json!({"covered": expected_offset, "total_size": upload.total_size}),
+                ),
+                now,
+            );
+        }
+        let dir = self.upload_dir(upload_id);
+        let mut bytes = Vec::with_capacity(upload.total_size as usize);
+        for chunk in &chunks {
+            let path = dir.join(format!("chunk-{}.bin", chunk.index));
+            let data = match std::fs::read(&path) {
+                Ok(data) => data,
+                Err(error) => {
+                    return self.reject_audited(
+                        &device.tenant_id,
+                        actor,
+                        Some(&task_id),
+                        Some(migration_id),
+                        "complete_upload",
+                        ProtocolError::persistence_failed(format!(
+                            "staged chunk {} missing: {error}",
+                            chunk.index
+                        )),
+                        now,
+                    );
+                }
+            };
+            if data.len() as u64 != chunk.len || sha256_tag(&data) != chunk.digest {
+                return self.reject_audited(
+                    &device.tenant_id,
+                    actor,
+                    Some(&task_id),
+                    Some(migration_id),
+                    "complete_upload",
+                    ProtocolError::conflict(
+                        "chunk_hash_mismatch",
+                        "staged chunk content no longer matches its recorded digest",
+                    ),
+                    now,
+                );
+            }
+            bytes.extend_from_slice(&data);
+        }
+        if sha256_tag(&bytes) != upload.manifest_digest {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&task_id),
+                Some(migration_id),
+                "complete_upload",
+                ProtocolError::conflict_details(
+                    "upload_hash_mismatch",
+                    "assembled package digest does not match manifest digest",
+                    json!({"expected": upload.manifest_digest}),
+                ),
+                now,
+            );
+        }
+        // Format check before validate: full category validation runs at
+        // validate; complete only rejects non-package bytes.
+        let format_ok = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("schema_version")
+                    .and_then(Value::as_u64)
+                    .map(|version| version == PACKAGE_SCHEMA_VERSION as u64)
+            })
+            .unwrap_or(false);
+        if !format_ok {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&task_id),
+                Some(migration_id),
+                "complete_upload",
+                ProtocolError::new(
+                    "package_rejected",
+                    422,
+                    "uploaded bytes are not a supported handoff package",
+                    false,
+                    json!({"kind": "unsupported_schema_version"}),
+                ),
+                now,
+            );
+        }
+        let package_path = dir.join("package.bin");
+        let tmp_path = dir.join("package.tmp");
+        {
+            use std::io::Write;
+            let mut file = match crate::private_file_options()
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)
+            {
+                Ok(file) => file,
+                Err(error) => return Err(ProtocolError::persistence_failed(error.to_string())),
+            };
+            if let Err(error) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(ProtocolError::persistence_failed(error.to_string()));
+            }
+        }
+        if let Err(error) = std::fs::rename(&tmp_path, &package_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ProtocolError::persistence_failed(error.to_string()));
+        }
+        let mut candidate = self.state.clone();
+        candidate.uploads[upload_index].completed = true;
+        candidate.migrations[migration_index].upload_id = Some(upload_id.clone());
+        candidate.migrations[migration_index].manifest_digest = Some(upload.manifest_digest.clone());
+        candidate.migrations[migration_index].updated_at_unix_ms = now;
+        if candidate.migrations[migration_index].phase == MigrationPhase::Preparing {
+            Self::apply_phase(
+                &mut candidate,
+                migration_index,
+                MigrationPhase::Quiescing,
+                &device.tenant_id,
+                actor,
+                "complete_upload",
+                "consistent snapshot barrier staged",
+                now,
+            )?;
+        }
+        if candidate.migrations[migration_index].phase == MigrationPhase::Quiescing {
+            Self::apply_phase(
+                &mut candidate,
+                migration_index,
+                MigrationPhase::Exporting,
+                &device.tenant_id,
+                actor,
+                "complete_upload",
+                "package exported and staged",
+                now,
+            )?;
+        }
+        Self::audit_apply(
+            &mut candidate,
+            &device.tenant_id,
+            actor,
+            Some(&task_id),
+            Some(migration_id),
+            "complete_upload",
+            format!("upload {upload_id} complete; package staged non-executable"),
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(json!({
+            "upload_id": upload_id,
+            "completed": true,
+            "manifest_digest": upload.manifest_digest,
+            "total_size": upload.total_size,
+            "replayed": false,
+        }))
+    }
+
+    pub fn validate(
+        &mut self,
+        device: &DevicePrincipal,
+        migration_id: &MigrationId,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = device.subject.as_str();
+        let Some(index) = Self::index_by_migration(&self.state, &device.tenant_id, migration_id)
+        else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                None,
+                Some(migration_id),
+                "validate",
+                ProtocolError::not_found("migration_not_found", "migration not found"),
+                now,
+            );
+        };
+        let migration = self.state.migrations[index].clone();
+        if migration.phase == MigrationPhase::Ready {
+            if let Some(credential) = &migration.ready_credential {
+                return Ok(json!({
+                    "migration": Self::migration_view(&migration),
+                    "ready_credential": credential,
+                    "needs_review": false,
+                    "replayed": true,
+                    "tool_call_count": 0,
+                    "non_retryable_tool_calls": 0,
+                }));
+            }
+        }
+        if migration.phase == MigrationPhase::NeedsReview
+            && migration.needs_review_reason.is_some()
+        {
+            return Ok(json!({
+                "migration": Self::migration_view(&migration),
+                "ready_credential": Value::Null,
+                "needs_review": true,
+                "reason": migration.needs_review_reason,
+                "replayed": true,
+                "tool_call_count": 0,
+                "non_retryable_tool_calls": 0,
+            }));
+        }
+        if !matches!(
+            migration.phase,
+            MigrationPhase::Exporting | MigrationPhase::Validating
+        ) {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "validate",
+                ProtocolError::conflict_details(
+                    "invalid_phase",
+                    "validate requires a completed upload in Exporting/Validating",
+                    json!({"phase": migration.phase}),
+                ),
+                now,
+            );
+        }
+        let Some(upload_id) = migration.upload_id.clone() else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "validate",
+                ProtocolError::conflict("upload_not_ready", "no completed upload for migration"),
+                now,
+            );
+        };
+        let Some(upload_index) =
+            self.find_upload_index(&device.tenant_id, migration_id, &upload_id)
+        else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "validate",
+                ProtocolError::conflict("upload_not_ready", "completed upload is missing"),
+                now,
+            );
+        };
+        if !self.state.uploads[upload_index].completed {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "validate",
+                ProtocolError::conflict("upload_not_ready", "upload has not completed"),
+                now,
+            );
+        }
+        let package_path = self.upload_dir(&upload_id).join("package.bin");
+        let bytes = match std::fs::read(&package_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return self.reject_audited(
+                    &device.tenant_id,
+                    actor,
+                    Some(&migration.task_id),
+                    Some(migration_id),
+                    "validate",
+                    ProtocolError::persistence_failed(format!(
+                        "staged package unreadable: {error}"
+                    )),
+                    now,
+                );
+            }
+        };
+        let validation = match package::validate_package_bytes(&bytes) {
+            Ok(validation) => validation,
+            Err(rejection) => {
+                return self.reject_package(
+                    device,
+                    actor,
+                    &migration,
+                    migration_id,
+                    &rejection,
+                    now,
+                );
+            }
+        };
+        if validation.package.policy.policy_version != migration.policy_version {
+            let rejection = PackageRejection {
+                kind: package::RejectionKind::InvalidCategoryContent,
+                category: Some("policy".into()),
+                message: format!(
+                    "policy version {} does not match transaction policy version {}",
+                    validation.package.policy.policy_version, migration.policy_version
+                ),
+            };
+            return self.reject_package(
+                device,
+                actor,
+                &migration,
+                migration_id,
+                &rejection,
+                now,
+            );
+        }
+        let mut candidate = self.state.clone();
+        if candidate.migrations[index].phase == MigrationPhase::Exporting {
+            Self::apply_phase(
+                &mut candidate,
+                index,
+                MigrationPhase::Validating,
+                &device.tenant_id,
+                actor,
+                "validate",
+                "package validation started",
+                now,
+            )?;
+        }
+        if validation.needs_review {
+            Self::apply_phase(
+                &mut candidate,
+                index,
+                MigrationPhase::NeedsReview,
+                &device.tenant_id,
+                actor,
+                "validate",
+                "tool call with effect_confirmed=false requires review",
+                now,
+            )?;
+            candidate.migrations[index].needs_review_reason = Some(
+                "tool_call effect_confirmed=false requires human review; non-retryable calls are never replayed"
+                    .to_owned(),
+            );
+            candidate.migrations[index].package_verified = true;
+            let view = Self::migration_view(&candidate.migrations[index]);
+            let response = json!({
+                "migration": view,
+                "ready_credential": Value::Null,
+                "needs_review": true,
+                "reason": candidate.migrations[index].needs_review_reason,
+                "replayed": false,
+                "tool_call_count": validation.tool_call_count,
+                "non_retryable_tool_calls": validation.non_retryable_tool_calls,
+            });
+            Self::audit_apply(
+                &mut candidate,
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "validate",
+                "package valid but effect_confirmed=false events require review",
+                now,
+            );
+            Self::push_event(
+                &mut candidate,
+                &device.tenant_id,
+                &migration.task_id,
+                &migration.execution_id,
+                &migration.owner.attempt_id,
+                migration.owner.execution_epoch,
+                "validation_needs_review",
+                json!({"migration_id": migration_id}),
+                now,
+            );
+            self.commit_state(candidate)?;
+            return Ok(response);
+        }
+        Self::apply_phase(
+            &mut candidate,
+            index,
+            MigrationPhase::Ready,
+            &device.tenant_id,
+            actor,
+            "validate",
+            "package validated with bound credential",
+            now,
+        )?;
+        let credential = ReadyCredential {
+            credential_version: CREDENTIAL_VERSION,
+            credential_id: new_id("cred"),
+            migration_id: migration_id.clone(),
+            task_id: migration.task_id.clone(),
+            target_runner_id: migration.target_runner_id.clone(),
+            target_attempt_id: migration.target_attempt_id.clone(),
+            platform_instance_id: migration.platform_instance_id.clone(),
+            manifest_digest: migration.manifest_digest.clone().unwrap_or_default(),
+            image_digest: migration.image_digest.clone(),
+            policy_version: migration.policy_version,
+            issued_epoch: migration.owner.execution_epoch,
+            issued_at_unix_ms: now,
+            expires_at_unix_ms: now.saturating_add(CREDENTIAL_TTL_MS),
+        };
+        candidate.credentials.push(StoredReadyCredential {
+            tenant_id: device.tenant_id.clone(),
+            credential: credential.clone(),
+            consumed: false,
+            consumed_at_unix_ms: None,
+        });
+        candidate.migrations[index].ready_credential = Some(credential.clone());
+        candidate.migrations[index].package_verified = true;
+        let view = Self::migration_view(&candidate.migrations[index]);
+        let response = json!({
+            "migration": view,
+            "ready_credential": credential,
+            "needs_review": false,
+            "replayed": false,
+            "tool_call_count": validation.tool_call_count,
+            "non_retryable_tool_calls": validation.non_retryable_tool_calls,
+        });
+        Self::audit_apply(
+            &mut candidate,
+            &device.tenant_id,
+            actor,
+            Some(&migration.task_id),
+            Some(migration_id),
+            "validate",
+            "package accepted; Ready credential issued",
+            now,
+        );
+        Self::push_event(
+            &mut candidate,
+            &device.tenant_id,
+            &migration.task_id,
+            &migration.execution_id,
+            &migration.owner.attempt_id,
+            migration.owner.execution_epoch,
+            "validated_ready",
+            json!({"migration_id": migration_id}),
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(response)
+    }
+
+    fn reject_package(
+        &mut self,
+        device: &DevicePrincipal,
+        actor: &str,
+        migration: &AuthorityMigration,
+        migration_id: &MigrationId,
+        rejection: &PackageRejection,
+        now: u64,
+    ) -> Result<Value, ProtocolError> {
+        let error = ProtocolError::package_rejected(rejection);
+        self.reject_audited(
+            &device.tenant_id,
+            actor,
+            Some(&migration.task_id),
+            Some(migration_id),
+            "validate",
+            error,
+            now,
+        )
+    }
+
+    pub fn source_release(
+        &mut self,
+        device: &DevicePrincipal,
+        migration_id: &MigrationId,
+        idempotency_key: Option<&IdempotencyKey>,
+        body: SourceReleaseBody,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = device.subject.as_str();
+        let fingerprint = format!(
+            "source_release:{}:{}",
+            migration_id,
+            serde_json::to_string(&body).unwrap_or_default()
+        );
+        if let Some(replay) = self.idempotency_lookup(
+            &device.tenant_id,
+            idempotency_key,
+            "source_release",
+            &fingerprint,
+            Some(migration_id),
+            actor,
+            now,
+        )? {
+            return Ok(replay);
+        }
+        let Some(index) = Self::index_by_migration(&self.state, &device.tenant_id, migration_id)
+        else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                None,
+                Some(migration_id),
+                "source_release",
+                ProtocolError::not_found("migration_not_found", "migration not found"),
+                now,
+            );
+        };
+        let migration = self.state.migrations[index].clone();
+        if migration.phase != MigrationPhase::Ready {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "source_release",
+                ProtocolError::conflict_details(
+                    "not_source_releasable",
+                    "source release requires Ready",
+                    json!({"phase": migration.phase}),
+                ),
+                now,
+            );
+        }
+        let invalid = |reason: &str, details: Value| {
+            ProtocolError::conflict_details(
+                "source_release_invalid",
+                format!("source-release evidence rejected: {reason}"),
+                details,
+            )
+        };
+        if !valid_sha256(&body.stop_proof_digest) {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "source_release",
+                invalid(
+                    "stop proof digest must be a pinned sha256",
+                    json!({"field": "stop_proof_digest"}),
+                ),
+                now,
+            );
+        }
+        if body.source_runner_id != migration.source_owner.runner_id {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "source_release",
+                invalid(
+                    "source runner identity does not match registered source owner",
+                    json!({"field": "source_runner_id"}),
+                ),
+                now,
+            );
+        }
+        if body.source_epoch != migration.source_owner.execution_epoch {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "source_release",
+                invalid(
+                    "source epoch does not match current owner epoch",
+                    json!({"field": "source_epoch"}),
+                ),
+                now,
+            );
+        }
+        if migration.manifest_digest.as_deref() != Some(body.manifest_digest.as_str()) {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "source_release",
+                invalid(
+                    "manifest digest does not match uploaded/validated package",
+                    json!({"field": "manifest_digest"}),
+                ),
+                now,
+            );
+        }
+        if self
+            .state
+            .used_stop_proofs
+            .iter()
+            .any(|proof| proof == &body.stop_proof_digest)
+        {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "source_release",
+                ProtocolError::conflict(
+                    "source_release_replayed",
+                    "stop proof digest was already used for a source release",
+                ),
+                now,
+            );
+        }
+        let mut candidate = self.state.clone();
+        candidate.used_stop_proofs.push(body.stop_proof_digest.clone());
+        candidate.migrations[index].source_release = Some(SourceReleaseRecord {
+            source_runner_id: body.source_runner_id.clone(),
+            source_epoch: body.source_epoch,
+            manifest_digest: body.manifest_digest.clone(),
+            stop_proof_digest: body.stop_proof_digest.clone(),
+            released_at_unix_ms: now,
+        });
+        candidate.fences.push(FenceRecord {
+            tenant_id: device.tenant_id.clone(),
+            task_id: migration.task_id.clone(),
+            execution_id: migration.execution_id.clone(),
+            migration_id: migration_id.clone(),
+            fenced_epoch: migration.source_owner.execution_epoch,
+            new_epoch: None,
+            state: FenceState::Active,
+            reason: "source_released".into(),
+            recovery_credential_id: None,
+            created_at_unix_ms: now,
+            unfrozen_at_unix_ms: None,
+        });
+        Self::apply_phase(
+            &mut candidate,
+            index,
+            MigrationPhase::SourceReleased,
+            &device.tenant_id,
+            actor,
+            "source_release",
+            "authenticated source stop proof accepted; persistent fence recorded",
+            now,
+        )?;
+        let view = Self::migration_view(&candidate.migrations[index]);
+        let response = json!({"migration": view});
+        Self::audit_apply(
+            &mut candidate,
+            &device.tenant_id,
+            actor,
+            Some(&migration.task_id),
+            Some(migration_id),
+            "source_release",
+            "source-release evidence accepted",
+            now,
+        );
+        Self::push_event(
+            &mut candidate,
+            &device.tenant_id,
+            &migration.task_id,
+            &migration.execution_id,
+            &migration.source_owner.attempt_id,
+            migration.source_owner.execution_epoch,
+            "source_released",
+            json!({"migration_id": migration_id, "fenced_epoch": migration.source_owner.execution_epoch}),
+            now,
+        );
+        self.remember_idempotency(
+            &mut candidate,
+            &device.tenant_id,
+            idempotency_key,
+            "source_release",
+            &fingerprint,
+            Some(migration_id),
+            &response,
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(response)
+    }
+
+    pub fn commit(
+        &mut self,
+        device: &DevicePrincipal,
+        migration_id: &MigrationId,
+        idempotency_key: Option<&IdempotencyKey>,
+        request_epoch: Option<u64>,
+        body: CommitBody,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = device.subject.as_str();
+        let Some(key) = idempotency_key else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                None,
+                Some(migration_id),
+                "commit",
+                ProtocolError::bad_request("idempotency_key is required for commit"),
+                now,
+            );
+        };
+        let fingerprint = format!(
+            "commit:{}:{}",
+            migration_id,
+            serde_json::to_string(&body).unwrap_or_default()
+        );
+        if let Some(replay) = self.idempotency_lookup(
+            &device.tenant_id,
+            Some(key),
+            "commit",
+            &fingerprint,
+            Some(migration_id),
+            actor,
+            now,
+        )? {
+            return Ok(replay);
+        }
+        let Some(index) = Self::index_by_migration(&self.state, &device.tenant_id, migration_id)
+        else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                None,
+                Some(migration_id),
+                "commit",
+                ProtocolError::not_found("migration_not_found", "migration not found"),
+                now,
+            );
+        };
+        let migration = self.state.migrations[index].clone();
+        if migration.phase == MigrationPhase::Aborted {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "commit",
+                ProtocolError::conflict_details(
+                    "not_committable",
+                    "migration was aborted; commit rejected",
+                    json!({"phase": migration.phase}),
+                ),
+                now,
+            );
+        }
+        if matches!(
+            migration.phase,
+            MigrationPhase::Committed | MigrationPhase::Resumed
+        ) {
+            let replay_code = if self
+                .state
+                .credentials
+                .iter()
+                .any(|stored| stored.credential.credential_id == body.ready_credential.credential_id && stored.consumed)
+            {
+                "credential_replayed"
+            } else {
+                "not_committable"
+            };
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "commit",
+                ProtocolError::conflict_details(
+                    replay_code,
+                    "migration is already committed",
+                    json!({"phase": migration.phase}),
+                ),
+                now,
+            );
+        }
+        if migration.phase != MigrationPhase::SourceReleased {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "commit",
+                ProtocolError::conflict_details(
+                    "not_committable",
+                    "commit requires SourceReleased",
+                    json!({"phase": migration.phase}),
+                ),
+                now,
+            );
+        }
+        if let Err(error) = self.validate_commit_credential(
+            &device.tenant_id,
+            migration_id,
+            &migration,
+            request_epoch,
+            &body.ready_credential,
+            now,
+        ) {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "commit",
+                error,
+                now,
+            );
+        }
+        let old_epoch = migration.owner.execution_epoch;
+        let new_epoch = old_epoch
+            .checked_add(1)
+            .ok_or_else(|| ProtocolError::conflict("epoch_overflow", "execution epoch overflow"))?;
+        let old_owner = migration.owner.clone();
+        let new_owner = ExecutionOwner {
+            kind: migration.target_kind,
+            runner_id: migration.target_runner_id.clone(),
+            attempt_id: migration.target_attempt_id.clone(),
+            execution_epoch: new_epoch,
+        };
+        let intent_id: IntentId = new_id("intent");
+        let manifest_digest = migration.manifest_digest.clone().unwrap_or_default();
+        let mut candidate = self.state.clone();
+        self.cleanup_idempotency(&mut candidate, now)?;
+        // Consume credential first (borrow check safe).
+        if let Some(stored) = candidate
+            .credentials
+            .iter_mut()
+            .find(|stored| {
+                stored.tenant_id == device.tenant_id
+                    && stored.credential.credential_id == body.ready_credential.credential_id
+            })
+        {
+            stored.consumed = true;
+            stored.consumed_at_unix_ms = Some(now);
+        }
+        let migration_mut = &mut candidate.migrations[index];
+        migration_mut.commit = Some(CommitRecord {
+            old_owner,
+            new_owner: new_owner.clone(),
+            old_epoch,
+            new_epoch,
+            committed_at_unix_ms: now,
+            credential_id: body.ready_credential.credential_id.clone(),
+            start_intent_id: intent_id.clone(),
+            manifest_digest: manifest_digest.clone(),
+        });
+        migration_mut.owner = new_owner.clone();
+        migration_mut.start_intent = Some(StartIntent {
+            intent_id: intent_id.clone(),
+            migration_id: migration_id.clone(),
+            task_id: migration.task_id.clone(),
+            execution_id: migration.execution_id.clone(),
+            runner_id: new_owner.runner_id.clone(),
+            attempt_id: new_owner.attempt_id.clone(),
+            platform_instance_id: migration.platform_instance_id.clone(),
+            execution_epoch: new_epoch,
+            manifest_digest: manifest_digest.clone(),
+            issued_at_unix_ms: now,
+            state: StartIntentState::Issued,
+            claimed_at_unix_ms: None,
+            confirmed_at_unix_ms: None,
+        });
+        // Fence is updated in the same durable transaction as owner/epoch.
+        if let Some(fence) = candidate.fences.iter_mut().find(|fence| {
+            fence.tenant_id == device.tenant_id
+                && fence.migration_id == *migration_id
+                && fence.fenced_epoch == old_epoch
+                && fence.state == FenceState::Active
+        }) {
+            fence.new_epoch = Some(new_epoch);
+            fence.reason = "superseded_by_new_epoch".into();
+        } else {
+            candidate.fences.push(FenceRecord {
+                tenant_id: device.tenant_id.clone(),
+                task_id: migration.task_id.clone(),
+                execution_id: migration.execution_id.clone(),
+                migration_id: migration_id.clone(),
+                fenced_epoch: old_epoch,
+                new_epoch: Some(new_epoch),
+                state: FenceState::Active,
+                reason: "superseded_by_new_epoch".into(),
+                recovery_credential_id: None,
+                created_at_unix_ms: now,
+                unfrozen_at_unix_ms: None,
+            });
+        }
+        Self::apply_phase(
+            &mut candidate,
+            index,
+            MigrationPhase::Committed,
+            &device.tenant_id,
+            actor,
+            "commit",
+            "owner/epoch/attempt/platform binding/start intent persisted atomically",
+            now,
+        )?;
+        let view = Self::migration_view(&candidate.migrations[index]);
+        let response = json!({"migration": view});
+        Self::audit_apply(
+            &mut candidate,
+            &device.tenant_id,
+            actor,
+            Some(&migration.task_id),
+            Some(migration_id),
+            "commit",
+            format!("execution right committed: epoch {old_epoch} -> {new_epoch}"),
+            now,
+        );
+        Self::push_event(
+            &mut candidate,
+            &device.tenant_id,
+            &migration.task_id,
+            &migration.execution_id,
+            &new_owner.attempt_id,
+            new_epoch,
+            "execution_committed",
+            json!({
+                "migration_id": migration_id,
+                "old_epoch": old_epoch,
+                "new_epoch": new_epoch,
+                "owner": new_owner,
+                "start_intent_id": intent_id,
+            }),
+            now,
+        );
+        self.remember_idempotency(
+            &mut candidate,
+            &device.tenant_id,
+            Some(key),
+            "commit",
+            &fingerprint,
+            Some(migration_id),
+            &response,
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(response)
+    }
+
+    fn validate_commit_credential(
+        &self,
+        tenant_id: &TenantId,
+        migration_id: &MigrationId,
+        migration: &AuthorityMigration,
+        request_epoch: Option<u64>,
+        credential: &ReadyCredential,
+        now: u64,
+    ) -> Result<(), ProtocolError> {
+        if credential.credential_version != CREDENTIAL_VERSION {
+            return Err(ProtocolError::conflict(
+                "credential_invalid",
+                "unsupported ready credential version",
+            ));
+        }
+        if credential.migration_id != *migration_id || credential.task_id != migration.task_id {
+            return Err(ProtocolError::conflict_details(
+                "credential_cross_task",
+                "ready credential is bound to another migration/task",
+                json!({"credential_migration": credential.migration_id, "migration_id": migration_id}),
+            ));
+        }
+        if credential.issued_epoch != migration.owner.execution_epoch
+            || request_epoch.is_some_and(|epoch| epoch != migration.owner.execution_epoch)
+        {
+            return Err(ProtocolError::conflict_details(
+                "credential_cross_epoch",
+                "ready credential or request epoch does not match current owner epoch",
+                json!({
+                    "credential_epoch": credential.issued_epoch,
+                    "current_epoch": migration.owner.execution_epoch,
+                    "request_epoch": request_epoch,
+                }),
+            ));
+        }
+        let stored = self
+            .state
+            .credentials
+            .iter()
+            .find(|stored| {
+                stored.tenant_id == *tenant_id
+                    && stored.credential.credential_id == credential.credential_id
+            })
+            .ok_or_else(|| {
+                ProtocolError::conflict("credential_invalid", "ready credential was not issued")
+            })?;
+        if stored.credential != *credential {
+            return Err(ProtocolError::conflict(
+                "credential_invalid",
+                "ready credential content does not match the issued record",
+            ));
+        }
+        if stored.consumed {
+            return Err(ProtocolError::conflict_details(
+                "credential_replayed",
+                "ready credential was already consumed",
+                json!({"credential_id": credential.credential_id}),
+            ));
+        }
+        if now > credential.expires_at_unix_ms {
+            return Err(ProtocolError::conflict_details(
+                "credential_expired",
+                "ready credential has expired",
+                json!({"expires_at_unix_ms": credential.expires_at_unix_ms, "now": now}),
+            ));
+        }
+        if credential.manifest_digest != migration.manifest_digest.clone().unwrap_or_default()
+            || credential.image_digest != migration.image_digest
+            || credential.policy_version != migration.policy_version
+            || credential.target_runner_id != migration.target_runner_id
+            || credential.target_attempt_id != migration.target_attempt_id
+            || credential.platform_instance_id != migration.platform_instance_id
+        {
+            return Err(ProtocolError::conflict(
+                "credential_invalid",
+                "ready credential bindings do not match the migration record",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn abort(
+        &mut self,
+        device: &DevicePrincipal,
+        migration_id: &MigrationId,
+        idempotency_key: Option<&IdempotencyKey>,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = device.subject.as_str();
+        let Some(key) = idempotency_key else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                None,
+                Some(migration_id),
+                "abort",
+                ProtocolError::bad_request("idempotency_key is required for abort"),
+                now,
+            );
+        };
+        let fingerprint = format!("abort:{migration_id}");
+        if let Some(replay) = self.idempotency_lookup(
+            &device.tenant_id,
+            Some(key),
+            "abort",
+            &fingerprint,
+            Some(migration_id),
+            actor,
+            now,
+        )? {
+            return Ok(replay);
+        }
+        let Some(index) = Self::index_by_migration(&self.state, &device.tenant_id, migration_id)
+        else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                None,
+                Some(migration_id),
+                "abort",
+                ProtocolError::not_found("migration_not_found", "migration not found"),
+                now,
+            );
+        };
+        let migration = self.state.migrations[index].clone();
+        if matches!(
+            migration.phase,
+            MigrationPhase::Committed | MigrationPhase::Resumed
+        ) {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "abort",
+                ProtocolError::conflict_details(
+                    "not_abortable",
+                    "committed migration cannot be aborted; use a reverse migration",
+                    json!({"phase": migration.phase}),
+                ),
+                now,
+            );
+        }
+        if migration.phase == MigrationPhase::Aborted {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "abort",
+                ProtocolError::conflict_details(
+                    "not_abortable",
+                    "migration is already aborted",
+                    json!({"phase": migration.phase}),
+                ),
+                now,
+            );
+        }
+        let allowed = migration.phase.allows(migration.review_origin, MigrationPhase::Aborted);
+        if !allowed {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "abort",
+                ProtocolError::conflict_details(
+                    "not_abortable",
+                    "migration cannot be aborted from this phase",
+                    json!({"phase": migration.phase}),
+                ),
+                now,
+            );
+        }
+        let mut candidate = self.state.clone();
+        self.cleanup_idempotency(&mut candidate, now)?;
+        Self::apply_phase(
+            &mut candidate,
+            index,
+            MigrationPhase::Aborted,
+            &device.tenant_id,
+            actor,
+            "abort",
+            "explicit abort before source release",
+            now,
+        )?;
+        Self::audit_apply(
+            &mut candidate,
+            &device.tenant_id,
+            actor,
+            Some(&migration.task_id),
+            Some(migration_id),
+            "abort",
+            "migration aborted",
+            now,
+        );
+        Self::push_event(
+            &mut candidate,
+            &device.tenant_id,
+            &migration.task_id,
+            &migration.execution_id,
+            &migration.source_owner.attempt_id,
+            migration.source_owner.execution_epoch,
+            "migration_aborted",
+            json!({"migration_id": migration_id}),
+            now,
+        );
+        let view = Self::migration_view(&candidate.migrations[index]);
+        let response = json!({"migration": view, "recovery_credential": Value::Null});
+        self.remember_idempotency(
+            &mut candidate,
+            &device.tenant_id,
+            Some(key),
+            "abort",
+            &fingerprint,
+            Some(migration_id),
+            &response,
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(response)
+    }
+
+    pub fn unfreeze_source(
+        &mut self,
+        runner: &RunnerPrincipal,
+        body: UnfreezeBody,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = runner.runner_id.as_str();
+        let migration_id = body.recovery_credential.migration_id.clone();
+        let Some(index) = Self::index_by_migration(&self.state, &runner.tenant_id, &migration_id)
+        else {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                None,
+                Some(&migration_id),
+                "unfreeze_source",
+                ProtocolError::not_found("migration_not_found", "migration not found"),
+                now,
+            );
+        };
+        let migration = self.state.migrations[index].clone();
+        if runner.runner_id != body.source_runner_id {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(&migration_id),
+                "unfreeze_source",
+                ProtocolError::conflict("source_unfreeze_denied", "runner identity mismatch"),
+                now,
+            );
+        }
+        if migration.phase != MigrationPhase::Aborted {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(&migration_id),
+                "unfreeze_source",
+                ProtocolError::conflict_details(
+                    "source_unfreeze_denied",
+                    "source stays frozen unless an authenticated authoritative abort issued a recovery credential",
+                    json!({"phase": migration.phase}),
+                ),
+                now,
+            );
+        }
+        let Some(stored) = migration.recovery_credential.as_ref() else {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(&migration_id),
+                "unfreeze_source",
+                ProtocolError::conflict("source_unfreeze_denied", "no recovery credential for migration"),
+                now,
+            );
+        };
+        let credential = &body.recovery_credential;
+        if credential.credential_version != CREDENTIAL_VERSION
+            || credential.credential_id != stored.credential_id
+            || *credential != *stored
+            || body.source_runner_id != migration.source_owner.runner_id
+            || body.source_epoch != migration.source_owner.execution_epoch
+            || body.manifest_digest != migration.manifest_digest.clone().unwrap_or_default()
+        {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(&migration_id),
+                "unfreeze_source",
+                ProtocolError::conflict(
+                    "recovery_credential_invalid",
+                    "recovery credential or binding does not match the aborted transaction",
+                ),
+                now,
+            );
+        }
+        if now > credential.expires_at_unix_ms {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(&migration_id),
+                "unfreeze_source",
+                ProtocolError::conflict("recovery_credential_expired", "recovery credential expired"),
+                now,
+            );
+        }
+        let Some(fence_index) = self.state.fences.iter().position(|fence| {
+            fence.tenant_id == runner.tenant_id
+                && fence.migration_id == migration_id
+                && fence.fenced_epoch == migration.source_owner.execution_epoch
+        }) else {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(&migration_id),
+                "unfreeze_source",
+                ProtocolError::conflict("source_unfreeze_denied", "no persistent fence found"),
+                now,
+            );
+        };
+        let fence = self.state.fences[fence_index].clone();
+        if fence.recovery_credential_id != Some(credential.credential_id.clone()) {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(&migration_id),
+                "unfreeze_source",
+                ProtocolError::conflict(
+                    "recovery_credential_invalid",
+                    "recovery credential is not bound to the active fence",
+                ),
+                now,
+            );
+        }
+        if fence.state == FenceState::Unfrozen {
+            let view = Self::migration_view(&migration);
+            return Ok(json!({
+                "migration": view,
+                "source_unfrozen": true,
+                "replayed": true,
+            }));
+        }
+        let mut candidate = self.state.clone();
+        candidate.fences[fence_index].state = FenceState::Unfrozen;
+        candidate.fences[fence_index].unfrozen_at_unix_ms = Some(now);
+        Self::audit_apply(
+            &mut candidate,
+            &runner.tenant_id,
+            actor,
+            Some(&migration.task_id),
+            Some(&migration_id),
+            "unfreeze_source",
+            "source unfrozen with authenticated authoritative abort result and recovery credential",
+            now,
+        );
+        Self::push_event(
+            &mut candidate,
+            &runner.tenant_id,
+            &migration.task_id,
+            &migration.execution_id,
+            &migration.source_owner.attempt_id,
+            migration.source_owner.execution_epoch,
+            "source_unfrozen",
+            json!({"migration_id": migration_id}),
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(json!({
+            "migration": Self::migration_view(&migration),
+            "source_unfrozen": true,
+            "replayed": false,
+        }))
+    }
+
+    // -----------------------------------------------------------------------
+    // External read / task / control session / approval operations
+    // -----------------------------------------------------------------------
+
+    pub fn get_migration(
+        &self,
+        device: &DevicePrincipal,
+        migration_id: &MigrationId,
+    ) -> Result<Value, ProtocolError> {
+        let Some(index) = Self::index_by_migration(&self.state, &device.tenant_id, migration_id)
+        else {
+            return Err(ProtocolError::not_found("migration_not_found", "migration not found"));
+        };
+        Ok(json!({"migration": Self::migration_view(&self.state.migrations[index])}))
+    }
+
+    pub fn get_task(&self, device: &DevicePrincipal, task_id: &TaskId) -> Result<Value, ProtocolError> {
+        let Some(index) = Self::latest_task_index(&self.state, &device.tenant_id, task_id) else {
+            return Err(ProtocolError::not_found("task_not_found", "task not found"));
+        };
+        let migration = &self.state.migrations[index];
+        let cancel = self.state.task_cancels.iter().find(|record| {
+            record.tenant_id == device.tenant_id && record.task_id == *task_id
+        });
+        let active_fences: Vec<u64> = self
+            .state
+            .fences
+            .iter()
+            .filter(|fence| {
+                fence.tenant_id == device.tenant_id
+                    && fence.task_id == *task_id
+                    && fence.state == FenceState::Active
+            })
+            .map(|fence| fence.fenced_epoch)
+            .collect();
+        Ok(json!({
+            "task": {
+                "tenant_id": device.tenant_id,
+                "task_id": task_id,
+                "execution_id": migration.execution_id,
+                "latest_migration_id": migration.migration_id,
+                "phase": migration.phase,
+                "state_version": migration.state_version,
+                "owner": migration.owner,
+                "execution_epoch": migration.owner.execution_epoch,
+                "current_attempt": migration.owner.attempt_id,
+                "platform_instance_id": migration.platform_instance_id,
+                "start_intent_id": migration.start_intent.as_ref().map(|intent| intent.intent_id.clone()),
+                "start_state": migration.start_intent.as_ref().map(|intent| intent.state.as_str()),
+                "cancel_state": cancel.map(|record| record.state.as_str()),
+                "active_fenced_epochs": active_fences,
+                "stream_epoch": stream_epoch_for(task_id),
+            }
+        }))
+    }
+
+    pub fn task_events(
+        &self,
+        device: &DevicePrincipal,
+        task_id: &TaskId,
+        after: Option<u64>,
+        stream_epoch: Option<&str>,
+    ) -> Result<(String, Vec<Value>), ProtocolError> {
+        let Some(_) = Self::latest_task_index(&self.state, &device.tenant_id, task_id) else {
+            return Err(ProtocolError::not_found("task_not_found", "task not found"));
+        };
+        let stream = stream_epoch_for(task_id);
+        if let Some(requested) = stream_epoch {
+            if requested != stream {
+                return Err(ProtocolError::conflict(
+                    "event_stream_reset",
+                    "stream epoch mismatch; reacquire a consistent snapshot",
+                ));
+            }
+        }
+        let last = self
+            .state
+            .events
+            .iter()
+            .filter(|event| event.tenant_id == device.tenant_id && event.task_id == *task_id)
+            .map(|event| event.sequence)
+            .max()
+            .unwrap_or(0);
+        if let Some(after) = after {
+            if after > last {
+                return Err(ProtocolError::conflict(
+                    "event_cursor_ahead",
+                    "cursor is ahead of the durable event stream",
+                ));
+            }
+        }
+        let events: Vec<Value> = self
+            .state
+            .events
+            .iter()
+            .filter(|event| {
+                event.tenant_id == device.tenant_id
+                    && event.task_id == *task_id
+                    && after.is_none_or(|cursor| event.sequence > cursor)
+            })
+            .map(Self::event_view)
+            .collect();
+        Ok((stream, events))
+    }
+
+    fn event_view(event: &TaskEventRecord) -> Value {
+        json!({
+            "sequence": event.sequence,
+            "event_id": format!("evt_{}", event.sequence),
+            "stream_epoch": event.stream_epoch,
+            "task_id": event.task_id,
+            "execution_id": event.execution_id,
+            "attempt_id": event.attempt_id,
+            "execution_epoch": event.execution_epoch,
+            "type": event.event_type,
+            "payload": event.payload,
+            "occurred_at_unix_ms": event.occurred_at_unix_ms,
+        })
+    }
+
+    pub fn post_message(
+        &mut self,
+        device: &DevicePrincipal,
+        task_id: &TaskId,
+        text: &str,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = device.subject.as_str();
+        let Some(index) = Self::latest_task_index(&self.state, &device.tenant_id, task_id) else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(task_id),
+                None,
+                "post_message",
+                ProtocolError::not_found("task_not_found", "task not found"),
+                now,
+            );
+        };
+        if text.is_empty() || text.len() > 64 * 1024 {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(task_id),
+                None,
+                "post_message",
+                ProtocolError::bad_request("message must be 1..=64KiB"),
+                now,
+            );
+        }
+        let migration = self.state.migrations[index].clone();
+        let mut candidate = self.state.clone();
+        Self::push_event(
+            &mut candidate,
+            &device.tenant_id,
+            task_id,
+            &migration.execution_id,
+            &migration.owner.attempt_id,
+            migration.owner.execution_epoch,
+            "user_message",
+            json!({"text": text}),
+            now,
+        );
+        Self::audit_apply(
+            &mut candidate,
+            &device.tenant_id,
+            actor,
+            Some(task_id),
+            Some(&migration.migration_id),
+            "post_message",
+            "user message accepted",
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(json!({"accepted": true}))
+    }
+
+    pub fn cancel_task(
+        &mut self,
+        device: &DevicePrincipal,
+        task_id: &TaskId,
+        reason: &str,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = device.subject.as_str();
+        let Some(index) = Self::latest_task_index(&self.state, &device.tenant_id, task_id) else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(task_id),
+                None,
+                "cancel_task",
+                ProtocolError::not_found("task_not_found", "task not found"),
+                now,
+            );
+        };
+        let migration = self.state.migrations[index].clone();
+        let mut candidate = self.state.clone();
+        if let Some(record) = candidate.task_cancels.iter_mut().find(|record| {
+            record.tenant_id == device.tenant_id && record.task_id == *task_id
+        }) {
+            record.state = CancelState::Requested;
+            record.execution_epoch = Some(migration.owner.execution_epoch);
+            record.attempt_id = Some(migration.owner.attempt_id.clone());
+            record.updated_at_unix_ms = now;
+        } else {
+            candidate.task_cancels.push(TaskCancelRecord {
+                tenant_id: device.tenant_id.clone(),
+                task_id: task_id.clone(),
+                state: CancelState::Requested,
+                execution_epoch: Some(migration.owner.execution_epoch),
+                attempt_id: Some(migration.owner.attempt_id.clone()),
+                requested_at_unix_ms: now,
+                updated_at_unix_ms: now,
+            });
+        }
+        Self::push_event(
+            &mut candidate,
+            &device.tenant_id,
+            task_id,
+            &migration.execution_id,
+            &migration.owner.attempt_id,
+            migration.owner.execution_epoch,
+            "cancel_requested",
+            json!({"reason": reason}),
+            now,
+        );
+        Self::audit_apply(
+            &mut candidate,
+            &device.tenant_id,
+            actor,
+            Some(task_id),
+            Some(&migration.migration_id),
+            "cancel_task",
+            "cancel requested (not acknowledged, not exit-confirmed)",
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(json!({"cancel_state": "requested", "acknowledged": false, "exit_confirmed": false}))
+    }
+
+    pub fn open_control_session(
+        &mut self,
+        device: &DevicePrincipal,
+        body: OpenControlSessionBody,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        if body.device_label.is_empty() || body.device_label.len() > 128 {
+            return Err(ProtocolError::bad_request("device_label must be 1..=128 bytes"));
+        }
+        let session_id: evoremote_protocol::ControlSessionId = new_id("cs");
+        let mut candidate = self.state.clone();
+        candidate.control_sessions.push(ControlSessionRecord {
+            session_id: session_id.clone(),
+            tenant_id: device.tenant_id.clone(),
+            device_id: device.device_id.clone(),
+            subject: device.subject.clone(),
+            device_label: body.device_label,
+            opened_at_unix_ms: now,
+            closed_at_unix_ms: None,
+        });
+        Self::audit_apply(
+            &mut candidate,
+            &device.tenant_id,
+            device.subject.as_str(),
+            None,
+            None,
+            "control_session_open",
+            "device service-control session opened",
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(json!({"session_id": session_id, "opened": true}))
+    }
+
+    pub fn close_control_session(
+        &mut self,
+        device: &DevicePrincipal,
+        session_id: &evoremote_protocol::ControlSessionId,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = device.subject.as_str();
+        let Some(session_index) = self.state.control_sessions.iter().position(|session| {
+            session.session_id == *session_id && session.tenant_id == device.tenant_id
+        }) else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                None,
+                None,
+                "control_session_close",
+                ProtocolError::not_found("control_session_not_found", "control session not found"),
+                now,
+            );
+        };
+        let session = self.state.control_sessions[session_index].clone();
+        if session.closed_at_unix_ms.is_some() {
+            return Ok(json!({"closed": true, "canceled_tasks": [], "preserved_remote_tasks": [], "replayed": true}));
+        }
+        let mut candidate = self.state.clone();
+        candidate.control_sessions[session_index].closed_at_unix_ms = Some(now);
+        // Latest migration per task in this tenant.
+        let mut seen_tasks = std::collections::BTreeSet::new();
+        let mut latest_indices = Vec::new();
+        for (index, migration) in candidate.migrations.iter().enumerate().rev() {
+            if migration.tenant_id == device.tenant_id
+                && seen_tasks.insert(migration.task_id.clone())
+            {
+                latest_indices.push(index);
+            }
+        }
+        let mut canceled_tasks = Vec::new();
+        let mut preserved_remote_tasks = Vec::new();
+        for index in latest_indices {
+            let migration = candidate.migrations[index].clone();
+            let unhanded_local = !migration.phase.source_released()
+                && !migration.phase.is_terminal()
+                && migration.owner.kind == OwnerKind::LocalRunner;
+            if unhanded_local {
+                if let Some(record) = candidate.task_cancels.iter_mut().find(|record| {
+                    record.tenant_id == device.tenant_id
+                        && record.task_id == migration.task_id
+                }) {
+                    record.state = CancelState::Requested;
+                    record.updated_at_unix_ms = now;
+                } else {
+                    candidate.task_cancels.push(TaskCancelRecord {
+                        tenant_id: device.tenant_id.clone(),
+                        task_id: migration.task_id.clone(),
+                        state: CancelState::Requested,
+                        execution_epoch: Some(migration.owner.execution_epoch),
+                        attempt_id: Some(migration.owner.attempt_id.clone()),
+                        requested_at_unix_ms: now,
+                        updated_at_unix_ms: now,
+                    });
+                }
+                Self::push_event(
+                    &mut candidate,
+                    &device.tenant_id,
+                    &migration.task_id,
+                    &migration.execution_id,
+                    &migration.owner.attempt_id,
+                    migration.owner.execution_epoch,
+                    "cancel_requested",
+                    json!({"reason": "control_session_closed_local_task_55_default", "session_id": session_id}),
+                    now,
+                );
+                Self::audit_apply(
+                    &mut candidate,
+                    &device.tenant_id,
+                    actor,
+                    Some(&migration.task_id),
+                    Some(&migration.migration_id),
+                    "control_session_close_local_cancel",
+                    "local unhanded task cancel requested on control session exit (#55 default preserved)",
+                    now,
+                );
+                canceled_tasks.push(migration.task_id.clone());
+            } else if migration.phase.source_released()
+                && matches!(
+                    migration.phase,
+                    MigrationPhase::Committed | MigrationPhase::Resumed
+                )
+            {
+                Self::audit_apply(
+                    &mut candidate,
+                    &device.tenant_id,
+                    actor,
+                    Some(&migration.task_id),
+                    Some(&migration.migration_id),
+                    "control_session_close_remote_preserved",
+                    "desktop control session exit does not cancel remote execution",
+                    now,
+                );
+                preserved_remote_tasks.push(migration.task_id.clone());
+            }
+        }
+        Self::audit_apply(
+            &mut candidate,
+            &device.tenant_id,
+            actor,
+            None,
+            None,
+            "control_session_close",
+            "device service-control session closed",
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(json!({
+            "closed": true,
+            "canceled_tasks": canceled_tasks,
+            "preserved_remote_tasks": preserved_remote_tasks,
+            "replayed": false,
+        }))
+    }
+
+    pub fn create_approval(
+        &mut self,
+        runner: &RunnerPrincipal,
+        body: CreateApprovalBody,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = runner.runner_id.as_str();
+        let Some(index) =
+            Self::latest_task_index(&self.state, &runner.tenant_id, &body.task_id)
+        else {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                None,
+                "create_approval",
+                ProtocolError::not_found("task_not_found", "task not found"),
+                now,
+            );
+        };
+        let migration = self.state.migrations[index].clone();
+        if migration.owner.runner_id != runner.runner_id
+            || migration.owner.attempt_id != body.attempt_id
+            || migration.owner.execution_epoch != body.execution_epoch
+            || !matches!(
+                migration.phase,
+                MigrationPhase::Committed | MigrationPhase::Resumed
+            )
+        {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "create_approval",
+                ProtocolError::conflict("second_writer_denied", "runner is not the current owner"),
+                now,
+            );
+        }
+        if self.state.approvals.iter().any(|record| {
+            record.tenant_id == runner.tenant_id && record.approval_id == body.approval_id
+        }) {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "create_approval",
+                ProtocolError::conflict("approval_exists", "approval id already exists"),
+                now,
+            );
+        }
+        let mut candidate = self.state.clone();
+        candidate.approvals.push(ApprovalRecord {
+            tenant_id: runner.tenant_id.clone(),
+            approval_id: body.approval_id.clone(),
+            task_id: body.task_id.clone(),
+            attempt_id: body.attempt_id.clone(),
+            execution_epoch: body.execution_epoch,
+            grant_version: body.grant_version,
+            scope: body.scope,
+            description: body.description,
+            options: body.options,
+            expires_at_unix_ms: body.expires_at_unix_ms,
+            answered_option: None,
+            answered_at_unix_ms: None,
+        });
+        Self::push_event(
+            &mut candidate,
+            &runner.tenant_id,
+            &body.task_id,
+            &migration.execution_id,
+            &body.attempt_id,
+            body.execution_epoch,
+            "approval_requested",
+            json!({"approval_id": body.approval_id}),
+            now,
+        );
+        Self::audit_apply(
+            &mut candidate,
+            &runner.tenant_id,
+            actor,
+            Some(&body.task_id),
+            Some(&migration.migration_id),
+            "create_approval",
+            "approval requested",
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(json!({"approval_id": body.approval_id, "status": "pending"}))
+    }
+
+    pub fn answer_approval(
+        &mut self,
+        device: &DevicePrincipal,
+        task_id: &TaskId,
+        approval_id: &ApprovalId,
+        body: AnswerApprovalBody,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = device.subject.as_str();
+        let Some(approval_index) = self.state.approvals.iter().position(|record| {
+            record.tenant_id == device.tenant_id
+                && record.task_id == *task_id
+                && record.approval_id == *approval_id
+        }) else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(task_id),
+                None,
+                "answer_approval",
+                ProtocolError::not_found("approval_not_found", "approval not found"),
+                now,
+            );
+        };
+        let Some(migration_index) = Self::latest_task_index(&self.state, &device.tenant_id, task_id)
+        else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(task_id),
+                None,
+                "answer_approval",
+                ProtocolError::not_found("task_not_found", "task not found"),
+                now,
+            );
+        };
+        let approval = self.state.approvals[approval_index].clone();
+        let migration = self.state.migrations[migration_index].clone();
+        let reject_reason = if approval.answered_option.is_some() {
+            Some("already_answered")
+        } else if now > approval.expires_at_unix_ms {
+            Some("expired")
+        } else if body.execution_epoch != approval.execution_epoch
+            || body.execution_epoch != migration.owner.execution_epoch
+        {
+            Some("stale_epoch")
+        } else if body.attempt_id != approval.attempt_id
+            || body.attempt_id != migration.owner.attempt_id
+        {
+            Some("stale_attempt")
+        } else if body.grant_version != approval.grant_version {
+            Some("stale_grant_version")
+        } else if !approval.options.iter().any(|option| option.option_id == body.option_id) {
+            Some("unknown_option")
+        } else {
+            None
+        };
+        if let Some(reason) = reject_reason {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(task_id),
+                Some(&migration.migration_id),
+                "answer_approval",
+                ProtocolError::conflict_details(
+                    "approval_rejected",
+                    format!("approval answer rejected: {reason}"),
+                    json!({"reason": reason}),
+                ),
+                now,
+            );
+        }
+        let mut candidate = self.state.clone();
+        candidate.approvals[approval_index].answered_option = Some(body.option_id.clone());
+        candidate.approvals[approval_index].answered_at_unix_ms = Some(now);
+        Self::push_event(
+            &mut candidate,
+            &device.tenant_id,
+            task_id,
+            &migration.execution_id,
+            &migration.owner.attempt_id,
+            migration.owner.execution_epoch,
+            "approval_answered",
+            json!({"approval_id": approval_id, "option_id": body.option_id}),
+            now,
+        );
+        Self::audit_apply(
+            &mut candidate,
+            &device.tenant_id,
+            actor,
+            Some(task_id),
+            Some(&migration.migration_id),
+            "answer_approval",
+            "approval answered with current epoch/attempt/grant version",
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(json!({"approval_id": approval_id, "answered": true, "option_id": body.option_id}))
+    }
+
+    pub fn audit_events(&self, device: &DevicePrincipal) -> Vec<Value> {
+        self.state
+            .audits
+            .iter()
+            .filter(|record| record.tenant_id == device.tenant_id)
+            .map(|record| {
+                let outcome = match &record.outcome {
+                    AuditOutcome::Applied => "applied".to_owned(),
+                    AuditOutcome::Rejected(code) => format!("rejected:{code}"),
+                };
+                json!({
+                    "sequence": record.sequence,
+                    "tenant_id": record.tenant_id,
+                    "actor": record.actor,
+                    "task_id": record.task_id,
+                    "migration_id": record.migration_id,
+                    "operation": record.operation,
+                    "outcome": outcome,
+                    "detail": record.detail,
+                    "occurred_at_unix_ms": record.occurred_at_unix_ms,
+                })
+            })
+            .collect()
+    }
+
+    // -----------------------------------------------------------------------
+    // Runner control channel
+    // -----------------------------------------------------------------------
+
+    fn runner_control_index(
+        state: &AuthorityState,
+        tenant_id: &TenantId,
+        runner_id: &RunnerId,
+    ) -> Option<usize> {
+        state
+            .runner_controls
+            .iter()
+            .position(|record| record.tenant_id == *tenant_id && record.runner_id == *runner_id)
+    }
+
+    fn effective_frozen(control: &RunnerControlRecord, now: u64) -> (bool, Option<u64>) {
+        if control.requires_reconcile {
+            return (true, control.frozen_since_unix_ms);
+        }
+        match control.last_heartbeat_unix_ms {
+            Some(heartbeat) if now > heartbeat.saturating_add(FREEZE_LEASE_MS) => {
+                (true, Some(heartbeat.saturating_add(FREEZE_LEASE_MS)))
+            }
+            Some(_) => (false, None),
+            None => (false, None),
+        }
+    }
+
+    pub fn heartbeat(
+        &mut self,
+        runner: &RunnerPrincipal,
+        _body: RunnerHeartbeatBody,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let mut candidate = self.state.clone();
+        let Some(control_index) =
+            Self::runner_control_index(&candidate, &runner.tenant_id, &runner.runner_id)
+        else {
+            return Err(ProtocolError::conflict(
+                "runner_not_registered",
+                "runner control record not found",
+            ));
+        };
+        let control = &mut candidate.runner_controls[control_index];
+        let (was_frozen, frozen_since) = Self::effective_frozen(control, now);
+        if was_frozen {
+            control.requires_reconcile = true;
+            control.frozen_since_unix_ms = control.frozen_since_unix_ms.or(frozen_since);
+        }
+        control.last_heartbeat_unix_ms = Some(now);
+        control.incarnation = runner.incarnation.clone();
+        let frozen = control.requires_reconcile;
+        if was_frozen || !frozen {
+            // Persist last heartbeat/freeze latch; no audit entry per beat.
+            self.commit_state(candidate)?;
+        }
+        Ok(json!({
+            "runner_id": runner.runner_id,
+            "frozen": frozen,
+            "requires_reconcile": frozen,
+            "last_heartbeat_unix_ms": now,
+        }))
+    }
+
+    pub fn claim_start(
+        &mut self,
+        runner: &RunnerPrincipal,
+        body: StartClaimBody,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = runner.runner_id.as_str();
+        let Some(index) =
+            Self::index_by_migration(&self.state, &runner.tenant_id, &body.migration_id)
+        else {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                None,
+                Some(&body.migration_id),
+                "claim_start",
+                ProtocolError::not_found("migration_not_found", "migration not found"),
+                now,
+            );
+        };
+        let migration = self.state.migrations[index].clone();
+        if !matches!(
+            migration.phase,
+            MigrationPhase::Committed | MigrationPhase::Resumed
+        ) {
+            let error = if migration.phase == MigrationPhase::Aborted {
+                ProtocolError::conflict_details(
+                    "not_committable",
+                    "aborted migration has no start intent",
+                    json!({"phase": migration.phase}),
+                )
+            } else {
+                ProtocolError::conflict_details(
+                    "not_committed",
+                    "no start intent exists before commit",
+                    json!({"phase": migration.phase}),
+                )
+            };
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(&body.migration_id),
+                "claim_start",
+                error,
+                now,
+            );
+        }
+        if body.execution_epoch != migration.owner.execution_epoch
+            || Self::is_epoch_fenced(
+                &self.state,
+                &runner.tenant_id,
+                &migration.task_id,
+                &migration.execution_id,
+                body.execution_epoch,
+            )
+        {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(&body.migration_id),
+                "claim_start",
+                ProtocolError::conflict_details(
+                    "epoch_fenced",
+                    "old epoch start message replayed",
+                    json!({
+                        "epoch": body.execution_epoch,
+                        "current_epoch": migration.owner.execution_epoch,
+                    }),
+                ),
+                now,
+            );
+        }
+        let Some(intent) = migration.start_intent.clone() else {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(&body.migration_id),
+                "claim_start",
+                ProtocolError::conflict("start_intent_missing", "no start intent recorded"),
+                now,
+            );
+        };
+        if runner.runner_id != intent.runner_id
+            || body.attempt_id != intent.attempt_id
+            || body.platform_instance_id != intent.platform_instance_id
+            || intent.execution_epoch != body.execution_epoch
+        {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(&body.migration_id),
+                "claim_start",
+                ProtocolError::conflict_details(
+                    "second_writer_denied",
+                    "start claim does not match the bound attempt/platform instance",
+                    json!({
+                        "bound_attempt": intent.attempt_id,
+                        "bound_platform_instance_id": intent.platform_instance_id,
+                    }),
+                ),
+                now,
+            );
+        }
+        if intent.state == StartIntentState::Canceled {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(&body.migration_id),
+                "claim_start",
+                ProtocolError::conflict("second_writer_denied", "start intent was canceled"),
+                now,
+            );
+        }
+        if intent.state == StartIntentState::Issued {
+            let mut candidate = self.state.clone();
+            if let Some(stored) = candidate.migrations[index].start_intent.as_mut() {
+                stored.state = StartIntentState::ClaimedUnknown;
+                stored.claimed_at_unix_ms = Some(now);
+            }
+            Self::audit_apply(
+                &mut candidate,
+                &runner.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(&body.migration_id),
+                "claim_start",
+                "platform start claimed; confirmation still unknown until ack",
+                now,
+            );
+            self.commit_state(candidate)?;
+        }
+        Ok(json!({
+            "intent_id": intent.intent_id,
+            "migration_id": body.migration_id,
+            "attempt_id": intent.attempt_id,
+            "platform_instance_id": intent.platform_instance_id,
+            "execution_epoch": intent.execution_epoch,
+            "start_state": if intent.state == StartIntentState::Issued { "claimed_unknown" } else { intent.state.as_str() },
+            "replayed": intent.state != StartIntentState::Issued,
+        }))
+    }
+
+    pub fn ack_start(
+        &mut self,
+        runner: &RunnerPrincipal,
+        body: StartAckBody,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = runner.runner_id.as_str();
+        let Some(index) =
+            Self::index_by_migration(&self.state, &runner.tenant_id, &body.migration_id)
+        else {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                None,
+                Some(&body.migration_id),
+                "ack_start",
+                ProtocolError::not_found("migration_not_found", "migration not found"),
+                now,
+            );
+        };
+        let migration = self.state.migrations[index].clone();
+        if !matches!(
+            migration.phase,
+            MigrationPhase::Committed | MigrationPhase::Resumed
+        ) {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(&body.migration_id),
+                "ack_start",
+                ProtocolError::conflict_details(
+                    "not_committable",
+                    "migration is not in a startable state",
+                    json!({"phase": migration.phase}),
+                ),
+                now,
+            );
+        }
+        if body.execution_epoch != migration.owner.execution_epoch
+            || Self::is_epoch_fenced(
+                &self.state,
+                &runner.tenant_id,
+                &migration.task_id,
+                &migration.execution_id,
+                body.execution_epoch,
+            )
+        {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(&body.migration_id),
+                "ack_start",
+                ProtocolError::conflict_details(
+                    "epoch_fenced",
+                    "old epoch start confirmation replayed",
+                    json!({
+                        "epoch": body.execution_epoch,
+                        "current_epoch": migration.owner.execution_epoch,
+                    }),
+                ),
+                now,
+            );
+        }
+        let Some(intent) = migration.start_intent.clone() else {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(&body.migration_id),
+                "ack_start",
+                ProtocolError::conflict("start_intent_missing", "no start intent recorded"),
+                now,
+            );
+        };
+        if runner.runner_id != intent.runner_id
+            || body.intent_id != intent.intent_id
+            || body.attempt_id != intent.attempt_id
+            || body.platform_instance_id != intent.platform_instance_id
+        {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(&body.migration_id),
+                "ack_start",
+                ProtocolError::conflict_details(
+                    "second_writer_denied",
+                    "start confirmation does not match the bound attempt/platform instance",
+                    json!({"bound_attempt": intent.attempt_id}),
+                ),
+                now,
+            );
+        }
+        if !body.confirmed_resumed {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(&body.migration_id),
+                "ack_start",
+                ProtocolError::conflict("start_not_resumed", "agent resume was not confirmed"),
+                now,
+            );
+        }
+        if intent.state == StartIntentState::Issued {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(&body.migration_id),
+                "ack_start",
+                ProtocolError::conflict(
+                    "start_not_claimed",
+                    "start must be claimed before confirmation",
+                ),
+                now,
+            );
+        }
+        if intent.state == StartIntentState::Canceled {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(&body.migration_id),
+                "ack_start",
+                ProtocolError::conflict("second_writer_denied", "start intent was canceled"),
+                now,
+            );
+        }
+        if intent.state == StartIntentState::Confirmed {
+            return Ok(json!({
+                "intent_id": intent.intent_id,
+                "start_state": "confirmed",
+                "phase": migration.phase,
+                "replayed": true,
+            }));
+        }
+        let mut candidate = self.state.clone();
+        if let Some(stored) = candidate.migrations[index].start_intent.as_mut() {
+            stored.state = StartIntentState::Confirmed;
+            stored.confirmed_at_unix_ms = Some(now);
+        }
+        if candidate.migrations[index].phase == MigrationPhase::Committed {
+            Self::apply_phase(
+                &mut candidate,
+                index,
+                MigrationPhase::Resumed,
+                &runner.tenant_id,
+                actor,
+                "ack_start",
+                "target runner confirmed platform instance and agent resume",
+                now,
+            )?;
+        }
+        Self::audit_apply(
+            &mut candidate,
+            &runner.tenant_id,
+            actor,
+            Some(&migration.task_id),
+            Some(&body.migration_id),
+            "ack_start",
+            "start confirmation recorded (agent resumed)",
+            now,
+        );
+        Self::push_event(
+            &mut candidate,
+            &runner.tenant_id,
+            &migration.task_id,
+            &migration.execution_id,
+            &intent.attempt_id,
+            intent.execution_epoch,
+            "execution_resumed",
+            json!({"migration_id": body.migration_id, "intent_id": intent.intent_id}),
+            now,
+        );
+        let phase = candidate.migrations[index].phase;
+        self.commit_state(candidate)?;
+        Ok(json!({
+            "intent_id": intent.intent_id,
+            "start_state": "confirmed",
+            "phase": phase,
+            "replayed": false,
+        }))
+    }
+
+    pub fn dispatch(
+        &mut self,
+        runner: &RunnerPrincipal,
+        body: DispatchBody,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = runner.runner_id.as_str();
+        let Some(index) =
+            Self::latest_task_index(&self.state, &runner.tenant_id, &body.task_id)
+        else {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                None,
+                "dispatch",
+                ProtocolError::not_found("task_not_found", "task not found"),
+                now,
+            );
+        };
+        let migration = self.state.migrations[index].clone();
+        if !matches!(
+            migration.phase,
+            MigrationPhase::Committed | MigrationPhase::Resumed
+        ) {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "dispatch",
+                ProtocolError::conflict_details(
+                    "not_committed",
+                    "target has no task write authority before commit",
+                    json!({"phase": migration.phase}),
+                ),
+                now,
+            );
+        }
+        if body.execution_epoch != migration.owner.execution_epoch
+            || Self::is_epoch_fenced(
+                &self.state,
+                &runner.tenant_id,
+                &migration.task_id,
+                &migration.execution_id,
+                body.execution_epoch,
+            )
+        {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "dispatch",
+                ProtocolError::conflict_details(
+                    "epoch_fenced",
+                    "old epoch write request rejected by persistent fence",
+                    json!({
+                        "epoch": body.execution_epoch,
+                        "current_epoch": migration.owner.execution_epoch,
+                    }),
+                ),
+                now,
+            );
+        }
+        if runner.runner_id != migration.owner.runner_id
+            || body.attempt_id != migration.owner.attempt_id
+            || body.platform_instance_id != migration.platform_instance_id
+        {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "dispatch",
+                ProtocolError::conflict_details(
+                    "second_writer_denied",
+                    "dispatch does not match the single recognized execution instance",
+                    json!({"owner_attempt": migration.owner.attempt_id}),
+                ),
+                now,
+            );
+        }
+        if let Some(existing) = self.state.dispatches.iter().find(|record| {
+            record.tenant_id == runner.tenant_id
+                && record.runner_id == runner.runner_id
+                && record.operation_id == body.operation_id
+        }) {
+            if existing.task_id == body.task_id
+                && existing.attempt_id == body.attempt_id
+                && existing.execution_epoch == body.execution_epoch
+                && existing.class == body.class
+            {
+                return Ok(json!({
+                    "operation_id": body.operation_id,
+                    "accepted": true,
+                    "disposition": "accepted_in_flight",
+                    "replayed": true,
+                }));
+            }
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "dispatch",
+                ProtocolError::conflict(
+                    "idempotency_conflict",
+                    "operation_id conflicts with a different dispatch",
+                ),
+                now,
+            );
+        }
+        if let Some(intent) = &migration.start_intent {
+            if intent.state != StartIntentState::Confirmed {
+                return self.reject_audited(
+                    &runner.tenant_id,
+                    actor,
+                    Some(&body.task_id),
+                    Some(&migration.migration_id),
+                    "dispatch",
+                    ProtocolError::frozen(
+                        "start_unknown_frozen",
+                        "start confirmation is unknown; new side effects frozen and no new writer created",
+                        json!({"start_state": intent.state.as_str()}),
+                    ),
+                    now,
+                );
+            }
+        } else {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "dispatch",
+                ProtocolError::frozen(
+                    "start_unknown_frozen",
+                    "no confirmed start intent",
+                    json!({}),
+                ),
+                now,
+            );
+        }
+        let Some(control_index) =
+            Self::runner_control_index(&self.state, &runner.tenant_id, &runner.runner_id)
+        else {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "dispatch",
+                ProtocolError::frozen(
+                    "runner_frozen",
+                    "runner control record missing; frozen fail-closed",
+                    json!({}),
+                ),
+                now,
+            );
+        };
+        let control = self.state.runner_controls[control_index].clone();
+        let (frozen, frozen_since) = Self::effective_frozen(&control, now);
+        if frozen {
+            // Latch the freeze durably with the rejection audit.
+            let mut candidate = self.state.clone();
+            let latch = &mut candidate.runner_controls[control_index];
+            latch.requires_reconcile = true;
+            latch.frozen_since_unix_ms = latch.frozen_since_unix_ms.or(frozen_since);
+            let error = ProtocolError::frozen(
+                "runner_frozen",
+                "controller lost runner control channel; new side-effect dispatch frozen",
+                json!({
+                    "frozen_since_unix_ms": latch.frozen_since_unix_ms,
+                    "lease_ms": FREEZE_LEASE_MS,
+                }),
+            );
+            Self::audit_push(
+                &mut candidate,
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "dispatch",
+                AuditOutcome::Rejected(error.code.clone()),
+                error.message.clone(),
+                now,
+            );
+            self.commit_state(candidate)?;
+            return Err(error);
+        }
+        let mut candidate = self.state.clone();
+        candidate.dispatches.push(DispatchRecord {
+            tenant_id: runner.tenant_id.clone(),
+            runner_id: runner.runner_id.clone(),
+            task_id: body.task_id.clone(),
+            attempt_id: body.attempt_id.clone(),
+            execution_epoch: body.execution_epoch,
+            operation_id: body.operation_id.clone(),
+            class: body.class,
+            accepted_at_unix_ms: now,
+            disposition: DispatchDisposition::AcceptedInFlight,
+        });
+        Self::audit_apply(
+            &mut candidate,
+            &runner.tenant_id,
+            actor,
+            Some(&body.task_id),
+            Some(&migration.migration_id),
+            "dispatch",
+            format!("side-effect dispatch accepted: {:?}/{}", body.class, body.operation_id),
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(json!({
+            "operation_id": body.operation_id,
+            "accepted": true,
+            "disposition": "accepted_in_flight",
+            "replayed": false,
+        }))
+    }
+
+    pub fn report_event(
+        &mut self,
+        runner: &RunnerPrincipal,
+        body: RunnerEventBody,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = runner.runner_id.as_str();
+        let Some(index) = Self::latest_task_exec_index(
+            &self.state,
+            &runner.tenant_id,
+            &body.task_id,
+            &body.execution_id,
+        ) else {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                None,
+                "report_event",
+                ProtocolError::not_found("task_not_found", "task not found"),
+                now,
+            );
+        };
+        let migration = self.state.migrations[index].clone();
+        if body.execution_epoch != migration.owner.execution_epoch
+            || Self::is_epoch_fenced(
+                &self.state,
+                &runner.tenant_id,
+                &migration.task_id,
+                &migration.execution_id,
+                body.execution_epoch,
+            )
+        {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "report_event",
+                ProtocolError::conflict_details(
+                    "epoch_fenced",
+                    "old epoch write/event request rejected by persistent fence",
+                    json!({
+                        "epoch": body.execution_epoch,
+                        "current_epoch": migration.owner.execution_epoch,
+                    }),
+                ),
+                now,
+            );
+        }
+        if runner.runner_id != migration.owner.runner_id
+            || body.attempt_id != migration.owner.attempt_id
+        {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "report_event",
+                ProtocolError::conflict_details(
+                    "second_writer_denied",
+                    "event reported by a non-owned attempt",
+                    json!({"owner_attempt": migration.owner.attempt_id}),
+                ),
+                now,
+            );
+        }
+        if !matches!(
+            migration.phase,
+            MigrationPhase::Committed | MigrationPhase::Resumed
+        ) {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "report_event",
+                ProtocolError::conflict_details(
+                    "not_committed",
+                    "migration is not accepting remote events",
+                    json!({"phase": migration.phase}),
+                ),
+                now,
+            );
+        }
+        if body.event_type.is_empty() || body.event_type.len() > 128 {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "report_event",
+                ProtocolError::bad_request("event_type must be 1..=128 bytes"),
+                now,
+            );
+        }
+        if serde_json::to_vec(&body.payload).map_or(true, |bytes| bytes.len() > MAX_EVENT_BYTES) {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "report_event",
+                ProtocolError::new(
+                    "event_too_large",
+                    413,
+                    format!("event payload exceeds {MAX_EVENT_BYTES} bytes"),
+                    false,
+                    json!({}),
+                ),
+                now,
+            );
+        }
+        let mut candidate = self.state.clone();
+        let sequence = Self::push_event(
+            &mut candidate,
+            &runner.tenant_id,
+            &body.task_id,
+            &body.execution_id,
+            &body.attempt_id,
+            body.execution_epoch,
+            &body.event_type,
+            body.payload,
+            now,
+        );
+        Self::audit_apply(
+            &mut candidate,
+            &runner.tenant_id,
+            actor,
+            Some(&body.task_id),
+            Some(&migration.migration_id),
+            "report_event",
+            format!("remote event accepted: {}", body.event_type),
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(json!({
+            "sequence": sequence,
+            "stream_epoch": stream_epoch_for(&body.task_id),
+            "accepted": true,
+        }))
+    }
+
+    pub fn report_cancel_status(
+        &mut self,
+        runner: &RunnerPrincipal,
+        body: CancelStatusBody,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = runner.runner_id.as_str();
+        let Some(index) =
+            Self::latest_task_index(&self.state, &runner.tenant_id, &body.task_id)
+        else {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                None,
+                "report_cancel_status",
+                ProtocolError::not_found("task_not_found", "task not found"),
+                now,
+            );
+        };
+        let migration = self.state.migrations[index].clone();
+        if body.execution_epoch != migration.owner.execution_epoch
+            || Self::is_epoch_fenced(
+                &self.state,
+                &runner.tenant_id,
+                &migration.task_id,
+                &migration.execution_id,
+                body.execution_epoch,
+            )
+        {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "report_cancel_status",
+                ProtocolError::conflict_details(
+                    "epoch_fenced",
+                    "old epoch cancel status rejected",
+                    json!({"epoch": body.execution_epoch}),
+                ),
+                now,
+            );
+        }
+        if runner.runner_id != migration.owner.runner_id
+            || body.attempt_id != migration.owner.attempt_id
+        {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "report_cancel_status",
+                ProtocolError::conflict("second_writer_denied", "not the current attempt"),
+                now,
+            );
+        }
+        let Some(record_index) = self.state.task_cancels.iter().position(|record| {
+            record.tenant_id == runner.tenant_id && record.task_id == body.task_id
+        }) else {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "report_cancel_status",
+                ProtocolError::conflict("cancel_not_requested", "no cancel request is pending"),
+                now,
+            );
+        };
+        let new_state = match body.status {
+            CancelStatusReport::Acknowledged => CancelState::Acknowledged,
+            CancelStatusReport::ExitConfirmed => CancelState::ExitConfirmed,
+            CancelStatusReport::ExitUnconfirmed => CancelState::ExitUnconfirmed,
+        };
+        let current = self.state.task_cancels[record_index].state;
+        let allowed = match (current, new_state) {
+            (CancelState::Requested, CancelState::Acknowledged)
+            | (CancelState::Requested, CancelState::ExitUnconfirmed)
+            | (CancelState::Acknowledged, CancelState::ExitConfirmed)
+            | (CancelState::Acknowledged, CancelState::ExitUnconfirmed) => true,
+            (CancelState::ExitConfirmed, _) | (CancelState::ExitUnconfirmed, _) => false,
+            (a, b) if a == b => true,
+            _ => false,
+        };
+        if !allowed {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "report_cancel_status",
+                ProtocolError::conflict_details(
+                    "cancel_status_invalid",
+                    "cancel status transition rejected",
+                    json!({"from": current.as_str(), "to": new_state.as_str()}),
+                ),
+                now,
+            );
+        }
+        let mut candidate = self.state.clone();
+        candidate.task_cancels[record_index].state = new_state;
+        candidate.task_cancels[record_index].updated_at_unix_ms = now;
+        Self::push_event(
+            &mut candidate,
+            &runner.tenant_id,
+            &body.task_id,
+            &migration.execution_id,
+            &body.attempt_id,
+            body.execution_epoch,
+            "cancel_status",
+            json!({"status": new_state.as_str()}),
+            now,
+        );
+        Self::audit_apply(
+            &mut candidate,
+            &runner.tenant_id,
+            actor,
+            Some(&body.task_id),
+            Some(&migration.migration_id),
+            "report_cancel_status",
+            format!("cancel status -> {}", new_state.as_str()),
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(json!({"cancel_state": new_state.as_str()}))
+    }
+
+    pub fn reconcile(
+        &mut self,
+        runner: &RunnerPrincipal,
+        body: ReconcileBody,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = runner.runner_id.as_str();
+        let Some(index) =
+            Self::latest_task_index(&self.state, &runner.tenant_id, &body.task_id)
+        else {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                None,
+                "reconcile",
+                ProtocolError::not_found("task_not_found", "task not found"),
+                now,
+            );
+        };
+        let migration = self.state.migrations[index].clone();
+        if body.execution_epoch != migration.owner.execution_epoch
+            || Self::is_epoch_fenced(
+                &self.state,
+                &runner.tenant_id,
+                &migration.task_id,
+                &migration.execution_id,
+                body.execution_epoch,
+            )
+        {
+            // Keep freeze latched; wrong epoch never reconciles.
+            if let Some(control_index) =
+                Self::runner_control_index(&self.state, &runner.tenant_id, &runner.runner_id)
+            {
+                let mut candidate = self.state.clone();
+                candidate.runner_controls[control_index].requires_reconcile = true;
+                candidate.runner_controls[control_index].frozen_since_unix_ms =
+                    candidate.runner_controls[control_index]
+                        .frozen_since_unix_ms
+                        .or(Some(now));
+                candidate.audits.push(AuditRecord {
+                    sequence: candidate.next_audit_sequence,
+                    tenant_id: runner.tenant_id.clone(),
+                    actor: actor.to_owned(),
+                    task_id: Some(body.task_id.clone()),
+                    migration_id: Some(migration.migration_id.clone()),
+                    operation: "reconcile".into(),
+                    outcome: AuditOutcome::Rejected("epoch_fenced".into()),
+                    detail: "wrong epoch reconcile leaves runner frozen".into(),
+                    occurred_at_unix_ms: now,
+                });
+                candidate.next_audit_sequence += 1;
+                self.commit_state(candidate)?;
+            }
+            return Err(ProtocolError::conflict_details(
+                "epoch_fenced",
+                "reconcile rejected: wrong epoch; runner stays frozen",
+                json!({"epoch": body.execution_epoch, "current_epoch": migration.owner.execution_epoch}),
+            ));
+        }
+        if runner.runner_id != migration.owner.runner_id
+            || body.attempt_id != migration.owner.attempt_id
+            || body.platform_instance_id != migration.platform_instance_id
+        {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "reconcile",
+                ProtocolError::conflict(
+                    "second_writer_denied",
+                    "reconcile does not match the single recognized execution instance",
+                ),
+                now,
+            );
+        }
+        if migration.phase != MigrationPhase::Resumed
+            || migration
+                .start_intent
+                .as_ref()
+                .is_none_or(|intent| intent.state != StartIntentState::Confirmed)
+        {
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "reconcile",
+                ProtocolError::frozen(
+                    "start_unknown_frozen",
+                    "authoritative start is not confirmed; freeze stays until start reconciliation",
+                    json!({"phase": migration.phase}),
+                ),
+                now,
+            );
+        }
+        let Some(control_index) =
+            Self::runner_control_index(&self.state, &runner.tenant_id, &runner.runner_id)
+        else {
+            return Err(ProtocolError::frozen(
+                "runner_frozen",
+                "runner control record missing",
+                json!({}),
+            ));
+        };
+        let mut candidate = self.state.clone();
+        let control = &mut candidate.runner_controls[control_index];
+        let was_frozen = control.requires_reconcile
+            || Self::effective_frozen(control, now).0;
+        control.requires_reconcile = false;
+        control.frozen_since_unix_ms = None;
+        control.last_heartbeat_unix_ms = Some(now);
+        control.incarnation = runner.incarnation.clone();
+        Self::audit_apply(
+            &mut candidate,
+            &runner.tenant_id,
+            actor,
+            Some(&body.task_id),
+            Some(&migration.migration_id),
+            "reconcile",
+            "runner reconciled against authoritative state; freeze cleared",
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(json!({
+            "reconciled": true,
+            "frozen": false,
+            "was_frozen": was_frozen,
+            "authoritative_epoch": migration.owner.execution_epoch,
+            "attempt_id": migration.owner.attempt_id,
+        }))
+    }
+
+    pub fn freeze_report(
+        &self,
+        runner: &RunnerPrincipal,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        let Some(control_index) =
+            Self::runner_control_index(&self.state, &runner.tenant_id, &runner.runner_id)
+        else {
+            return Err(ProtocolError::not_found("runner_not_registered", "runner not registered"));
+        };
+        let control = &self.state.runner_controls[control_index];
+        let (frozen, derived_since) = Self::effective_frozen(control, now);
+        let frozen_since = control.frozen_since_unix_ms.or(derived_since);
+        let in_flight: Vec<Value> = self
+            .state
+            .dispatches
+            .iter()
+            .filter(|record| {
+                record.tenant_id == runner.tenant_id && record.runner_id == runner.runner_id
+            })
+            .map(|record| {
+                let (disposition_class, effect_status) = match record.class {
+                    SideEffectClass::TerminalCommand => (
+                        "await_exit_status_or_unknown_effect_review",
+                        if frozen {
+                            "unknown_requires_review"
+                        } else {
+                            "accepted_in_flight"
+                        },
+                    ),
+                    SideEffectClass::BackgroundProcess => (
+                        "terminate_tree_evidence_or_unknown_effect_review",
+                        if frozen {
+                            "unknown_requires_review"
+                        } else {
+                            "accepted_in_flight"
+                        },
+                    ),
+                    SideEffectClass::FileOrNetwork => (
+                        "irreversible_keep_review",
+                        if frozen {
+                            "unknown_requires_review"
+                        } else {
+                            "accepted_in_flight"
+                        },
+                    ),
+                };
+                json!({
+                    "operation_id": record.operation_id,
+                    "task_id": record.task_id,
+                    "attempt_id": record.attempt_id,
+                    "execution_epoch": record.execution_epoch,
+                    "class": record.class,
+                    "accepted_at_unix_ms": record.accepted_at_unix_ms,
+                    "disposition": disposition_class,
+                    "effect_status": effect_status,
+                    "stop_evidence": Value::Null,
+                })
+            })
+            .collect();
+        let cancel_checks: Vec<Value> = self
+            .state
+            .task_cancels
+            .iter()
+            .filter(|record| record.tenant_id == runner.tenant_id)
+            .map(|record| {
+                json!({
+                    "task_id": record.task_id,
+                    "state": record.state.as_str(),
+                    "acknowledged": matches!(record.state, CancelState::Acknowledged | CancelState::ExitConfirmed),
+                    "exit_confirmed": record.state == CancelState::ExitConfirmed,
+                    "exit_unconfirmed": matches!(record.state, CancelState::Requested | CancelState::ExitUnconfirmed),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "runner_id": runner.runner_id,
+            "incarnation": self.state.incarnation,
+            "frozen": frozen,
+            "new_dispatch_frozen": frozen,
+            "frozen_since_unix_ms": frozen_since,
+            "lease_ms": FREEZE_LEASE_MS,
+            "in_flight": in_flight,
+            "cancel_checks": cancel_checks,
+            "zero_increment_claim": false,
+            "claim": "new_dispatch_frozen_in_flight_effects_under_review",
+            "stop_evidence_available": false,
+            "requires_reconcile": frozen,
+        }))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FreezeReportSummary {
+    pub frozen: bool,
+    pub zero_increment_claim: bool,
+}
+
+fn open_error(error: crate::ControllerError) -> ProtocolError {
+    match error {
+        crate::ControllerError::Conflict { existing } => ProtocolError::new(
+            "owner_conflict",
+            409,
+            format!("data directory already owned by pid {}", existing.pid),
+            false,
+            json!({"pid": existing.pid, "owner_id": existing.owner_id}),
+        ),
+        crate::ControllerError::OwnerLockUnreadable => ProtocolError::new(
+            "owner_lock_unreadable",
+            409,
+            "owner lock unreadable",
+            false,
+            json!({}),
+        ),
+        other => ProtocolError::persistence_failed(other.to_string()),
+    }
+}
+
+fn validate_state(state: &AuthorityState) -> Result<(), ProtocolError> {
+    let corrupt = |reason: &str| {
+        Err(ProtocolError::new(
+            "corrupt_state",
+            500,
+            format!("authority state corrupt: {reason}"),
+            true,
+            json!({}),
+        ))
+    };
+    if state.schema_version != AUTHORITY_SCHEMA_VERSION
+        || state.next_audit_sequence == 0
+        || state.next_event_sequence == 0
+        || state.incarnation.is_empty()
+    {
+        return corrupt("unsupported schema or sequence");
+    }
+    if state.audits.iter().any(|audit| audit.sequence >= state.next_audit_sequence) {
+        return corrupt("audit sequence ahead");
+    }
+    if state
+        .audits
+        .windows(2)
+        .any(|pair| pair[0].sequence >= pair[1].sequence)
+    {
+        return corrupt("audit sequence not strictly increasing");
+    }
+    if state
+        .events
+        .iter()
+        .any(|event| event.sequence >= state.next_event_sequence)
+    {
+        return corrupt("event sequence ahead");
+    }
+    if state
+        .events
+        .windows(2)
+        .any(|pair| pair[0].sequence >= pair[1].sequence)
+    {
+        return corrupt("event sequence not strictly increasing");
+    }
+    for (index, migration) in state.migrations.iter().enumerate() {
+        if state.migrations[..index].iter().any(|other| {
+            other.tenant_id == migration.tenant_id && other.migration_id == migration.migration_id
+        }) {
+            return corrupt("duplicate tenant-scoped migration id");
+        }
+        if migration.state_version == 0 {
+            return corrupt("migration state_version must start at 1");
+        }
+        if migration.phase.is_escalation() != migration.review_origin.is_some() {
+            return corrupt("phase and review_origin inconsistent");
+        }
+    }
+    for (index, record) in state.idempotency.iter().enumerate() {
+        if state.idempotency[..index]
+            .iter()
+            .any(|other| other.tenant_id == record.tenant_id && other.key == record.key)
+        {
+            return corrupt("duplicate tenant-scoped idempotency key");
+        }
+    }
+    Ok(())
+}
+
+fn persist_state(
+    path: &Path,
+    owner: &crate::OwnerGuard,
+    state: &AuthorityState,
+) -> Result<(), ProtocolError> {
+    let parent = crate::data_dir(path);
+    crate::create_private_dir(&owner.scratch_dir)
+        .map_err(|error| ProtocolError::persistence_failed(error.to_string()))?;
+    let file_name = path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("state"));
+    let mut tmp_name = file_name.to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = owner.scratch_dir.join(tmp_name);
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|error| ProtocolError::persistence_failed(error.to_string()))?;
+    {
+        use std::io::Write;
+        let mut file = crate::private_file_options()
+            .create(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|error| ProtocolError::persistence_failed(error.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|error| ProtocolError::persistence_failed(error.to_string()))?;
+        }
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|error| ProtocolError::persistence_failed(error.to_string()))?;
+    }
+    if !owner.still_owns_path() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ProtocolError::persistence_failed("owner lock replaced"));
+    }
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(ProtocolError::persistence_failed(error.to_string()));
+    }
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+// Keep the unused imports referenced in schema positions above tidy for tests.
+#[allow(dead_code)]
+fn _type_anchors(
+    _: Option<CaptureId>,
+    _: Option<EventId>,
+    _: Option<ToolClass>,
+    _: Option<UploadId>,
+    _: Option<serde_json::Map<String, Value>>,
+    _: Option<BTreeMap<String, Value>>,
+) {
+    let _ = registry::views();
+}
