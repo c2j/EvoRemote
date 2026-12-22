@@ -7,7 +7,8 @@
 - 测试基线（本轮变更前，docs/16）：`cargo test --workspace` **128 passed / 0 failed / 1 ignored**。
 - 初轮容器（Linux bookworm）全量：`cargo test --workspace` **135 passed / 0 failed / 1 ignored**（+7 新增单元测试）。
 - 19-r1 复核修复后容器全量：`cargo test --workspace` **139 passed / 0 failed / 1 ignored**（累计 +11 新增单元测试：reverse 8 + handback 3；既有测试无删改弱化）。
-- 本机 macOS 宿主全量：`cargo test --workspace` 命中已知既有 Controller `daemon.rs` macOS `O_NONBLOCK` 缺陷（见 §6.2），未以重跑掩盖，未改 `daemon.rs`；验收全绿证据以容器 Linux 为准。
+- macOS daemon `O_NONBLOCK` 修复轮容器全量：`cargo test --workspace` **140 passed / 0 failed / 1 ignored**（既有 139 全通过 + 新增 1 项 macOS 回归探针；既有测试无删改弱化）。
+- 本机 macOS 宿主全量（修复 `daemon.rs` 后）：`cargo test --workspace` 连续 4 轮均退出码 0、**140 passed / 0 failed / 1 ignored**（含三个受影响测试与新增探针）；修复前同机复现 400 `bad_request` `"read failed: Resource temporarily unavailable (os error 35)"`（§6.2/§10）。
 
 ## 1. 代码交付与职责
 
@@ -18,8 +19,10 @@
 | `crates/evoremote-controller/src/lib.rs` | +2 行 | 导出 `pub mod reverse;` 与 `pub mod handback;`。 |
 | `crates/evoremote-controller/src/session_portability.rs` | 2 行可见性 | 既有 Unix/非 Unix 两个 `write_contained` 定义由私有改为 `pub(crate)`，供 `reverse.rs` 复用；实现与行为未改（仍为 `openat`/`fstatat`/`renameat` 的 symlink-safe 受限写入）。 |
 | `crates/evoremote-runner/tests/e2e.rs` | 扩展现有单测（初轮 +305/-1 行；复核轮 +14/-2 行） | 既有 `container_e2e_controller_handoff_runner_resume_execute_reverse_bundle` 扩展为正向+回迁完整闭环：远端产物 → 本地校验/冲突提示/干净恢复/hash 一致 → 跨 handback 的过期 baseline 拒绝 → 本地执行权恢复 → 旧远端全部写/凭据重放拒绝 → Controller 重启后持久 fence 仍生效。 |
+| `crates/evoremote-controller/src/daemon.rs` | +5 行（macOS daemon 修复轮） | accept 后对已连接 stream 执行 `set_nonblocking(false)` 清除 BSD/macOS 从 listener 继承的 `O_NONBLOCK`，失败则丢弃连接；§10。 |
+| `crates/evoremote-controller/tests/e2_controller.rs` | +46 行（macOS daemon 修复轮） | 新增回归探针 `daemon_accepts_delayed_requests_without_inheriting_nonblocking`；§10。 |
 
-未新增/修改任何 protocol wire 类型、Controller `execution.rs`、`daemon.rs` 或 EvoBuddy 文件；未改动 `.qoder/`、`.workmux*` 等本地配置。
+未新增/修改任何 protocol wire 类型、Controller `execution.rs` 或 EvoBuddy 文件；macOS daemon 修复轮仅修改 `daemon.rs` 的 accept 后阻塞化与 `e2_controller.rs` 探针（§10）；未改动 `.qoder/`、`.workmux*` 等本地配置。
 
 ## 2. 反向包消费与本地恢复（Deliverable 1 / 4）
 
@@ -113,21 +116,23 @@ docker run --rm -v "$PWD":/work:ro -w /work \
   evoremote-rust:bookworm cargo test --workspace
 ```
 
-结果：退出码 0；复核轮 **139 passed / 0 failed / 1 ignored**（初轮 135 passed / 0 failed / 1 ignored）：
+结果：退出码 0；复核轮 **139 passed / 0 failed / 1 ignored**，macOS daemon 修复轮 **140 passed / 0 failed / 1 ignored**（初轮 135 passed / 0 failed / 1 ignored）：
 
 | 套件 | 结果 |
 |---|---|
 | `evoremote-controller` lib | 66 passed / 1 ignored（原 55 + reverse 8 + handback 3；复核轮新增 4 项；既有 ignored 保留） |
-| `evoremote-controller` `tests/e2_controller.rs` | 23 passed |
+| `evoremote-controller` `tests/e2_controller.rs` | 24 passed（既有 23 + macOS `O_NONBLOCK` 回归探针 1） |
 | `evoremote-protocol` lib | 10 passed |
 | `evoremote-runner` 集成测试 | 38 passed（e2e 1、epoch_fence 1、freeze_reconcile 2、lifecycle 6、runtime_and_lock 6、runtime_faults 5、security_and_bounds 7、stop_boundary 4、terminal_tree 3、unknown_effect 3） |
 | doc-tests | 2 passed |
 
-相对基线 128 passed/1 ignored 累计增加 11 个测试（初轮 7 + 复核轮 4）；既有测试未删除、未弱化。
+相对基线 128 passed/1 ignored 累计增加 12 个测试（初轮 7 + 复核轮 4 + macOS daemon 探针 1）；既有测试未删除、未弱化。
 
 ### 6.2 宿主（macOS）事实
 
-宿主（macOS）已知既有缺陷：初轮宿主 `cargo test --workspace` 退出码 101，controller lib 当时 62 passed/1 ignored 通过，`tests/e2_controller.rs` 22 passed / 1 failed，失败项为既有 `failure_semantic_commit_reply_lost_resolves_by_authoritative_get_and_keeps_fence`，响应 `400 bad_request` `"read failed: Resource temporarily unavailable (os error 35)"`。根因与 docs/16 §6.2 已定位的既有 Controller `daemon.rs` macOS `O_NONBLOCK` accept 继承缺陷一致（`daemon.rs` 在 listener `set_nonblocking(true)` 后未清除 accepted stream 的非阻塞标志；Linux accept 不继承，故容器全绿）。复核轮未重跑宿主全量，仅以容器 Linux 全量作为验收基据；宿主 controller lib 的 reverse/handback 定向单元测试通过。本分支 diff 未改 `daemon.rs` 或 `e2_controller.rs`；按项目边界不混入无关修复，原样保留并报告。未以重复运行掩盖该失败，不声称 macOS 全量全绿。
+**修复前（macOS）复现与现场**：`cargo test -p evoremote-controller --test e2_controller` 第 1 轮失败 `failure_semantic_commit_abort_race_single_winner_and_audited_loser`，断言输出响应 `400` `body={"code":"bad_request","message":"read body failed: Resource temporarily unavailable (os error 35)",...}`（`EAGAIN` 35，非新逻辑竞态）；新增延迟请求探针在未修复 daemon 上同样得到 `HTTP/1.1 400 Bad Request` 与 `"read failed: Resource temporarily unavailable (os error 35)"`，证明是既有 `daemon.rs` accept 继承 `O_NONBLOCK` 经新测试 HTTP 路径暴露。根因：listener `set_nonblocking(true)` 后 macOS/BSD 上 accept 的 socket 继承 `O_NONBLOCK`，`handle_connection`/`read_request` 未清除，客户端字节未到时的阻塞式 `read` 返回 `EAGAIN` 并被映射成 400；Linux accept 不继承，故容器稳定全绿。
+
+**修复与验证**：`daemon.rs` 在 accept 后调用 `stream.set_nonblocking(false)`（失败则 `continue` 丢弃连接）；新增回归探针 `daemon_accepts_delayed_requests_without_inheriting_nonblocking` 修复前红、修复后绿（§10）。修复后本机 `cargo test --workspace` 连续 4 轮均退出码 0、**140 passed / 0 failed / 1 ignored**，三个受影响测试（`approvals_reject_stale_expired_and_unknown_answers_and_are_audited`、`acceptance_5_controller_restart_rejects_old_credentials_and_prevents_second_writer`、`four_failure_semantics_produce_unique_deterministic_protocol_results`）每轮均通过；容器 Linux 全量同为 140/0/1。
 
 ### 6.3 Mars 阻塞标注与等价范围（保留）
 
@@ -137,7 +142,8 @@ docker run --rm -v "$PWD":/work:ro -w /work \
 |---|---|---|---|
 | 反向包远端→本地恢复、hash 校验、冲突不覆盖与提示 | 单元测试 8 项 + 容器端到端 e2e 通过 | 同一 Rust 源码；本地文件系统/原子写入语义 | 真实笔记本 UI/工作区集成未做；Mars 跨主机传输未验证 |
 | 执行权回迁（source-release fence → commit → 本地 ownership → 旧远端拒绝） | 单元测试 3 项 + E2 既有 23 项 + 容器 e2e（真实 daemon HTTP）通过 | 同一 E2 权威事务/持久化逻辑与测试语义 | Mars 跨机权威存储/真实网络未验证 |
-| baseline 持久化失败注入 / scope 绑定 / 父目录 fsync 错误传播 | 单元回归 4 项 + e2e 过期 baseline 拒绝 + M4/M5 变异红 + 全量 139/0/1 | 同一持久化与校验路径 | 未做真实断电/文件系统故障注入（仅确定性注入点与变异） |
+| baseline 持久化失败注入 / scope 绑定 / 父目录 fsync 错误传播 | 单元回归 4 项 + e2e 过期 baseline 拒绝 + M4/M5 变异红 + 全量 140/0/1 | 同一持久化与校验路径 | 未做真实断电/文件系统故障注入（仅确定性注入点与变异） |
+| macOS daemon accepted stream 非阻塞继承修复（issue #18） | 宿主延迟请求探针红→绿 + 宿主全量 4 轮 0 失败 + 容器 140/0/1 | 同一 daemon HTTP accept/read 路径；macOS 实际继承态复现 | Linux accept 不继承 `O_NONBLOCK`，容器不触发该缺陷；探针在 Linux 仍验证延迟请求成功 |
 | 重启持久 fence | e2e 覆盖 daemon in-process shutdown/restart 同一数据目录（旧 token 401、重注册新 token、旧 epoch dispatch/claim 409、凭据重放 409、本地 ownership 重载）；既有 `epoch_fence.rs` 覆盖 Runner 重启旧 epoch 拒绝 | 进程级重启 + 卷持久化语义（原子 rename/fsync） | **未做 OS `kill -9` 守护进程/整机重启探针**；**Mars 服务器级重启（容器级整机重启或 VM 快照恢复）未执行，按 docs/14 缺口 6 显式 BLOCKED**：阻塞条件=无法访问 Mars 且本任务未提供进程级 kill -9 编排；解锁路径=Mars 可编排重启/VM 快照环境就绪后补三形态重启探针 |
 | 冲突提示 UX | 结构化 `ReverseRestoreReport::to_json()` + 中文 `conflict_prompt` 文本，单元与 e2e 断言 | 可复制文本/JSON 语义 | 未接 GUI 交互；交互式合并/重试不在最小实现范围 |
 | 正向+回迁闭环 | 既有 `container_e2e_...reverse_bundle` 扩展并通过（真实 Controller daemon + Runner + fake ACP agent） | 同一控制面/执行面代码路径 | 未与真实 ACP agent（OpenCode/EvoBuddy 插件）联调；E5 正向一键入口不在本任务 |
@@ -154,7 +160,8 @@ docker run --rm -v "$PWD":/work:ro -w /work \
 | 19-r1 P3.1：baseline 身份 scope 绑定与不匹配拒绝 | `BaselineScope` 封套（schema 2）+ `baseline_scope_missing` / `baseline_scope_mismatch`；`reverse_restore_rejects_baseline_scope_mismatch` + e2e 过期 baseline 拒绝（§2.2/§9） | 通过 |
 | 19-r1 P3.2：目录 fsync 错误传播 | baseline / ownership `save` 均传播 open/sync 错误；`baseline_save_propagates_directory_sync_failure`、`handback_save_propagates_directory_sync_failure` | 通过 |
 | 19-r1 P3.3：`commit.old_owner` 交叉校验 | `acquire_from_authoritative_views` 逐字段核对 source_owner；不一致测试覆盖 kind/runner_id/attempt_id/execution_epoch | 通过 |
-| `cargo test --workspace` 全绿（只增不减） | 容器 **139 passed / 0 failed / 1 ignored**（基线 128/0/1；初轮 135 + 复核轮 4）；宿主既有 macOS `O_NONBLOCK` 缺陷（§6.2） | 容器通过；宿主如实记录既有限制 |
+| macOS `O_NONBLOCK` 间歇失败定位与修复（issue #18 关闭引用） | §10：400 EAGAIN 现场、accept 后 `set_nonblocking(false)`、探针红→绿、宿主全量 4 轮 0 失败 | 通过 |
+| `cargo test --workspace` 全绿（只增不减） | 容器 **140 passed / 0 failed / 1 ignored**（既有 139 全通过 + 探针 1）；宿主 macOS **4 轮连续 140 passed / 0 failed / 1 ignored** | 通过 |
 | `git status` 干净、不 push | 本地提交完成，提交后 `git status` 干净；未执行 push；无 `.qoder/` 等本地配置入库 | 通过 |
 
 ## 8. 未验证/诚实边界
@@ -163,7 +170,7 @@ docker run --rm -v "$PWD":/work:ro -w /work \
 - 未接入真实 ACP agent/OpenCode；e2e 使用既有 fake ACP agent 执行文件写入与终端命令，产出真实 `result.txt` 产物。
 - 未实现本地 GUI 冲突对话框；按任务“最小实现”提供可复制中文提示与结构化 JSON。
 - 未做进程级 `kill -9` 守护进程/整机重启与 Mars 服务器级重启；按 docs/14 缺口 6 三形态要求仍显式 BLOCKED（§6.3），不静默降级。
-- 宿主 macOS 全量未全绿（既有 Controller `daemon.rs` 缺陷，非本 diff 引入）；复核轮未重跑宿主全量，容器 Linux 全量 139/0/1 作为验收基据。
+- 宿主 macOS 全量已连续 4 轮全绿（140/0/1）；macOS daemon 修复仅清除 accepted stream 的 `O_NONBLOCK`，未改 daemon 路由/协议/状态机语义，Linux 容器全量 140/0/1 无回退。
 - `ReverseBundle` schema v1 未包含独立 `tenant_id`/`task_id` 字段（本轮未改反向包 schema）；`BaselineScope` 绑定包内全部身份字段（`migration_id` 为 Controller 租户作用域标识、`attempt_id`、`execution_epoch`、`session_id`、`session_package_path`、`remote_workspace`）与规范化 `local_workspace`。不同 task/migration 的 handback 至少改变 migration_id/attempt/workspace 之一，即被拒绝；若后续反向包增加独立 tenant/task 字段，必须同步纳入 `BaselineScope` 并提升 baseline schema。
 
 ## 9. 19-r1 复核修复记录（PR#19 codex 独立复审 RequestChanges）
@@ -173,3 +180,10 @@ docker run --rm -v "$PWD":/work:ro -w /work \
 - **P3.2 目录 fsync**：两个模块移除 `if let Ok(dir_file) ... let _ = ...`，改为 `sync_directory` 打开并 `sync_all` 失败返回 `io` 错误；`save_with` 注入点测试确认错误传播（baseline 与 ownership 各 1 项回归）。
 - **P3.3 `commit.old_owner`**：`acquire_from_authoritative_views` 要求 `commit.old_owner` 的 `kind=remote_runner`、`runner_id`、`attempt_id`、`execution_epoch` 与 `source_owner` 逐字段相等，否则 `handback_epoch_mismatch`；现有不一致视图测试新增四字段逐项篡改断言。
 - 验收测试：容器全量 **139 passed / 0 failed / 1 ignored**（§6.1）；未 push，无 `.qoder/` 等本地配置入库。
+
+## 10. macOS daemon `O_NONBLOCK` 回归定位与修复（issue #18 关闭引用）
+
+- **诊断（现场码/错误详情）**：Coordinator 报告新建三个测试在 macOS 全量 4 轮中 2 轮间歇失败。本机复现 `cargo test -p evoremote-controller --test e2_controller` 第 1 轮失败 `failure_semantic_commit_abort_race_single_winner_and_audited_loser`，响应码 `400`、错误 `bad_request`、消息 `"read body failed: Resource temporarily unavailable (os error 35)"`（`EAGAIN` 35）；不是新逻辑竞态。根因确认：`daemon.rs` 在 listener 上 `set_nonblocking(true)`，macOS/BSD accept 的 socket 继承 `O_NONBLOCK`，`handle_connection`/`read_request` 未清除非阻塞标志，客户端字节到达前的 `read` 立即 `EAGAIN` 并被映射为 400；Linux accept 不继承该标志，故容器不触发。
+- **修复**：`daemon.rs` accept 分支对每个已接受 `stream` 调用 `stream.set_nonblocking(false)`；若失败则 `continue` 丢弃该连接，不把未阻塞化流交给 `handle_connection`。listener 保持非阻塞轮询（3ms WouldBlock 休眠）不变；`handle_connection` 既有 10s 读写超时保留；Linux 下显式设阻塞是幂等操作，行为不回退。
+- **回归探针（红→绿）**：`crates/evoremote-controller/tests/e2_controller.rs::daemon_accepts_delayed_requests_without_inheriting_nonblocking` 建立真实 TCP 连接后等待 1s，要求服务端在客户端发送任何字节前不得先发响应（若 accepted stream 继承 `O_NONBLOCK`，服务端立即返回 400 EAGAIN，测试打印响应并失败）；随后发送延迟的 `GET /v1/capabilities` 并要求 200。修复前运行得到 `HTTP/1.1 400 Bad Request` + `read failed: Resource temporarily unavailable (os error 35)`（0 passed / 1 failed）；修复后同一测试通过（1 passed / 0 failed）。
+- **验收**：本机 macOS `cargo test --workspace` 连续 4 轮退出码 0，均 **140 passed / 0 failed / 1 ignored**，上述三个受影响测试与探针每轮通过；Docker（Linux bookworm）`cargo test --workspace` **140 passed / 0 failed / 1 ignored**（既有 139 项全部保持通过 + 新增探针 1 项）。修复提交：本分支本地提交（不 push），随修复关闭引用 issue #18。

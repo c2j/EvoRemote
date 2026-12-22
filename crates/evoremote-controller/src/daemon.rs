@@ -214,6 +214,11 @@ impl RunningDaemon {
                 while !stop_for_thread.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _peer)) => {
+                            // BSD/macOS accepted sockets inherit the nonblocking
+                            // listener flag; clear it before blocking HTTP reads.
+                            if stream.set_nonblocking(false).is_err() {
+                                continue;
+                            }
                             let state = state.clone();
                             let _ = thread::Builder::new()
                                 .name("evoremote-http".into())
