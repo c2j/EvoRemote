@@ -205,6 +205,17 @@ impl LocalOwnership {
                 ),
             ));
         }
+        let commit_old_owner = obj(commit, "old_owner")?;
+        if str_field(commit_old_owner, "kind")? != "remote_runner"
+            || str_field(commit_old_owner, "runner_id")? != previous_remote_runner_id
+            || str_field(commit_old_owner, "attempt_id")? != previous_remote_attempt_id
+            || u64_field(commit_old_owner, "execution_epoch")? != previous_remote_epoch
+        {
+            return Err(HandbackError::new(
+                "handback_epoch_mismatch",
+                "commit old_owner binding does not match the migration source_owner",
+            ));
+        }
         let commit_new_owner = obj(commit, "new_owner")?;
         if str_field(commit_new_owner, "kind")? != "local_runner"
             || str_field(commit_new_owner, "runner_id")? != runner_id
@@ -344,6 +355,13 @@ impl LocalOwnership {
     }
 
     pub fn save(&self, state_dir: &Path) -> Result<(), HandbackError> {
+        self.save_with(state_dir, sync_directory)
+    }
+
+    fn save_with<S>(&self, state_dir: &Path, sync_dir: S) -> Result<(), HandbackError>
+    where
+        S: FnOnce(&Path) -> Result<(), HandbackError>,
+    {
         self.validate()?;
         let dir = state_dir.join(LOCAL_OWNERSHIP_DIR);
         crate::create_private_dir(&dir).map_err(|error| {
@@ -374,9 +392,7 @@ impl LocalOwnership {
                 .map_err(|error| HandbackError::new("io", format!("sync ownership: {error}")))?;
             std::fs::rename(&tmp, Self::ownership_path(state_dir))
                 .map_err(|error| HandbackError::new("io", format!("rename ownership: {error}")))?;
-            if let Ok(dir_file) = std::fs::File::open(&dir) {
-                let _ = dir_file.sync_all();
-            }
+            sync_dir(&dir)?;
             Ok(())
         })();
         if result.is_err() {
@@ -494,6 +510,18 @@ impl LocalOwnership {
             "execution ownership is local; remote credentials are rejected",
         ))
     }
+}
+
+fn sync_directory(dir: &Path) -> Result<(), HandbackError> {
+    let dir_file = std::fs::File::open(dir).map_err(|error| {
+        HandbackError::new(
+            "io",
+            format!("open directory {} for sync: {error}", dir.display()),
+        )
+    })?;
+    dir_file.sync_all().map_err(|error| {
+        HandbackError::new("io", format!("sync directory {}: {error}", dir.display()))
+    })
 }
 
 /// Subset of a remote credential relevant to the local fence boundary.
@@ -742,6 +770,21 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), "handback_remote_epoch_not_fenced");
 
+        // commit.old_owner must match migration source_owner field-for-field.
+        for (field, value) in [
+            ("kind", json!("local_runner")),
+            ("runner_id", json!("other-runner")),
+            ("attempt_id", json!("other-attempt")),
+            ("execution_epoch", json!(1)),
+        ] {
+            let mut old_owner_mismatch = migration_view();
+            old_owner_mismatch["migration"]["commit"]["old_owner"][field] = value;
+            let error =
+                LocalOwnership::acquire_from_authoritative_views(&old_owner_mismatch, &task_view())
+                    .unwrap_err();
+            assert_eq!(error.code(), "handback_epoch_mismatch", "field={field}");
+        }
+
         // Task still reports remote owner.
         let mut task_remote = task_view();
         task_remote["task"]["owner"]["kind"] = json!("remote_runner");
@@ -749,5 +792,26 @@ mod tests {
             LocalOwnership::acquire_from_authoritative_views(&migration_view(), &task_remote)
                 .unwrap_err();
         assert_eq!(error.code(), "handback_owner_not_local");
+    }
+    #[test]
+    fn handback_save_propagates_directory_sync_failure() {
+        let ownership =
+            LocalOwnership::acquire_from_authoritative_views(&migration_view(), &task_view())
+                .unwrap();
+        let tmp = TempDir::new("ownership-sync");
+        let state_dir = tmp.path().join("state");
+        let error = ownership
+            .save_with(&state_dir, |_| {
+                Err(HandbackError::new("io", "injected directory fsync failure"))
+            })
+            .unwrap_err();
+        assert_eq!(error.code(), "io");
+        assert!(error.message.contains("injected directory fsync failure"));
+        let dir = state_dir.join(LOCAL_OWNERSHIP_DIR);
+        let entries = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, vec![LOCAL_OWNERSHIP_FILE.to_owned()]);
     }
 }

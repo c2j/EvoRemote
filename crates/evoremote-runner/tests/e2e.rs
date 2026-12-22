@@ -415,9 +415,21 @@ fn container_e2e_controller_handoff_runner_resume_execute_reverse_bundle() {
         "result-payload\nterminal-line\n"
     );
     clean.baseline.save(&laptop_state).unwrap();
+    let loaded_baseline = LocalBaseline::load(&laptop_state).unwrap().unwrap();
+    assert_eq!(loaded_baseline, clean.baseline);
+    let mut other_handback = bundle.clone();
+    other_handback["migration_id"] = json!("rv-e2e-other-migration");
+    let stale_scope_error = restore_reverse_bundle(
+        &serde_json::to_vec(&other_handback).unwrap(),
+        &laptop_workspace,
+        &loaded_baseline,
+        &policy,
+    )
+    .expect_err("baseline from another handback scope must be rejected");
+    assert_eq!(stale_scope_error.code(), "baseline_scope_mismatch");
     assert_eq!(
-        LocalBaseline::load(&laptop_state).unwrap().unwrap(),
-        clean.baseline
+        std::fs::read_to_string(laptop_workspace.join("result.txt")).unwrap(),
+        "result-payload\nterminal-line\n"
     );
 
     // Local execution-right reclaim: authoritative reverse commit restores

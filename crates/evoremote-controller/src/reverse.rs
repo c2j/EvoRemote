@@ -25,7 +25,7 @@ use std::fmt;
 use std::path::{Component, Path};
 
 pub const REVERSE_BUNDLE_SCHEMA_VERSION: u32 = 1;
-pub const LOCAL_BASELINE_SCHEMA_VERSION: u32 = 1;
+pub const LOCAL_BASELINE_SCHEMA_VERSION: u32 = 2;
 pub const LOCAL_BASELINE_DIR: &str = "reverse-handback";
 pub const LOCAL_BASELINE_FILE: &str = "local-baseline.json";
 
@@ -291,19 +291,68 @@ impl ReverseBundle {
     }
 }
 
+/// Identity envelope for a persisted baseline. A baseline may only be reused
+/// for the same verified handback and the same local workspace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaselineScope {
+    pub migration_id: String,
+    pub attempt_id: String,
+    pub execution_epoch: u64,
+    pub session_id: String,
+    pub session_package_path: Option<String>,
+    pub remote_workspace: String,
+    pub local_workspace: String,
+}
+
+impl BaselineScope {
+    fn validate(&self) -> Result<(), ReverseError> {
+        if self.migration_id.is_empty()
+            || self.attempt_id.is_empty()
+            || self.session_id.is_empty()
+            || self.remote_workspace.is_empty()
+            || self.local_workspace.is_empty()
+        {
+            return Err(ReverseError::new(
+                "baseline_invalid",
+                "baseline scope identity fields must not be empty",
+            ));
+        }
+        if normalize_bundle_path(&self.local_workspace).is_ok() {
+            return Err(ReverseError::new(
+                "baseline_invalid",
+                "baseline local_workspace must be an absolute path",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Persisted local baseline: the last settled handback state used as the
 /// common ancestor for three-way conflict detection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalBaseline {
     pub schema_version: u32,
+    pub scope: Option<BaselineScope>,
     pub files: BTreeMap<String, String>,
 }
 
 impl LocalBaseline {
+    /// Empty baseline for a first restore; `restore_reverse_bundle` adopts the
+    /// verified handback scope. Persisted baselines always require a scope.
     pub fn new() -> Self {
         Self {
             schema_version: LOCAL_BASELINE_SCHEMA_VERSION,
+            scope: None,
+            files: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_scope(scope: BaselineScope) -> Self {
+        Self {
+            schema_version: LOCAL_BASELINE_SCHEMA_VERSION,
+            scope: Some(scope),
             files: BTreeMap::new(),
         }
     }
@@ -335,6 +384,19 @@ impl LocalBaseline {
     }
 
     pub fn save(&self, state_dir: &Path) -> Result<(), ReverseError> {
+        self.save_with(state_dir, || Ok(()), sync_directory)
+    }
+
+    fn save_with<B, S>(
+        &self,
+        state_dir: &Path,
+        before_rename: B,
+        sync_dir: S,
+    ) -> Result<(), ReverseError>
+    where
+        B: FnOnce() -> Result<(), ReverseError>,
+        S: FnOnce(&Path) -> Result<(), ReverseError>,
+    {
         self.validate()?;
         let dir = state_dir.join(LOCAL_BASELINE_DIR);
         crate::create_private_dir(&dir).map_err(|error| {
@@ -364,11 +426,10 @@ impl LocalBaseline {
                 .map_err(|error| ReverseError::new("io", format!("write baseline: {error}")))?;
             file.sync_all()
                 .map_err(|error| ReverseError::new("io", format!("sync baseline: {error}")))?;
+            before_rename()?;
             std::fs::rename(&tmp, Self::baseline_path(state_dir))
                 .map_err(|error| ReverseError::new("io", format!("rename baseline: {error}")))?;
-            if let Ok(dir_file) = std::fs::File::open(&dir) {
-                let _ = dir_file.sync_all();
-            }
+            sync_dir(&dir)?;
             Ok(())
         })();
         if result.is_err() {
@@ -377,7 +438,21 @@ impl LocalBaseline {
         result
     }
 
+    /// Validates a baseline that is about to be persisted or loaded, including
+    /// its handback scope envelope.
     pub fn validate(&self) -> Result<(), ReverseError> {
+        self.validate_files()?;
+        let Some(scope) = &self.scope else {
+            return Err(ReverseError::new(
+                "baseline_scope_missing",
+                "persisted baseline is missing its handback scope binding",
+            ));
+        };
+        scope.validate()?;
+        Ok(())
+    }
+
+    fn validate_files(&self) -> Result<(), ReverseError> {
         if self.schema_version != LOCAL_BASELINE_SCHEMA_VERSION {
             return Err(ReverseError::new(
                 "baseline_invalid",
@@ -403,6 +478,18 @@ impl LocalBaseline {
         }
         Ok(())
     }
+}
+
+fn sync_directory(dir: &Path) -> Result<(), ReverseError> {
+    let dir_file = std::fs::File::open(dir).map_err(|error| {
+        ReverseError::new(
+            "io",
+            format!("open directory {} for sync: {error}", dir.display()),
+        )
+    })?;
+    dir_file.sync_all().map_err(|error| {
+        ReverseError::new("io", format!("sync directory {}: {error}", dir.display()))
+    })
 }
 
 impl Default for LocalBaseline {
@@ -556,7 +643,7 @@ pub fn restore_reverse_bundle(
     policy: &PackagePolicy,
 ) -> Result<ReverseRestoreOutcome, ReverseError> {
     let bundle = ReverseBundle::parse(bundle_bytes, policy)?;
-    baseline.validate()?;
+    baseline.validate_files()?;
 
     match std::fs::symlink_metadata(workspace) {
         Ok(metadata) => {
@@ -583,6 +670,67 @@ pub fn restore_reverse_bundle(
                 "io",
                 format!("stat workspace {}: {error}", workspace.display()),
             ));
+        }
+    }
+
+    let canonical_local_workspace = std::fs::canonicalize(workspace).map_err(|error| {
+        ReverseError::new(
+            "io",
+            format!("canonicalize workspace {}: {error}", workspace.display()),
+        )
+    })?;
+    let local_workspace = canonical_local_workspace
+        .to_str()
+        .ok_or_else(|| {
+            ReverseError::new(
+                "workspace_unsafe",
+                format!(
+                    "restore workspace {} is not valid UTF-8",
+                    workspace.display()
+                ),
+            )
+        })?
+        .to_owned();
+    let expected_scope = BaselineScope {
+        migration_id: bundle.migration_id.clone(),
+        attempt_id: bundle.attempt_id.clone(),
+        execution_epoch: bundle.execution_epoch,
+        session_id: bundle.session_id.clone(),
+        session_package_path: bundle.session_package_path.clone(),
+        remote_workspace: bundle.workspace.clone(),
+        local_workspace,
+    };
+    expected_scope.validate()?;
+    match &baseline.scope {
+        None if baseline.files.is_empty() => {}
+        None => {
+            return Err(ReverseError::new(
+                "baseline_scope_missing",
+                "baseline tracks files but has no handback scope binding",
+            ));
+        }
+        Some(scope) => {
+            scope.validate()?;
+            if scope != &expected_scope {
+                return Err(ReverseError::new(
+                    "baseline_scope_mismatch",
+                    format!(
+                        "baseline scope migration={} attempt={} epoch={} session={} workspace={} local={} does not match handback migration={} attempt={} epoch={} session={} workspace={} local={}",
+                        scope.migration_id,
+                        scope.attempt_id,
+                        scope.execution_epoch,
+                        scope.session_id,
+                        scope.remote_workspace,
+                        scope.local_workspace,
+                        expected_scope.migration_id,
+                        expected_scope.attempt_id,
+                        expected_scope.execution_epoch,
+                        expected_scope.session_id,
+                        expected_scope.remote_workspace,
+                        expected_scope.local_workspace,
+                    ),
+                ));
+            }
         }
     }
 
@@ -670,7 +818,11 @@ pub fn restore_reverse_bundle(
         plans.push((path.clone(), plan));
     }
 
-    let mut updated_baseline = baseline.clone();
+    let mut updated_baseline = LocalBaseline {
+        schema_version: LOCAL_BASELINE_SCHEMA_VERSION,
+        scope: Some(expected_scope),
+        files: baseline.files.clone(),
+    };
     let mut applied = Vec::new();
     let mut kept_local = Vec::new();
     let mut conflicts = Vec::new();
@@ -860,6 +1012,21 @@ mod tests {
         serde_json::to_vec(value).unwrap()
     }
 
+    fn test_scope(workspace: &Path) -> BaselineScope {
+        BaselineScope {
+            migration_id: "mig-1".into(),
+            attempt_id: "att-1".into(),
+            execution_epoch: 2,
+            session_id: "ses-1".into(),
+            session_package_path: Some("/remote/state/session.json".into()),
+            remote_workspace: "/remote/workspace".into(),
+            local_workspace: std::fs::canonicalize(workspace)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        }
+    }
+
     #[test]
     fn reverse_bundle_restore_verifies_hashes_and_writes_clean_workspace() {
         let tmp = TempDir::new("clean");
@@ -1003,7 +1170,7 @@ mod tests {
         std::fs::write(workspace.join("fast.txt"), "base fast\n").unwrap();
         std::fs::write(workspace.join("local.txt"), "local edit\n").unwrap();
         std::fs::write(workspace.join("both.txt"), "local edit both\n").unwrap();
-        let mut baseline = LocalBaseline::new();
+        let mut baseline = LocalBaseline::with_scope(test_scope(&workspace));
         baseline
             .files
             .insert("fast.txt".into(), prefixed_sha256(b"base fast\n"));
@@ -1111,7 +1278,7 @@ mod tests {
         assert_eq!(error.code(), "bundle_path_unsafe");
 
         let missing_file = bundle_value(&[("result.txt", "remote\n")]);
-        let mut deleted_local = LocalBaseline::new();
+        let mut deleted_local = LocalBaseline::with_scope(test_scope(&workspace));
         deleted_local
             .files
             .insert("result.txt".into(), prefixed_sha256(b"remote\n"));
@@ -1157,5 +1324,161 @@ mod tests {
                 .unwrap()
                 .contains("link.txt")
         );
+    }
+    #[test]
+    fn baseline_save_failure_before_rename_preserves_previous_and_cleans_temp() {
+        let tmp = TempDir::new("baseline-failure");
+        let workspace = tmp.path().join("laptop-workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let state_dir = tmp.path().join("state");
+        let mut previous = LocalBaseline::with_scope(test_scope(&workspace));
+        previous
+            .files
+            .insert("result.txt".into(), prefixed_sha256(b"old remote\n"));
+        previous.save(&state_dir).unwrap();
+        let loaded_before = LocalBaseline::load(&state_dir).unwrap().unwrap();
+        assert_eq!(loaded_before, previous);
+
+        let mut candidate = previous.clone();
+        candidate
+            .files
+            .insert("result.txt".into(), prefixed_sha256(b"new remote\n"));
+        candidate
+            .files
+            .insert("partial.txt".into(), prefixed_sha256(b"failed candidate\n"));
+        let error = candidate
+            .save_with(
+                &state_dir,
+                || Err(ReverseError::new("io", "injected pre-rename failure")),
+                |_| Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), "io");
+        assert!(error.message.contains("injected pre-rename failure"));
+
+        let after = LocalBaseline::load(&state_dir).unwrap().unwrap();
+        assert_eq!(after, previous);
+        assert!(after.files.contains_key("result.txt"));
+        assert_eq!(after.files["result.txt"], prefixed_sha256(b"old remote\n"));
+        assert!(!after.files.contains_key("partial.txt"));
+
+        let dir = state_dir.join(LOCAL_BASELINE_DIR);
+        let entries = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, vec![LOCAL_BASELINE_FILE.to_owned()]);
+        assert!(entries.iter().all(|name| !name.ends_with(".tmp")));
+    }
+
+    #[test]
+    fn baseline_save_propagates_directory_sync_failure() {
+        let tmp = TempDir::new("baseline-dir-sync");
+        let workspace = tmp.path().join("laptop-workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut baseline = LocalBaseline::with_scope(test_scope(&workspace));
+        baseline
+            .files
+            .insert("result.txt".into(), prefixed_sha256(b"remote\n"));
+        let state_dir = tmp.path().join("state");
+        let error = baseline
+            .save_with(
+                &state_dir,
+                || Ok(()),
+                |_| Err(ReverseError::new("io", "injected directory fsync failure")),
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), "io");
+        assert!(error.message.contains("injected directory fsync failure"));
+        let dir = state_dir.join(LOCAL_BASELINE_DIR);
+        let entries = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, vec![LOCAL_BASELINE_FILE.to_owned()]);
+    }
+
+    #[test]
+    fn reverse_restore_rejects_baseline_scope_mismatch() {
+        let tmp = TempDir::new("scope");
+        let workspace_a = tmp.path().join("laptop-a");
+        let workspace_b = tmp.path().join("laptop-b");
+        let state_dir = tmp.path().join("state");
+        let policy = PackagePolicy::default();
+        let value = bundle_value(&[("result.txt", "remote\n")]);
+        let outcome = restore_reverse_bundle(
+            &encode(&value),
+            &workspace_a,
+            &LocalBaseline::new(),
+            &policy,
+        )
+        .unwrap();
+        outcome.baseline.save(&state_dir).unwrap();
+        let loaded = LocalBaseline::load(&state_dir).unwrap().unwrap();
+        let scope = loaded.scope.as_ref().expect("persisted baseline has scope");
+        assert_eq!(scope.migration_id, "mig-1");
+        assert_eq!(scope.attempt_id, "att-1");
+        assert_eq!(scope.execution_epoch, 2);
+        assert_eq!(scope.session_id, "ses-1");
+        assert_eq!(scope.remote_workspace, "/remote/workspace");
+        assert_eq!(
+            scope.local_workspace,
+            std::fs::canonicalize(&workspace_a)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        );
+
+        for (field, replacement) in [
+            ("migration_id", json!("mig-2")),
+            ("attempt_id", json!("att-2")),
+            ("execution_epoch", json!(3)),
+            ("session_id", json!("ses-2")),
+            (
+                "session_package_path",
+                json!("/remote/state/other-session.json"),
+            ),
+            ("workspace", json!("/remote/other-workspace")),
+        ] {
+            let mut other_bundle = value.clone();
+            other_bundle[field] = replacement;
+            let error =
+                restore_reverse_bundle(&encode(&other_bundle), &workspace_a, &loaded, &policy)
+                    .unwrap_err();
+            assert_eq!(error.code(), "baseline_scope_mismatch", "field={field}");
+            assert_eq!(
+                std::fs::read_to_string(workspace_a.join("result.txt")).unwrap(),
+                "remote\n"
+            );
+        }
+
+        let error =
+            restore_reverse_bundle(&encode(&value), &workspace_b, &loaded, &policy).unwrap_err();
+        assert_eq!(error.code(), "baseline_scope_mismatch");
+        assert!(!workspace_b.join("result.txt").exists());
+
+        let mut unscoped_nonempty = LocalBaseline::new();
+        unscoped_nonempty
+            .files
+            .insert("result.txt".into(), prefixed_sha256(b"remote\n"));
+        let error =
+            restore_reverse_bundle(&encode(&value), &workspace_a, &unscoped_nonempty, &policy)
+                .unwrap_err();
+        assert_eq!(error.code(), "baseline_scope_missing");
+
+        let unscoped_dir = tmp.path().join("unscoped-state");
+        let unscoped_path = LocalBaseline::baseline_path(&unscoped_dir);
+        std::fs::create_dir_all(unscoped_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &unscoped_path,
+            serde_json::to_vec(&json!({
+                "schema_version": LOCAL_BASELINE_SCHEMA_VERSION,
+                "files": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let error = LocalBaseline::load(&unscoped_dir).unwrap_err();
+        assert_eq!(error.code(), "baseline_scope_missing");
     }
 }
