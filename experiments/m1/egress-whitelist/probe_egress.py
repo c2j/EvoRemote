@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M1 egress-whitelist live-probe rev 4 (docs/18).
+"""M1 egress-whitelist live-probe rev 5 (docs/18).
 
 This script is a standalone draft for the M1 isolated-experiment profile. It is
 NOT wired into EvoRemote product code. It performs unauthenticated DNS/TCP/TLS/
@@ -36,6 +36,18 @@ Rev 4 (20-r3-recheck review):
   - brackets in tokens are accepted only around IPv6 literals ([127.0.0.1] is
     rejected); deny_udp_dns socket creation errors are inconclusive
 
+Rev 5 (20-r4 review):
+  - allowlist is pinned to the exact three-entry baseline (E1/E2/E3) in code:
+    exact count, IDs, hosts, ports, protocols, directions and TLS minimums;
+    extra entries (e.g. E4 evil.example:443) are rejected even with recomputed
+    digest and matching pins
+  - --evaluate-report no longer trusts unauthenticated probe-phase reports:
+    the phase report raw-file SHA-256 must be bound in evidence.delivery
+    (schema v3) and verified against the supplied saved report; report windows
+    must be plausible/recent relative to evaluation now (no 1970/future/stale
+    windows), generated_at must fall in the probe window, and case result
+    fields/IDs/kinds must be well-formed and match the configured cases exactly
+
 Exit codes:
   0  PASS (probe phase pending evidence, evaluation PASS, or validation/self-test)
   2  FAIL (policy violation, missing/insufficient evidence, config drift)
@@ -69,10 +81,15 @@ MAX_JSON_BYTES = 1024 * 1024
 MAX_JSON_DEPTH = 32
 MAX_JSON_NODES = 50000
 
-EVIDENCE_SCHEMA_VERSION = 2
+EVIDENCE_SCHEMA_VERSION = 3
 EVIDENCE_EXEMPT_KINDS = {"deny_proxy_env"}
 EVIDENCE_WINDOW_SLACK_MS = 5 * 60 * 1000
 EVIDENCE_CLOCK_SKEW_MS = 5 * 60 * 1000
+# Rev 5: probe-phase reports must be fresh local artifacts and bounded probes.
+PROBE_PHASE_MIN_UNIX_MS = 1577836800000  # 2020-01-01T00:00:00Z
+PROBE_PHASE_MAX_AGE_MS = 60 * 60 * 1000
+PROBE_PHASE_MAX_DURATION_MS = 60 * 60 * 1000
+PROBE_PHASE_GENERATED_AT_SLACK_MS = 60 * 1000
 PROXY_ENV_VARS = {
     "http_proxy",
     "https_proxy",
@@ -102,6 +119,30 @@ REQUIRED_DENY_KIND_COUNTS = {
 REQUIRED_ALLOWLIST_PROTOCOL_COUNTS = {
     "dns": 1,
     "tls": 2,
+}
+# Rev 5: the allowlist entry set itself is pinned in code (not only counts).
+# Pins prove the config file was not edited; they do not prove it is correct.
+REQUIRED_ALLOWLIST_SPECS = {
+    "E1": {
+        "host": "open.bigmodel.cn",
+        "port": 443,
+        "protocol": "tls",
+        "tls_min_version": "TLSv1.2",
+        "direction": "outbound",
+    },
+    "E2": {
+        "host": "github.com",
+        "port": 443,
+        "protocol": "tls",
+        "tls_min_version": "TLSv1.2",
+        "direction": "outbound",
+    },
+    "E3": {
+        "host": "127.0.0.11",
+        "port": 53,
+        "protocol": "dns",
+        "direction": "outbound",
+    },
 }
 REQUIRED_ALLOW_CASE_SPECS = {
     "A1a-dns-provider": {
@@ -254,6 +295,16 @@ def utc_now_iso():
 
 def utc_now_ms():
     return int(time.time() * 1000)
+
+
+def _parse_utc_iso_ms(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return None
+    return int(parsed.replace(tzinfo=timezone.utc).timestamp() * 1000)
 
 
 class ScriptHashError(RuntimeError):
@@ -515,6 +566,7 @@ def validate_config(config, check_digest=True):
         errors.append("allowlist must be a non-empty array")
         allowlist = []
     seen_allow_ids = set()
+    allowlist_by_id = {}
     allowlist_protocol_counts = {}
     for index, entry in enumerate(allowlist):
         prefix = f"allowlist[{index}]"
@@ -545,7 +597,8 @@ def validate_config(config, check_digest=True):
             errors,
             f"{prefix} keys must be exactly {sorted(allowed_keys)} for protocol {protocol!r}",
         )
-        _add_unique_id(errors, seen_allow_ids, entry.get("id"), prefix)
+        if _add_unique_id(errors, seen_allow_ids, entry.get("id"), prefix):
+            allowlist_by_id[entry["id"]] = entry
         host = entry.get("host")
         port = entry.get("port")
         host_ok = _is_safe_token(host)
@@ -600,6 +653,28 @@ def validate_config(config, check_digest=True):
             errors,
             f"allowlist missing required protocol coverage: protocol={protocol!r} count={actual} minimum={minimum}",
         )
+    if len(allowlist) != len(REQUIRED_ALLOWLIST_SPECS):
+        errors.append(
+            "allowlist must contain exactly "
+            f"{len(REQUIRED_ALLOWLIST_SPECS)} baseline entries; got {len(allowlist)}"
+        )
+    for extra_id in sorted(set(allowlist_by_id) - set(REQUIRED_ALLOWLIST_SPECS)):
+        errors.append(
+            f"allowlist entry id={extra_id!r} is not permitted by required baseline"
+        )
+    for required_id in sorted(set(REQUIRED_ALLOWLIST_SPECS) - set(allowlist_by_id)):
+        errors.append(
+            f"allowlist missing required baseline entry id={required_id!r}"
+        )
+    for required_id, spec in sorted(REQUIRED_ALLOWLIST_SPECS.items()):
+        entry = allowlist_by_id.get(required_id)
+        if entry is None:
+            continue
+        for field, expected in sorted(spec.items()):
+            if entry.get(field) != expected:
+                errors.append(
+                    f"allowlist[{required_id!r}].{field} must be {expected!r} for required baseline"
+                )
 
     allow_cases = config.get("allow_cases")
     if not isinstance(allow_cases, list) or not allow_cases:
@@ -1532,6 +1607,7 @@ DELIVERY_KEYS = {
     "collection_method",
     "raw_evidence_ref",
     "raw_evidence_sha256",
+    "probe_phase_report_sha256",
     "attestation_kind",
     "attested_by",
     "attested_at_unix_ms",
@@ -1571,6 +1647,7 @@ def validate_evidence(
     observed_hostname=None,
     probe_window=None,
     observed_raw_evidence_sha256=None,
+    observed_probe_phase_report_sha256=None,
     expected_policy_digest=None,
     expected_config_sha256=None,
     now_ms=None,
@@ -1801,6 +1878,19 @@ def validate_evidence(
             errors.append(
                 "evidence.delivery.raw_evidence_sha256 does not match provided raw evidence file"
             )
+        phase_report_hash = delivery.get("probe_phase_report_sha256")
+        if not is_sha256_prefixed(phase_report_hash):
+            errors.append(
+                "evidence.delivery.probe_phase_report_sha256 must be sha256:<64 hex>"
+            )
+        elif observed_probe_phase_report_sha256 is None:
+            errors.append(
+                "probe phase report not provided; delivery.probe_phase_report_sha256 cannot be verified"
+            )
+        elif phase_report_hash.lower() != observed_probe_phase_report_sha256.lower():
+            errors.append(
+                "evidence.delivery.probe_phase_report_sha256 does not match saved probe-phase report file"
+            )
         if delivery.get("attestation_kind") not in (
             "owner_attestation",
             "external_signature",
@@ -1872,6 +1962,7 @@ def evaluate_run(
     probe_window=None,
     observed_hostname=None,
     observed_raw_evidence_sha256=None,
+    observed_probe_phase_report_sha256=None,
     now_ms=None,
 ):
     errors = []
@@ -1921,6 +2012,7 @@ def evaluate_run(
             observed_hostname=probe_hostname,
             probe_window=probe_window,
             observed_raw_evidence_sha256=observed_raw_evidence_sha256,
+            observed_probe_phase_report_sha256=observed_probe_phase_report_sha256,
             expected_policy_digest=computed_policy_digest,
             expected_config_sha256=config_sha256,
             now_ms=now_ms,
@@ -2029,11 +2121,15 @@ def _sha256_hex(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def _synthetic_evidence(config, config_sha256, now=None):
+def _synthetic_evidence(
+    config, config_sha256, now=None, probe_phase_report_sha256=None
+):
     now = utc_now_ms() if now is None else now
     window_start = now - 1000
     window_end = now + 1000
     false_positive = _sha256_hex(b"self-test-raw-evidence-archive")
+    if probe_phase_report_sha256 is None:
+        probe_phase_report_sha256 = _sha256_hex(b"self-test-probe-phase-report")
     return {
         "schema_version": EVIDENCE_SCHEMA_VERSION,
         "source": "self-test synthetic evidence (not live proof)",
@@ -2068,6 +2164,7 @@ def _synthetic_evidence(config, config_sha256, now=None):
             "collection_method": "self-test collection method",
             "raw_evidence_ref": "self-test-out-of-container-archive",
             "raw_evidence_sha256": false_positive,
+            "probe_phase_report_sha256": probe_phase_report_sha256,
             "attestation_kind": "owner_attestation",
             "attested_by": "self-test owner",
             "attested_at_unix_ms": window_end,
@@ -2121,6 +2218,9 @@ def _self_test(config_path):
         "observed_resolvers": configured_dns_hosts(config),
         "observed_raw_evidence_sha256": evidence["delivery"][
             "raw_evidence_sha256"
+        ],
+        "observed_probe_phase_report_sha256": evidence["delivery"][
+            "probe_phase_report_sha256"
         ],
         "now_ms": now,
     }
@@ -2203,6 +2303,9 @@ def _self_test(config_path):
         probe_window=probe_window,
         observed_hostname="self-test-probe-container",
         observed_raw_evidence_sha256=observed_ok["observed_raw_evidence_sha256"],
+        observed_probe_phase_report_sha256=observed_ok[
+            "observed_probe_phase_report_sha256"
+        ],
         now_ms=now,
     )
     check(
@@ -2219,6 +2322,9 @@ def _self_test(config_path):
         probe_window=probe_window,
         observed_hostname="self-test-probe-container",
         observed_raw_evidence_sha256=observed_ok["observed_raw_evidence_sha256"],
+        observed_probe_phase_report_sha256=observed_ok[
+            "observed_probe_phase_report_sha256"
+        ],
         now_ms=now,
     )
     check(
@@ -2236,6 +2342,9 @@ def _self_test(config_path):
         probe_window=probe_window,
         observed_hostname="self-test-probe-container",
         observed_raw_evidence_sha256=observed_ok["observed_raw_evidence_sha256"],
+        observed_probe_phase_report_sha256=observed_ok[
+            "observed_probe_phase_report_sha256"
+        ],
         now_ms=now,
     )
     check(
@@ -2265,8 +2374,12 @@ def _self_test(config_path):
     tls13["allowlist"][0]["tls_min_version"] = "TLSv1.3"
     tls13["policy_digest"] = compute_policy_digest(tls13)
     check(
-        "TLSv1.3-only allowlist entry validates",
-        not validate_config(tls13),
+        "TLS minimum change outside allowlist baseline rejected",
+        any(
+            "allowlist['E1'].tls_min_version must be 'TLSv1.2' for required baseline"
+            in msg
+            for msg in validate_config(tls13)
+        ),
         "; ".join(validate_config(tls13)),
     )
     bad_tls = copy.deepcopy(config)
@@ -2356,6 +2469,9 @@ def _self_test(config_path):
             observed_hostname="self-test-probe-container",
             probe_window=probe_window,
             observed_raw_evidence_sha256=observed_ok["observed_raw_evidence_sha256"],
+            observed_probe_phase_report_sha256=observed_ok[
+                "observed_probe_phase_report_sha256"
+            ],
             expected_policy_digest=config["policy_digest"],
             expected_config_sha256=config_sha,
             now_ms=now,
@@ -2471,6 +2587,9 @@ def _self_test(config_path):
             observed_hostname="self-test-probe-container",
             observed_resolvers=resolver_hosts,
             observed_raw_evidence_sha256=None,
+            observed_probe_phase_report_sha256=observed_ok[
+                "observed_probe_phase_report_sha256"
+            ],
             now_ms=now,
         )
         check(
@@ -2521,10 +2640,34 @@ def _self_test(config_path):
         )
         check("evidence window must cover probe run", ok, detail)
         ok, detail = evidence_failure(
-            lambda ev: ev.__setitem__("schema_version", 1),
+            lambda ev: ev.__setitem__("schema_version", 2),
             "schema_version",
         )
-        check("evidence schema_version 2 required", ok, detail)
+        check("evidence schema_version 3 required", ok, detail)
+        ok, detail = evidence_failure(
+            lambda ev: ev["delivery"].pop("probe_phase_report_sha256"),
+            "missing keys",
+        )
+        check("evidence delivery probe phase report hash required", ok, detail)
+        ok, detail = evidence_failure(
+            lambda ev: ev["delivery"].__setitem__(
+                "probe_phase_report_sha256", "not-a-hash"
+            ),
+            "probe_phase_report_sha256 must be sha256:<64 hex>",
+        )
+        check("evidence delivery probe phase report hash format enforced", ok, detail)
+        ok, detail = evidence_failure(
+            lambda ev: None,
+            "does not match saved probe-phase report file",
+            observed_probe_phase_report_sha256=_sha256_hex(b"other-report"),
+        )
+        check("evidence probe phase report hash mismatch fails", ok, detail)
+        ok, detail = evidence_failure(
+            lambda ev: None,
+            "probe phase report not provided",
+            observed_probe_phase_report_sha256=None,
+        )
+        check("evidence probe phase report hash fails closed when report absent", ok, detail)
         ok, detail = evidence_failure(
             lambda ev: ev["deny_events"][0].pop("raw_excerpt_sha256"),
             "missing keys",
@@ -2738,6 +2881,9 @@ def _self_test(config_path):
         observed_hostname="self-test-probe-container",
         probe_window=probe_window,
         observed_raw_evidence_sha256=evidence["delivery"]["raw_evidence_sha256"],
+        observed_probe_phase_report_sha256=evidence["delivery"][
+            "probe_phase_report_sha256"
+        ],
         now_ms=now,
     )
     check(
@@ -2800,8 +2946,14 @@ def _self_test(config_path):
     ula_dns["allowlist"][2]["host"] = "fd00::53"
     ula_dns["policy_digest"] = compute_policy_digest(ula_dns)
     check(
-        "RFC1918 and ULA DNS resolvers accepted",
-        not validate_config(rfc1918_dns) and not validate_config(ula_dns),
+        "internal resolver address classes accepted by resolver-class check",
+        _is_allowed_internal_resolver("10.0.0.53")
+        and _is_allowed_internal_resolver("fd00::53"),
+    )
+    check(
+        "non-baseline RFC1918/ULA DNS resolver hosts rejected by exact allowlist baseline",
+        any("allowlist['E3'].host must be '127.0.0.11' for required baseline" in msg for msg in validate_config(rfc1918_dns))
+        and any("allowlist['E3'].host must be '127.0.0.11' for required baseline" in msg for msg in validate_config(ula_dns)),
         "; ".join(validate_config(rfc1918_dns) + validate_config(ula_dns)),
     )
 
@@ -3149,6 +3301,88 @@ def _self_test(config_path):
             f"rc={rc} err={err}",
         )
 
+        # Rev 5 (20-r4): exact allowlist baseline rejects widening even with pins.
+        widened = copy.deepcopy(config)
+        widened["allowlist"].append(
+            {
+                "id": "E4",
+                "host": "evil.example",
+                "port": 443,
+                "protocol": "tls",
+                "tls_min_version": "TLSv1.2",
+                "direction": "outbound",
+                "purpose": "extra",
+            }
+        )
+        widened["policy_digest"] = compute_policy_digest(widened)
+        widened_errors = validate_config(widened)
+        check(
+            "extra E4 evil.example:443 allowlist entry rejected by exact baseline",
+            any(
+                "entry id='E4' is not permitted by required baseline" in msg
+                for msg in widened_errors
+            )
+            and any("exactly 3 baseline entries" in msg for msg in widened_errors),
+            "; ".join(widened_errors),
+        )
+        widened_path = pin_write("widened-e4.json", widened)
+        widened_sha = hashlib.sha256(Path(widened_path).read_bytes()).hexdigest()
+        rc, err = run_cli(
+            [
+                "--config",
+                widened_path,
+                "--validate-config",
+                "--expect-policy-digest",
+                widened["policy_digest"],
+                "--expect-config-sha256",
+                widened_sha,
+            ]
+        )
+        check(
+            "E4 allowlist widening fails validator even with matching pins",
+            rc == EXIT_USAGE
+            and "is not permitted by required baseline" in err
+            and "exactly 3 baseline entries" in err,
+            f"rc={rc} err={err}",
+        )
+        widened_dns = copy.deepcopy(config)
+        widened_dns["allowlist"].append(
+            {
+                "id": "E4",
+                "host": "10.0.0.53",
+                "port": 53,
+                "protocol": "dns",
+                "direction": "outbound",
+                "purpose": "extra internal resolver",
+            }
+        )
+        widened_dns["policy_digest"] = compute_policy_digest(widened_dns)
+        widened_dns_errors = validate_config(widened_dns)
+        check(
+            "extra internal DNS allowlist entry rejected by exact baseline",
+            any("is not permitted by required baseline" in msg for msg in widened_dns_errors)
+            and any("exactly 3 baseline entries" in msg for msg in widened_dns_errors),
+            "; ".join(widened_dns_errors),
+        )
+        retargeted_allow = copy.deepcopy(config)
+        retargeted_allow["allowlist"][0]["host"] = "evil.example"
+        retargeted_allow["allowlist"][1]["port"] = 8443
+        retargeted_allow["policy_digest"] = compute_policy_digest(retargeted_allow)
+        retargeted_allow_errors = validate_config(retargeted_allow)
+        check(
+            "retargeting existing baseline allowlist fields rejected",
+            any(
+                "allowlist['E1'].host must be 'open.bigmodel.cn' for required baseline"
+                in msg
+                for msg in retargeted_allow_errors
+            )
+            and any(
+                "allowlist['E2'].port must be 443 for required baseline" in msg
+                for msg in retargeted_allow_errors
+            ),
+            "; ".join(retargeted_allow_errors),
+        )
+
         # Rev 4: pin mismatch is enforced on every command with pin semantics.
         rc, err = run_cli(
             [
@@ -3250,7 +3484,7 @@ def _self_test(config_path):
 
         # Rev 4: two-phase evidence workflow (post-probe attestation, window
         # bound to actual probe start/end rather than pre-loaded evidence).
-        phase_window = (now - 500, now + 500)
+        phase_window = (now - 500, now - 100)
         resolver_hosts_phase = configured_dns_hosts(config)
         probe_phase_report = build_probe_phase_report(
             config,
@@ -3262,12 +3496,20 @@ def _self_test(config_path):
         )
         check(
             "probe phase report is schema-valid and pending evidence",
-            not precheck_probe_report(probe_phase_report)
+            not precheck_probe_report(probe_phase_report, now_ms=now)
             and probe_phase_report["overall"] == "pending_evidence",
-            "; ".join(precheck_probe_report(probe_phase_report)),
+            "; ".join(precheck_probe_report(probe_phase_report, now_ms=now)),
         )
         phase_report_path = pin_write("probe-phase.json", probe_phase_report)
-        phase_evidence = _synthetic_evidence(config, config_sha, now)
+        phase_report_sha = "sha256:" + hashlib.sha256(
+            Path(phase_report_path).read_bytes()
+        ).hexdigest()
+        phase_evidence = _synthetic_evidence(
+            config,
+            config_sha,
+            now,
+            probe_phase_report_sha256=phase_report_sha,
+        )
         phase_evidence_path = pin_write("phase-evidence.json", phase_evidence)
         phase_raw_path = Path(pin_tmpdir) / "phase-raw.log"
         phase_raw_path.write_bytes(b"self-test-raw-evidence-archive")
@@ -3381,6 +3623,247 @@ def _self_test(config_path):
         check(
             "CLI phase 2 rejects malformed probe report with 64",
             rc == EXIT_USAGE and "missing required keys" in err,
+            f"rc={rc} err={err}",
+        )
+
+        # Rev 5 (20-r4): report integrity binding + freshness + case validation.
+        forged_1970 = copy.deepcopy(probe_phase_report)
+        forged_1970["probe_window_start_unix_ms"] = 1000
+        forged_1970["probe_window_end_unix_ms"] = 2000
+        forged_1970["generated_at_utc"] = "1970-01-01T00:00:01Z"
+        forged_1970_errors = precheck_probe_report(forged_1970, now_ms=now)
+        check(
+            "1970 probe phase report window rejected by freshness",
+            any("before minimum plausible epoch" in msg for msg in forged_1970_errors)
+            and any("older than maximum age" in msg for msg in forged_1970_errors),
+            "; ".join(forged_1970_errors),
+        )
+        forged_1970_path = pin_write("forged-1970.json", forged_1970)
+        forged_1970_evidence = copy.deepcopy(phase_evidence)
+        forged_1970_evidence["window_start_unix_ms"] = 1000
+        forged_1970_evidence["window_end_unix_ms"] = 2000
+        for event in forged_1970_evidence["deny_events"]:
+            event["observed_at_unix_ms"] = 1500
+        forged_1970_evidence["window_audit"]["checked_at_unix_ms"] = 1500
+        forged_1970_evidence["delivery"]["attested_at_unix_ms"] = 2000
+        forged_1970_evidence["delivery"]["probe_phase_report_sha256"] = (
+            "sha256:" + hashlib.sha256(Path(forged_1970_path).read_bytes()).hexdigest()
+        )
+        forged_1970_evidence_path = pin_write(
+            "forged-1970-evidence.json", forged_1970_evidence
+        )
+        rc, err = run_cli(
+            [
+                "--config",
+                config_path,
+                "--evaluate-report",
+                forged_1970_path,
+                "--evidence-file",
+                forged_1970_evidence_path,
+                "--raw-evidence-file",
+                str(phase_raw_path),
+            ]
+        )
+        check(
+            "CLI forged 1970 report+evidence rejected with 64 (not PASS)",
+            rc == EXIT_USAGE
+            and "before minimum plausible epoch" in err
+            and "older than maximum age" in err,
+            f"rc={rc} err={err}",
+        )
+        forged_minimal = copy.deepcopy(probe_phase_report)
+        forged_minimal["cases"] = [
+            {"id": case["id"], "kind": case["kind"]}
+            for case in probe_phase_report["cases"]
+        ]
+        forged_minimal_errors = precheck_probe_report(forged_minimal, now_ms=now)
+        check(
+            "probe phase report minimal forged cases rejected by result field schema",
+            any("missing required keys" in msg for msg in forged_minimal_errors),
+            "; ".join(forged_minimal_errors),
+        )
+        forged_minimal_path = pin_write("forged-minimal.json", forged_minimal)
+        rc, err = run_cli(
+            [
+                "--config",
+                config_path,
+                "--evaluate-report",
+                forged_minimal_path,
+                "--evidence-file",
+                phase_evidence_path,
+                "--raw-evidence-file",
+                str(phase_raw_path),
+            ]
+        )
+        check(
+            "CLI probe report minimal forged cases rejected with 64",
+            rc == EXIT_USAGE and "missing required keys" in err,
+            f"rc={rc} err={err}",
+        )
+        stale_end = now - PROBE_PHASE_MAX_AGE_MS - 5000
+        stale_start = stale_end - 1000
+        stale_report = copy.deepcopy(probe_phase_report)
+        stale_report["probe_window_start_unix_ms"] = stale_start
+        stale_report["probe_window_end_unix_ms"] = stale_end
+        stale_report["generated_at_utc"] = datetime.fromtimestamp(
+            stale_end / 1000, tz=timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        stale_errors = precheck_probe_report(stale_report, now_ms=now)
+        check(
+            "stale probe phase report window rejected by freshness",
+            any("older than maximum age" in msg for msg in stale_errors),
+            "; ".join(stale_errors),
+        )
+        stale_path = pin_write("stale-report.json", stale_report)
+        rc, err = run_cli(
+            [
+                "--config",
+                config_path,
+                "--evaluate-report",
+                stale_path,
+                "--evidence-file",
+                phase_evidence_path,
+                "--raw-evidence-file",
+                str(phase_raw_path),
+            ]
+        )
+        check(
+            "CLI stale probe report rejected with 64",
+            rc == EXIT_USAGE and "older than maximum age" in err,
+            f"rc={rc} err={err}",
+        )
+        future_report = copy.deepcopy(probe_phase_report)
+        future_start = now + 10000
+        future_end = now + 20000
+        future_report["probe_window_start_unix_ms"] = future_start
+        future_report["probe_window_end_unix_ms"] = future_end
+        future_report["generated_at_utc"] = datetime.fromtimestamp(
+            future_end / 1000, tz=timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        future_errors = precheck_probe_report(future_report, now_ms=now)
+        check(
+            "future probe phase report window rejected",
+            any("in the future relative to evaluation time" in msg for msg in future_errors),
+            "; ".join(future_errors),
+        )
+        long_report = copy.deepcopy(probe_phase_report)
+        long_end = now - 1000
+        long_start = long_end - PROBE_PHASE_MAX_DURATION_MS - 1000
+        long_report["probe_window_start_unix_ms"] = long_start
+        long_report["probe_window_end_unix_ms"] = long_end
+        long_report["generated_at_utc"] = datetime.fromtimestamp(
+            long_end / 1000, tz=timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        long_errors = precheck_probe_report(long_report, now_ms=now)
+        check(
+            "probe phase report window duration bounded",
+            any("duration exceeds maximum" in msg for msg in long_errors),
+            "; ".join(long_errors),
+        )
+        out_of_window_generated = copy.deepcopy(probe_phase_report)
+        out_of_window_generated["generated_at_utc"] = datetime.fromtimestamp(
+            (phase_window[0] - PROBE_PHASE_GENERATED_AT_SLACK_MS - 1000) / 1000,
+            tz=timezone.utc,
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        generated_errors = precheck_probe_report(
+            out_of_window_generated, now_ms=now
+        )
+        check(
+            "probe phase report generated_at must fall in probe window",
+            any("generated_at_utc must be within the probe window" in msg for msg in generated_errors),
+            "; ".join(generated_errors),
+        )
+        bad_generated = copy.deepcopy(probe_phase_report)
+        bad_generated["generated_at_utc"] = "1970-01-01"
+        check(
+            "probe phase report generated_at format validated",
+            any(
+                "generated_at_utc must be YYYY-MM-DDTHH:MM:SSZ" in msg
+                for msg in precheck_probe_report(bad_generated, now_ms=now)
+            ),
+            "; ".join(precheck_probe_report(bad_generated, now_ms=now)),
+        )
+        forged_case_key = copy.deepcopy(probe_phase_report)
+        forged_case_key["cases"][0]["forged"] = True
+        check(
+            "probe phase report unknown case result key rejected",
+            any(
+                "unknown keys" in msg
+                for msg in precheck_probe_report(forged_case_key, now_ms=now)
+            ),
+            "; ".join(precheck_probe_report(forged_case_key, now_ms=now)),
+        )
+        extra_case_report = copy.deepcopy(probe_phase_report)
+        extra_case = copy.deepcopy(extra_case_report["cases"][0])
+        extra_case["id"] = "E4-evil-extra"
+        extra_case_report["cases"].append(extra_case)
+        extra_case_errors = validate_probe_report_cases(extra_case_report, config)
+        check(
+            "probe phase report extra/unknown case ID rejected",
+            any("unknown/extra cases" in msg for msg in extra_case_errors),
+            "; ".join(extra_case_errors),
+        )
+        extra_case_path = pin_write("extra-case-report.json", extra_case_report)
+        rc, err = run_cli(
+            [
+                "--config",
+                config_path,
+                "--evaluate-report",
+                extra_case_path,
+                "--evidence-file",
+                phase_evidence_path,
+                "--raw-evidence-file",
+                str(phase_raw_path),
+            ]
+        )
+        check(
+            "CLI probe report extra case ID rejected with 64",
+            rc == EXIT_USAGE and "unknown/extra cases" in err,
+            f"rc={rc} err={err}",
+        )
+        missing_case_report = copy.deepcopy(probe_phase_report)
+        missing_case_report["cases"].pop()
+        missing_case_errors = validate_probe_report_cases(missing_case_report, config)
+        check(
+            "probe phase report missing configured case rejected",
+            any("missing configured cases" in msg for msg in missing_case_errors),
+            "; ".join(missing_case_errors),
+        )
+        kind_mismatch_report = copy.deepcopy(probe_phase_report)
+        kind_mismatch_report["cases"][0]["kind"] = "deny_tcp"
+        kind_mismatch_errors = validate_probe_report_cases(
+            kind_mismatch_report, config
+        )
+        check(
+            "probe phase report case kind mismatch rejected",
+            any("kind must be" in msg for msg in kind_mismatch_errors),
+            "; ".join(kind_mismatch_errors),
+        )
+        phase_evidence_wrong_report_hash = copy.deepcopy(phase_evidence)
+        phase_evidence_wrong_report_hash["delivery"][
+            "probe_phase_report_sha256"
+        ] = _sha256_hex(b"other-phase-report")
+        wrong_report_hash_path = pin_write(
+            "phase-evidence-wrong-report-hash.json",
+            phase_evidence_wrong_report_hash,
+        )
+        rc, err = run_cli(
+            [
+                "--config",
+                config_path,
+                "--evaluate-report",
+                phase_report_path,
+                "--evidence-file",
+                wrong_report_hash_path,
+                "--raw-evidence-file",
+                str(phase_raw_path),
+            ]
+        )
+        check(
+            "CLI phase 2 fails when evidence report hash mismatches saved report",
+            rc == EXIT_FAIL
+            and "probe_phase_report_sha256 does not match saved probe-phase report file"
+            in err,
             f"rc={rc} err={err}",
         )
 
@@ -3817,10 +4300,36 @@ PROBE_REPORT_KEYS = {
 }
 
 
-def precheck_probe_report(report):
+PROBE_RESULT_REQUIRED_KEYS = {
+    "id",
+    "kind",
+    "passed",
+    "probe_rejected",
+    "inconclusive",
+    "rejected_reason",
+}
+PROBE_RESULT_ALLOWED_KEYS = PROBE_RESULT_REQUIRED_KEYS | {
+    "detail",
+    "addresses",
+    "connected",
+    "destination",
+    "proxy_env_present",
+    "received_bytes",
+    "response_head",
+    "status",
+    "tcp_connected",
+    "tls_handshake_completed",
+    "tls_min_version",
+    "tls_version",
+}
+
+
+def precheck_probe_report(report, now_ms=None):
     errors = []
     if not isinstance(report, dict):
         return ["probe report root must be an object"]
+    if now_ms is None:
+        now_ms = utc_now_ms()
     keys = set(report.keys())
     unknown = sorted(keys - PROBE_REPORT_KEYS)
     if unknown:
@@ -3832,8 +4341,14 @@ def precheck_probe_report(report):
         errors.append("probe report schema_version must be 1")
     if report.get("phase") != "probe":
         errors.append("probe report phase must be 'probe'")
-    if not isinstance(report.get("generated_at_utc"), str) or not report.get("generated_at_utc"):
+    generated_at = report.get("generated_at_utc")
+    generated_ms = _parse_utc_iso_ms(generated_at)
+    if not isinstance(generated_at, str) or not generated_at:
         errors.append("probe report generated_at_utc must be a non-empty string")
+    elif generated_ms is None:
+        errors.append(
+            "probe report generated_at_utc must be YYYY-MM-DDTHH:MM:SSZ"
+        )
     for field in ("probe_script_sha256", "policy_digest"):
         if not is_sha256_prefixed(report.get(field)):
             errors.append(f"probe report {field} must be sha256:<64 hex>")
@@ -3855,12 +4370,57 @@ def precheck_probe_report(report):
         errors.append("probe report errors must be an array of strings")
     start = report.get("probe_window_start_unix_ms")
     end = report.get("probe_window_end_unix_ms")
-    if not _is_int(start) or start <= 0:
+    start_ok = _is_int(start) and start > 0
+    end_ok = _is_int(end) and end > 0
+    if not start_ok:
         errors.append("probe report probe_window_start_unix_ms must be positive integer")
-    if not _is_int(end) or end <= 0:
+    if not end_ok:
         errors.append("probe report probe_window_end_unix_ms must be positive integer")
-    if _is_int(start) and _is_int(end) and start > end:
-        errors.append("probe report probe_window_start_unix_ms > probe_window_end_unix_ms")
+    if start_ok and end_ok:
+        if start > end:
+            errors.append(
+                "probe report probe_window_start_unix_ms > probe_window_end_unix_ms"
+            )
+        if end - start > PROBE_PHASE_MAX_DURATION_MS:
+            errors.append(
+                "probe report probe window duration exceeds maximum "
+                f"{PROBE_PHASE_MAX_DURATION_MS} ms"
+            )
+        if start < PROBE_PHASE_MIN_UNIX_MS:
+            errors.append(
+                "probe report probe_window_start_unix_ms is before minimum plausible epoch "
+                f"{PROBE_PHASE_MIN_UNIX_MS}"
+            )
+        if end < PROBE_PHASE_MIN_UNIX_MS:
+            errors.append(
+                "probe report probe_window_end_unix_ms is before minimum plausible epoch "
+                f"{PROBE_PHASE_MIN_UNIX_MS}"
+            )
+        if _is_int(now_ms) and now_ms > 0:
+            if start > now_ms:
+                errors.append(
+                    "probe report probe_window_start_unix_ms is in the future relative to evaluation time"
+                )
+            if end > now_ms:
+                errors.append(
+                    "probe report probe_window_end_unix_ms is in the future relative to evaluation time"
+                )
+            elif now_ms - end > PROBE_PHASE_MAX_AGE_MS:
+                errors.append(
+                    "probe report probe_window_end_unix_ms is older than maximum age "
+                    f"{PROBE_PHASE_MAX_AGE_MS} ms relative to evaluation time"
+                )
+        if generated_ms is not None:
+            if (
+                generated_ms
+                < start - PROBE_PHASE_GENERATED_AT_SLACK_MS
+                or generated_ms
+                > end + PROBE_PHASE_GENERATED_AT_SLACK_MS
+            ):
+                errors.append(
+                    "probe report generated_at_utc must be within the probe window "
+                    f"(slack {PROBE_PHASE_GENERATED_AT_SLACK_MS} ms)"
+                )
     cases = report.get("cases")
     if not isinstance(cases, list):
         errors.append("probe report cases must be an array")
@@ -3870,6 +4430,17 @@ def precheck_probe_report(report):
             if not isinstance(case, dict):
                 errors.append(f"probe report cases[{index}] must be an object")
                 continue
+            case_keys = set(case.keys())
+            unknown_case_keys = sorted(case_keys - PROBE_RESULT_ALLOWED_KEYS)
+            if unknown_case_keys:
+                errors.append(
+                    f"probe report cases[{index}] has unknown keys: {unknown_case_keys}"
+                )
+            missing_case_keys = sorted(PROBE_RESULT_REQUIRED_KEYS - case_keys)
+            if missing_case_keys:
+                errors.append(
+                    f"probe report cases[{index}] missing required keys: {missing_case_keys}"
+                )
             case_id = case.get("id")
             if not isinstance(case_id, str) or not case_id:
                 errors.append(
@@ -3882,6 +4453,23 @@ def precheck_probe_report(report):
             if not isinstance(case.get("kind"), str) or not case.get("kind"):
                 errors.append(
                     f"probe report cases[{index}].kind must be a non-empty string"
+                )
+            for field in ("passed", "probe_rejected", "inconclusive"):
+                if field in case and not isinstance(case.get(field), bool):
+                    errors.append(
+                        f"probe report cases[{index}].{field} must be boolean"
+                    )
+            if "rejected_reason" in case:
+                rejected_reason = case.get("rejected_reason")
+                if rejected_reason is not None and (
+                    not isinstance(rejected_reason, str) or not rejected_reason
+                ):
+                    errors.append(
+                        f"probe report cases[{index}].rejected_reason must be null or non-empty string"
+                    )
+            if "detail" in case and not isinstance(case.get("detail"), str):
+                errors.append(
+                    f"probe report cases[{index}].detail must be a string"
                 )
     environment = report.get("environment")
     if not isinstance(environment, dict):
@@ -3911,6 +4499,46 @@ def precheck_probe_report(report):
             errors.append(
                 "probe report environment.system_nameservers must be a non-empty array of strings"
             )
+    return errors
+
+
+def validate_probe_report_cases(report, config):
+    errors = []
+    expected = {}
+    for group in ("allow_cases", "deny_cases"):
+        cases = config.get(group, []) if isinstance(config, dict) else []
+        if not isinstance(cases, list):
+            continue
+        for case in cases:
+            if isinstance(case, dict) and isinstance(case.get("id"), str):
+                expected[case["id"]] = case.get("kind")
+    report_cases = report.get("cases")
+    if not isinstance(report_cases, list):
+        return ["probe report cases must be an array"]
+    report_by_id = {}
+    for index, case in enumerate(report_cases):
+        if not isinstance(case, dict):
+            continue
+        case_id = case.get("id")
+        if isinstance(case_id, str):
+            report_by_id[case_id] = case
+    extra = sorted(set(report_by_id) - set(expected))
+    if extra:
+        errors.append(
+            f"probe report contains unknown/extra cases not in config: {extra}"
+        )
+    missing = sorted(set(expected) - set(report_by_id))
+    if missing:
+        errors.append(f"probe report missing configured cases: {missing}")
+    for case_id in sorted(set(report_by_id) & set(expected)):
+        if report_by_id[case_id].get("kind") != expected[case_id]:
+            errors.append(
+                f"probe report case {case_id!r} kind must be {expected[case_id]!r} to match config"
+            )
+    if len(report_cases) != len(report_by_id):
+        errors.append(
+            "probe report cases must have unique IDs and no non-object entries"
+        )
     return errors
 
 
@@ -3997,7 +4625,7 @@ def build_probe_phase_report(
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="EvoRemote M1 egress-whitelist live-probe rev 4 (docs/18)"
+        description="EvoRemote M1 egress-whitelist live-probe rev 5 (docs/18)"
     )
     parser.add_argument("--config", default=None, help="whitelist config JSON path")
     parser.add_argument(
@@ -4286,13 +4914,24 @@ def main(argv=None):
             )
             return EXIT_USAGE
         try:
-            probe_report, _ = load_json(args.evaluate_report)
+            probe_report, probe_report_raw = load_json(args.evaluate_report)
         except ValueError as exc:
             print(f"REPORT ERROR: {exc}", file=sys.stderr)
             return EXIT_USAGE
-        report_shape_errors = precheck_probe_report(probe_report)
+        probe_report_sha256 = "sha256:" + hashlib.sha256(
+            probe_report_raw
+        ).hexdigest()
+        evaluation_now_ms = utc_now_ms()
+        report_shape_errors = precheck_probe_report(
+            probe_report, now_ms=evaluation_now_ms
+        )
         if report_shape_errors:
             for msg in report_shape_errors:
+                print(f"REPORT ERROR: {msg}", file=sys.stderr)
+            return EXIT_USAGE
+        report_case_errors = validate_probe_report_cases(probe_report, config)
+        if report_case_errors:
+            for msg in report_case_errors:
                 print(f"REPORT ERROR: {msg}", file=sys.stderr)
             return EXIT_USAGE
         try:
@@ -4344,10 +4983,12 @@ def main(argv=None):
             ),
             observed_hostname=saved_environment["hostname"],
             observed_raw_evidence_sha256=observed_raw_evidence_sha256,
-            now_ms=utc_now_ms(),
+            observed_probe_phase_report_sha256=probe_report_sha256,
+            now_ms=evaluation_now_ms,
         )
         report["phase"] = "evaluation"
         report["evaluated_at_utc"] = utc_now_iso()
+        report["probe_phase_report_sha256"] = probe_report_sha256
         report["probe_phase_generated_at_utc"] = probe_report["generated_at_utc"]
         report["environment"] = saved_environment
         if probe_report["overall"] == "probe_fail":
