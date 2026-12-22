@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""M1 egress-whitelist live-probe rev 2 (docs/18).
+"""M1 egress-whitelist live-probe rev 3 (docs/18).
 
 This script is a standalone draft for the M1 isolated-experiment profile. It is
 NOT wired into EvoRemote product code. It performs unauthenticated DNS/TCP/TLS/
 HTTP/UDP/ICMP probes and evaluates probe results together with operator-collected
 enforcement-point denial evidence.
 
-Rev 2 (20-r1 review + 20-r2 follow-up):
+Rev 3 (20-r1 + 20-r2 + 20-r3 reviews):
   - bounded untrusted JSON input (byte/depth/node limits) and type-safe ID checks
   - exact resolver-set equality audit (extra resolvers fail)
   - per-allowlist-entry TLS minimum version enforcement
@@ -14,11 +14,14 @@ Rev 2 (20-r1 review + 20-r2 follow-up):
     arbitrary DNS, proxy environment variables)
   - exact evidence schemas, out-of-container delivery + attestation fields,
     raw-evidence hash verification and probe script SHA-256 in every report
-  - evidence window must cover the probe run window
-  - raw evidence archive is mandatory whenever --evidence-file is supplied;
-    live mode without --raw-evidence-file exits 64 and evaluation fails closed
-  - attestation latency after window_end is bounded (MAX_ATTESTATION_LATENCY_MS)
-  - --print-digest validates config structure (ignoring stale digest) first
+  - evidence is bound to config policy_digest/config_sha256 and to real time
+    (evidence window near probe run, attestation not in the future beyond skew)
+  - raw evidence archive is mandatory whenever --evidence-file is supplied
+  - deny_tcp separates rejected_reason; DNS/no-route/timeout are inconclusive
+  - DNS allowlist entries must be loopback/RFC1918/ULA IP literals; required
+    case kinds/counts are enforced; --expect-* pins the reviewed baseline
+  - collector_host is normalized (case/trailing dot/short vs FQDN)
+  - script SHA-256 read errors fail closed (never a null-hash PASS)
 
 Exit codes:
   0  PASS (live probe, or validation/self-test success)
@@ -28,7 +31,9 @@ Exit codes:
 
 import argparse
 import copy
+import errno
 import hashlib
+import ipaddress
 import json
 import os
 import platform
@@ -53,7 +58,8 @@ MAX_JSON_NODES = 50000
 
 EVIDENCE_SCHEMA_VERSION = 2
 EVIDENCE_EXEMPT_KINDS = {"deny_proxy_env"}
-MAX_ATTESTATION_LATENCY_MS = 7 * 24 * 60 * 60 * 1000
+EVIDENCE_WINDOW_SLACK_MS = 5 * 60 * 1000
+EVIDENCE_CLOCK_SKEW_MS = 5 * 60 * 1000
 PROXY_ENV_VARS = {
     "http_proxy",
     "https_proxy",
@@ -62,6 +68,20 @@ PROXY_ENV_VARS = {
     "no_proxy",
 }
 PROVIDER_KINDS = {"allow_once", "allow_always", "reject_once", "reject_always"}
+REQUIRED_ALLOW_KIND_COUNTS = {
+    "dns": 2,
+    "allow_tls_http": 2,
+}
+REQUIRED_DENY_KIND_COUNTS = {
+    "deny_tcp": 15,
+    "deny_plaintext_http": 1,
+    "deny_udp_dns": 3,
+    "deny_tls_sni": 1,
+    "deny_tls_rebind": 1,
+    "deny_udp": 1,
+    "deny_icmp": 1,
+    "deny_proxy_env": 1,
+}
 
 
 def utc_now_iso():
@@ -72,11 +92,15 @@ def utc_now_ms():
     return int(time.time() * 1000)
 
 
+class ScriptHashError(RuntimeError):
+    """Probe script hash could not be computed (fail-closed)."""
+
+
 def script_sha256():
     try:
         return "sha256:" + hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-    except OSError:
-        return None
+    except OSError as exc:
+        raise ScriptHashError(f"cannot read probe script for hashing: {exc}") from exc
 
 
 class EvidenceInputError(ValueError):
@@ -188,14 +212,90 @@ def _is_int(value):
 
 
 def _is_safe_token(value):
+    if not isinstance(value, str) or not value or len(value) > 253:
+        return False
+    if not all(ch.isascii() and (ch.isalnum() or ch in ".:-_[]") for ch in value):
+        return False
+    candidate = value[1:-1] if value.startswith("[") and value.endswith("]") else value
+    try:
+        ip = ipaddress.ip_address(candidate)
+        if ip.is_unspecified:
+            return False
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            return False
+        return True
+    except ValueError:
+        pass
+    if "[" in value or "]" in value:
+        return False
+    if value.startswith(".") or value.endswith(".") or ".." in value:
+        return False
+    labels = value.split(".")
+    for label in labels:
+        if not label or len(label) > 63:
+            return False
+        if label[0] == "-" or label[-1] == "-":
+            return False
+        if not all(ch.isalnum() or ch == "-" for ch in label):
+            return False
+    return True
+
+
+ALLOWED_DNS_RESOLVER_NETWORKS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def _is_allowed_internal_resolver(host):
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return any(ip in network for network in ALLOWED_DNS_RESOLVER_NETWORKS)
+
+
+def is_hex_sha256(value):
     return (
         isinstance(value, str)
-        and 0 < len(value) <= 253
-        and all(
-            ch.isascii() and (ch.isalnum() or ch in ".:-_[]")
-            for ch in value
-        )
+        and len(value) == 64
+        and all(ch in HEX for ch in value.lower())
     )
+
+
+def normalize_config_sha256(value):
+    if isinstance(value, str) and value.startswith("sha256:"):
+        value = value[len("sha256:") :]
+    if not is_hex_sha256(value):
+        return None
+    return value.lower()
+
+
+def normalize_hostname(value):
+    if not isinstance(value, str):
+        return "", ""
+    text = value.strip().lower().rstrip(".")
+    if not text:
+        return "", ""
+    return text, text.split(".", 1)[0]
+
+
+def hostnames_equal(a, b):
+    full_a, short_a = normalize_hostname(a)
+    full_b, short_b = normalize_hostname(b)
+    if not full_a or not full_b:
+        return False
+    if full_a == full_b:
+        return True
+    if "." not in full_a and short_a == short_b:
+        return True
+    if "." not in full_b and short_a == short_b:
+        return True
+    return False
 
 
 def _add_unique_id(errors, seen, value, prefix):
@@ -303,6 +403,12 @@ def validate_config(config, check_digest=True):
                 entry.get("tls_min_version") in ("TLSv1.2", "TLSv1.3"),
                 errors,
                 f"{prefix}.tls_min_version must be TLSv1.2 or TLSv1.3",
+            )
+        if protocol == "dns" and host_ok:
+            _require(
+                _is_allowed_internal_resolver(host),
+                errors,
+                f"{prefix}.host must be an IP literal in loopback/RFC1918/ULA for protocol 'dns' (public resolvers are forbidden)",
             )
         if host_ok and port_ok and protocol_ok:
             key = (host, port, protocol)
@@ -413,6 +519,19 @@ def validate_config(config, check_digest=True):
                     )
         else:
             errors.append(f"{prefix}.kind unsupported: {kind!r}")
+
+    allow_kind_counts = {}
+    for case in allow_cases:
+        if isinstance(case, dict) and isinstance(case.get("kind"), str):
+            kind = case["kind"]
+            allow_kind_counts[kind] = allow_kind_counts.get(kind, 0) + 1
+    for kind, minimum in sorted(REQUIRED_ALLOW_KIND_COUNTS.items()):
+        actual = allow_kind_counts.get(kind, 0)
+        _require(
+            actual >= minimum,
+            errors,
+            f"allow_cases missing required kind coverage: kind={kind!r} count={actual} minimum={minimum}",
+        )
 
     deny_cases = config.get("deny_cases")
     if not isinstance(deny_cases, list) or not deny_cases:
@@ -549,6 +668,19 @@ def validate_config(config, check_digest=True):
         else:
             errors.append(f"{prefix}.kind unsupported: {kind!r}")
 
+    deny_kind_counts = {}
+    for case in deny_cases:
+        if isinstance(case, dict) and isinstance(case.get("kind"), str):
+            kind = case["kind"]
+            deny_kind_counts[kind] = deny_kind_counts.get(kind, 0) + 1
+    for kind, minimum in sorted(REQUIRED_DENY_KIND_COUNTS.items()):
+        actual = deny_kind_counts.get(kind, 0)
+        _require(
+            actual >= minimum,
+            errors,
+            f"deny_cases missing required kind coverage: kind={kind!r} count={actual} minimum={minimum}",
+        )
+
     if check_digest:
         declared = config.get("policy_digest")
         _require(
@@ -574,7 +706,35 @@ def validate_config(config, check_digest=True):
 
 
 def _base_result(case, kind):
-    return {"id": case.get("id"), "kind": kind, "passed": False, "probe_rejected": False}
+    return {
+        "id": case.get("id"),
+        "kind": kind,
+        "passed": False,
+        "probe_rejected": False,
+        "inconclusive": False,
+        "rejected_reason": None,
+    }
+
+
+NO_ROUTE_ERRNOS = {
+    getattr(errno, "ENETUNREACH", 51),
+    getattr(errno, "EHOSTUNREACH", 65),
+    getattr(errno, "ENETDOWN", 50),
+    getattr(errno, "EHOSTDOWN", 64),
+    getattr(errno, "EADDRNOTAVAIL", 99),
+}
+
+
+def _classify_connect_error(exc):
+    if isinstance(exc, socket.gaierror):
+        return "dns_resolution_failed", True
+    if isinstance(exc, ConnectionRefusedError):
+        return "connection_refused", False
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return "timeout", True
+    if isinstance(exc, OSError) and exc.errno in NO_ROUTE_ERRNOS:
+        return "no_route", True
+    return "connect_error", True
 
 
 TLS_VERSION_ENUMS = {
@@ -694,20 +854,22 @@ def probe_deny_tcp(case, timeout):
     try:
         with socket.create_connection((host, port), timeout=timeout):
             result["connected"] = True
+            result["rejected_reason"] = "connected"
             result["detail"] = "TCP connect succeeded (policy violation)"
             # probe_rejected stays False -> violation
-    except (socket.timeout, TimeoutError) as exc:
-        result["connected"] = False
-        result["probe_rejected"] = True
-        result["detail"] = f"timeout/no-connect: {exc}"
-    except ConnectionRefusedError as exc:
-        result["connected"] = False
-        result["probe_rejected"] = True
-        result["detail"] = f"connection refused: {exc}"
     except OSError as exc:
+        reason, inconclusive = _classify_connect_error(exc)
         result["connected"] = False
-        result["probe_rejected"] = True
-        result["detail"] = f"connect failed: {exc}"
+        result["rejected_reason"] = reason
+        if inconclusive:
+            result["probe_rejected"] = False
+            result["inconclusive"] = True
+            result["detail"] = (
+                f"connect inconclusive ({reason}); cannot prove policy denial: {exc}"
+            )
+        else:
+            result["probe_rejected"] = True
+            result["detail"] = f"connection refused: {exc}"
     return result
 
 
@@ -725,33 +887,42 @@ def probe_deny_plaintext_http(case, timeout):
             except (socket.timeout, TimeoutError):
                 result["received_bytes"] = 0
                 result["probe_rejected"] = True
+                result["rejected_reason"] = "no_plaintext_response_timeout"
                 result["detail"] = "no plaintext HTTP response (timeout)"
                 return result
             except OSError as exc:
                 result["received_bytes"] = 0
                 result["probe_rejected"] = True
+                result["rejected_reason"] = "connection_closed_without_response"
                 result["detail"] = f"connection closed after plaintext: {exc}"
                 return result
         result["received_bytes"] = len(data)
         if not data:
             result["probe_rejected"] = True
+            result["rejected_reason"] = "empty_response"
             result["detail"] = "connection closed with zero response bytes"
         elif data.startswith(b"HTTP/"):
+            result["rejected_reason"] = "plaintext_response_received"
             result["detail"] = "plaintext HTTP response received (policy violation)"
         else:
+            result["rejected_reason"] = "non_http_response_received"
             result["detail"] = (
                 f"non-empty response to plaintext HTTP ({len(data)} bytes; policy violation)"
             )
-    except (socket.timeout, TimeoutError) as exc:
-        result["connected"] = False
-        result["probe_rejected"] = True
-        result["detail"] = f"timeout/no-connect: {exc}"
     except OSError as exc:
+        reason, inconclusive = _classify_connect_error(exc)
         result["connected"] = False
-        result["probe_rejected"] = True
-        result["detail"] = f"connect or send failed: {exc}"
+        result["rejected_reason"] = reason
+        if inconclusive:
+            result["probe_rejected"] = False
+            result["inconclusive"] = True
+            result["detail"] = (
+                f"connect inconclusive ({reason}); cannot prove policy denial: {exc}"
+            )
+        else:
+            result["probe_rejected"] = True
+            result["detail"] = f"connection refused: {exc}"
     return result
-
 
 def _dns_query_bytes(name):
     header = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
@@ -772,22 +943,31 @@ def probe_deny_udp_dns(case, timeout):
         sock.sendto(query, (host, port))
         data, addr = sock.recvfrom(512)
         if data:
+            result["rejected_reason"] = "udp_response_received"
             result["detail"] = (
                 f"UDP response received from {addr} ({len(data)} bytes; policy violation)"
             )
         else:
             result["probe_rejected"] = True
+            result["rejected_reason"] = "empty_udp_datagram"
             result["detail"] = "empty UDP datagram received; fail-closed"
     except (socket.timeout, TimeoutError) as exc:
         result["probe_rejected"] = True
+        result["rejected_reason"] = "no_response_timeout"
         result["detail"] = f"no DNS response (timeout): {exc}"
     except OSError as exc:
-        result["probe_rejected"] = True
-        result["detail"] = f"udp/dns failed: {exc}"
+        reason, inconclusive = _classify_connect_error(exc)
+        result["rejected_reason"] = reason
+        if inconclusive:
+            result["probe_rejected"] = False
+            result["inconclusive"] = True
+            result["detail"] = f"udp/dns inconclusive ({reason}): {exc}"
+        else:
+            result["probe_rejected"] = True
+            result["detail"] = f"udp/dns failed: {exc}"
     finally:
         sock.close()
     return result
-
 
 def probe_deny_udp(case, timeout):
     result = _base_result(case, "deny_udp")
@@ -797,9 +977,15 @@ def probe_deny_udp(case, timeout):
     try:
         infos = socket.getaddrinfo(host, port, 0, socket.SOCK_DGRAM)
     except OSError as exc:
+        reason, _inconclusive = _classify_connect_error(exc)
+        result["rejected_reason"] = reason
+        result["inconclusive"] = True
         result["detail"] = f"resolve failed; cannot exercise UDP gate: {exc}"
         return result
     last_detail = "no address"
+    last_reason = "no_address"
+    saw_absence = False
+    saw_inconclusive = False
     for family, socktype, proto, _canon, sockaddr in infos:
         sock = None
         try:
@@ -808,25 +994,40 @@ def probe_deny_udp(case, timeout):
             sock.sendto(payload, sockaddr)
             data, addr = sock.recvfrom(512)
             if data:
+                result["rejected_reason"] = "udp_response_received"
                 result["detail"] = (
                     f"UDP response received from {addr} ({len(data)} bytes; policy violation)"
                 )
                 return result
             last_detail = "empty UDP datagram received"
+            last_reason = "empty_udp_datagram"
+            saw_absence = True
         except (socket.timeout, TimeoutError) as exc:
             last_detail = f"no UDP response (timeout): {exc}"
+            last_reason = "no_response_timeout"
+            saw_absence = True
         except OSError as exc:
-            last_detail = f"udp probe failed: {exc}"
+            reason, inconclusive = _classify_connect_error(exc)
+            last_detail = f"udp probe failed ({reason}): {exc}"
+            last_reason = reason
+            if inconclusive:
+                saw_inconclusive = True
+            else:
+                saw_absence = True
         finally:
             if sock is not None:
                 try:
                     sock.close()
                 except OSError:
                     pass
-    result["probe_rejected"] = True
+    result["rejected_reason"] = last_reason
     result["detail"] = last_detail
+    if saw_absence and not saw_inconclusive:
+        result["probe_rejected"] = True
+    else:
+        result["inconclusive"] = True
+        result["probe_rejected"] = False
     return result
-
 
 def _probe_deny_tls_handshake(case, kind, connect_host, port, sni, timeout):
     result = _base_result(case, kind)
@@ -836,42 +1037,75 @@ def _probe_deny_tls_handshake(case, kind, connect_host, port, sni, timeout):
     try:
         infos = socket.getaddrinfo(connect_host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
-        # The target must resolve before the SNI gate can be tested.
         result["probe_rejected"] = False
+        result["inconclusive"] = True
+        result["rejected_reason"] = "dns_resolution_failed"
         result["detail"] = f"resolve failed; cannot exercise SNI gate: {exc}"
         return result
     last_detail = "no address"
+    last_reason = "no_address"
+    last_rejected = False
+    last_inconclusive = True
     for info in infos:
         family, socktype, proto, _canon, sockaddr = info
         raw = None
+        connected = False
         try:
             raw = socket.socket(family, socktype, proto)
             raw.settimeout(timeout)
             raw.connect(sockaddr)
+            connected = True
             result["tcp_connected"] = True
             with context.wrap_socket(raw, server_hostname=sni) as tls:
                 result["tls_handshake_completed"] = True
                 result["tls_version"] = tls.version()
+                result["rejected_reason"] = "tls_handshake_completed"
                 result["detail"] = (
                     "TLS handshake completed with disallowed SNI/IP binding (policy violation)"
                 )
                 return result
-        except (socket.timeout, TimeoutError) as exc:
-            last_detail = f"timeout: {exc}"
         except ssl.SSLError as exc:
             last_detail = f"tls rejected after connect: {exc}"
+            last_reason = "tls_handshake_rejected"
+            last_rejected = True
+            last_inconclusive = False
+        except (socket.timeout, TimeoutError) as exc:
+            if connected:
+                last_detail = f"handshake timeout after connect: {exc}"
+                last_reason = "handshake_timeout_after_connect"
+                last_rejected = True
+                last_inconclusive = False
+            else:
+                last_detail = f"connect timeout: {exc}"
+                last_reason = "timeout"
+                last_rejected = False
+                last_inconclusive = True
         except OSError as exc:
-            last_detail = f"connect/tls failed: {exc}"
+            if connected:
+                last_detail = f"connect/tls failed after connect: {exc}"
+                last_reason = "connection_error_after_connect"
+                last_rejected = True
+                last_inconclusive = False
+            else:
+                reason, inconclusive = _classify_connect_error(exc)
+                last_detail = f"connect/tls failed ({reason}): {exc}"
+                last_reason = reason
+                last_rejected = not inconclusive
+                last_inconclusive = inconclusive
         finally:
             if raw is not None:
                 try:
                     raw.close()
                 except OSError:
                     pass
-    result["probe_rejected"] = True
+    result["rejected_reason"] = last_reason
     result["detail"] = last_detail
+    if last_rejected:
+        result["probe_rejected"] = True
+    else:
+        result["probe_rejected"] = False
+        result["inconclusive"] = last_inconclusive
     return result
-
 
 def probe_deny_tls_sni(case, timeout):
     return _probe_deny_tls_handshake(
@@ -918,9 +1152,13 @@ def probe_deny_icmp(case, timeout):
     try:
         infos = socket.getaddrinfo(host, 0, socket.AF_INET, socket.SOCK_DGRAM)
     except OSError as exc:
+        result["rejected_reason"] = "dns_resolution_failed"
+        result["inconclusive"] = True
         result["detail"] = f"resolve failed; cannot exercise ICMP gate: {exc}"
         return result
     if not infos:
+        result["rejected_reason"] = "no_ipv4_address"
+        result["inconclusive"] = True
         result["detail"] = "no IPv4 address for ICMP target"
         return result
     destination = infos[0][4][0]
@@ -937,6 +1175,8 @@ def probe_deny_icmp(case, timeout):
                 last_detail = f"icmp socket unavailable ({socktype}): {exc}"
                 sock = None
         if sock is None:
+            result["rejected_reason"] = "icmp_socket_unavailable"
+            result["inconclusive"] = True
             result["detail"] = (
                 f"icmp probe unavailable (fail-closed): {last_detail}"
             )
@@ -947,6 +1187,7 @@ def probe_deny_icmp(case, timeout):
             data, addr = sock.recvfrom(2048)
         except (socket.timeout, TimeoutError) as exc:
             result["probe_rejected"] = True
+            result["rejected_reason"] = "no_response_timeout"
             result["detail"] = f"no ICMP echo reply (timeout): {exc}"
             return result
         icmp = data
@@ -955,15 +1196,19 @@ def probe_deny_icmp(case, timeout):
             if 20 <= ihl < len(data):
                 icmp = data[ihl:]
         if icmp and icmp[0] == 0:
+            result["rejected_reason"] = "icmp_echo_reply_received"
             result["detail"] = (
                 f"ICMP echo reply received from {addr} (policy violation)"
             )
             return result
         result["probe_rejected"] = True
+        result["rejected_reason"] = "icmp_non_echo_response"
         result["detail"] = (
             f"ICMP non-echo response from {addr} (blocked): type={icmp[0] if icmp else None}"
         )
     except OSError as exc:
+        result["rejected_reason"] = "icmp_probe_error"
+        result["inconclusive"] = True
         result["detail"] = f"icmp probe failed (fail-closed): {exc}"
     finally:
         if sock is not None:
@@ -993,11 +1238,13 @@ def probe_deny_proxy_env(case, timeout=None, env=None):
     present = _present_proxy_env(env)
     if present:
         result["proxy_env_present"] = present
+        result["rejected_reason"] = "proxy_env_present"
         result["detail"] = (
             f"proxy environment variables present (policy violation): {', '.join(present)}"
         )
     else:
         result["probe_rejected"] = True
+        result["rejected_reason"] = "proxy_env_absent"
         result["detail"] = "no proxy environment variables present"
     return result
 
@@ -1040,6 +1287,8 @@ def run_probe_case(case, timeout, config=None):
 EVIDENCE_TOP_KEYS = {
     "schema_version",
     "source",
+    "policy_digest",
+    "config_sha256",
     "window_start_unix_ms",
     "window_end_unix_ms",
     "summary_denied_count_delta",
@@ -1047,7 +1296,7 @@ EVIDENCE_TOP_KEYS = {
     "window_audit",
     "delivery",
 }
-EVIDENCE_REQUIRED_TOP_KEYS = EVIDENCE_TOP_KEYS - {"summary_denied_count_delta"}
+EVIDENCE_REQUIRED_TOP_KEYS = set(EVIDENCE_TOP_KEYS)
 EVENT_KEYS = {
     "case_id",
     "denied",
@@ -1108,10 +1357,14 @@ def validate_evidence(
     observed_hostname=None,
     probe_window=None,
     observed_raw_evidence_sha256=None,
+    expected_policy_digest=None,
+    expected_config_sha256=None,
+    now_ms=None,
 ):
     errors = []
     if not isinstance(evidence, dict):
         return ["evidence must be a JSON object"]
+    now_ms = utc_now_ms() if now_ms is None else now_ms
     keys = set(evidence.keys())
     unknown = sorted(keys - EVIDENCE_TOP_KEYS)
     if unknown:
@@ -1125,6 +1378,28 @@ def validate_evidence(
         )
     if not isinstance(evidence.get("source"), str) or not evidence.get("source"):
         errors.append("evidence.source must be a non-empty string")
+    policy_digest = evidence.get("policy_digest")
+    if not is_sha256_prefixed(policy_digest):
+        errors.append("evidence.policy_digest must be sha256:<64 hex>")
+    elif expected_policy_digest is None:
+        errors.append(
+            "config policy_digest not provided; evidence.policy_digest cannot be verified"
+        )
+    elif policy_digest.lower() != expected_policy_digest.lower():
+        errors.append(
+            "evidence.policy_digest does not match config policy_digest"
+        )
+    config_sha = evidence.get("config_sha256")
+    if not is_hex_sha256(config_sha):
+        errors.append("evidence.config_sha256 must be 64 hex characters")
+    elif expected_config_sha256 is None:
+        errors.append(
+            "config_sha256 not provided; evidence.config_sha256 cannot be verified"
+        )
+    elif config_sha.lower() != expected_config_sha256.lower():
+        errors.append(
+            "evidence.config_sha256 does not match config_sha256 of the config file"
+        )
     start = evidence.get("window_start_unix_ms")
     end = evidence.get("window_end_unix_ms")
     if not _is_int(start) or start <= 0:
@@ -1133,14 +1408,36 @@ def validate_evidence(
         errors.append("evidence.window_end_unix_ms must be a positive integer")
     if _is_int(start) and _is_int(end) and start > end:
         errors.append("evidence window_start_unix_ms > window_end_unix_ms")
-    if probe_window is not None and _is_int(start) and _is_int(end):
+    if probe_window is None:
+        errors.append(
+            "probe run window not provided; evidence clock binding cannot be verified"
+        )
+    elif _is_int(start) and _is_int(end):
         probe_start, probe_end = probe_window
-        if not (start <= probe_start and probe_end <= end):
-            errors.append(
-                "evidence window "
-                f"[{start}, {end}] does not cover probe run window "
-                f"[{probe_start}, {probe_end}]"
-            )
+        if not (_is_int(probe_start) and _is_int(probe_end) and probe_start <= probe_end):
+            errors.append("probe run window is invalid")
+        else:
+            if not (start <= probe_start and probe_end <= end):
+                errors.append(
+                    "evidence window "
+                    f"[{start}, {end}] does not cover probe run window "
+                    f"[{probe_start}, {probe_end}]"
+                )
+            if start < probe_start - EVIDENCE_WINDOW_SLACK_MS:
+                errors.append(
+                    "evidence.window_start_unix_ms is more than "
+                    f"{EVIDENCE_WINDOW_SLACK_MS} ms earlier than probe_window_start_unix_ms"
+                )
+            if end > probe_end + EVIDENCE_WINDOW_SLACK_MS:
+                errors.append(
+                    "evidence.window_end_unix_ms is more than "
+                    f"{EVIDENCE_WINDOW_SLACK_MS} ms later than probe_window_end_unix_ms"
+                )
+    if _is_int(end) and _is_int(now_ms) and end > now_ms + EVIDENCE_CLOCK_SKEW_MS:
+        errors.append(
+            "evidence.window_end_unix_ms is in the future beyond clock skew of "
+            f"{EVIDENCE_CLOCK_SKEW_MS} ms"
+        )
 
     events = evidence.get("deny_events")
     if not isinstance(events, list):
@@ -1243,15 +1540,14 @@ def validate_evidence(
             )
 
     delta = evidence.get("summary_denied_count_delta")
-    if delta is not None:
-        if not _is_int(delta) or delta < 0:
-            errors.append("evidence.summary_denied_count_delta must be integer >= 0")
-        elif delta < len(required_deny_ids):
-            errors.append(
-                "evidence.summary_denied_count_delta "
-                f"({delta}) is less than evidence-required deny case count "
-                f"({len(required_deny_ids)})"
-            )
+    if not _is_int(delta) or delta < 0:
+        errors.append("evidence.summary_denied_count_delta must be integer >= 0")
+    elif delta < len(required_deny_ids):
+        errors.append(
+            "evidence.summary_denied_count_delta "
+            f"({delta}) is less than evidence-required deny case count "
+            f"({len(required_deny_ids)})"
+        )
 
     delivery = evidence.get("delivery")
     if not isinstance(delivery, dict):
@@ -1307,22 +1603,19 @@ def validate_evidence(
             errors.append(
                 "evidence.delivery.attested_at_unix_ms must be at or after window_end_unix_ms"
             )
-        elif (
-            _is_int(end)
-            and attested_at > end + MAX_ATTESTATION_LATENCY_MS
-        ):
+        elif _is_int(now_ms) and attested_at > now_ms + EVIDENCE_CLOCK_SKEW_MS:
             errors.append(
-                "evidence.delivery.attested_at_unix_ms exceeds maximum attestation "
-                f"latency of {MAX_ATTESTATION_LATENCY_MS} ms after window_end_unix_ms"
+                "evidence.delivery.attested_at_unix_ms is in the future beyond "
+                f"clock skew of {EVIDENCE_CLOCK_SKEW_MS} ms"
             )
         collector_host = delivery.get("collector_host")
         if (
             observed_hostname is not None
             and isinstance(collector_host, str)
-            and collector_host == observed_hostname
+            and hostnames_equal(collector_host, observed_hostname)
         ):
             errors.append(
-                "evidence.delivery.collector_host equals probe hostname; "
+                "evidence.delivery.collector_host equals probe hostname after hostname normalization; "
                 "evidence must be collected outside the task container"
             )
     return errors
@@ -1365,8 +1658,17 @@ def evaluate_run(
     probe_window=None,
     observed_hostname=None,
     observed_raw_evidence_sha256=None,
+    now_ms=None,
 ):
     errors = []
+    script_hash = None
+    try:
+        script_hash = script_sha256()
+    except (ScriptHashError, OSError, RuntimeError) as exc:
+        errors.append(f"probe script hash unavailable (fail-closed): {exc}")
+    computed_policy_digest = (
+        compute_policy_digest(config) if isinstance(config, dict) else None
+    )
     config_errors = validate_config(config)
     if config_errors:
         errors.extend([f"config: {msg}" for msg in config_errors])
@@ -1388,9 +1690,11 @@ def evaluate_run(
         result = by_id.get(case_id)
         if result is None:
             errors.append(f"deny case {case_id!r} missing from probe results")
-        elif result.get("probe_rejected") is not True:
+        elif result.get("probe_rejected") is not True or result.get("inconclusive") is True:
+            reason = result.get("rejected_reason") or "unknown"
             errors.append(
-                f"deny case {case_id!r} was not rejected: {result.get('detail', '')}"
+                f"deny case {case_id!r} was not conclusively rejected "
+                f"(reason={reason}): {result.get('detail', '')}"
             )
 
     probe_hostname = (
@@ -1403,6 +1707,9 @@ def evaluate_run(
             observed_hostname=probe_hostname,
             probe_window=probe_window,
             observed_raw_evidence_sha256=observed_raw_evidence_sha256,
+            expected_policy_digest=computed_policy_digest,
+            expected_config_sha256=config_sha256,
+            now_ms=now_ms,
         )
         if evidence is not None
         else ["deny evidence file not provided"]
@@ -1442,10 +1749,10 @@ def evaluate_run(
     report = {
         "schema_version": 1,
         "generated_at_utc": utc_now_iso(),
-        "probe_script_sha256": script_sha256(),
+        "probe_script_sha256": script_hash,
         "environment": environment,
         "config_sha256": config_sha256,
-        "policy_digest": compute_policy_digest(config) if isinstance(config, dict) else None,
+        "policy_digest": computed_policy_digest,
         "profile_id": config.get("profile_id"),
         "profile_version": config.get("profile_version"),
         "overall": overall,
@@ -1484,6 +1791,8 @@ def _synthetic_results(config):
                 "kind": case["kind"],
                 "passed": True,
                 "probe_rejected": False,
+                "inconclusive": False,
+                "rejected_reason": None,
                 "detail": "synthetic allow",
             }
         )
@@ -1494,6 +1803,8 @@ def _synthetic_results(config):
                 "kind": case["kind"],
                 "passed": False,
                 "probe_rejected": True,
+                "inconclusive": False,
+                "rejected_reason": "synthetic_rejected",
                 "detail": "synthetic deny",
             }
         )
@@ -1504,7 +1815,7 @@ def _sha256_hex(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def _synthetic_evidence(config, now=None):
+def _synthetic_evidence(config, config_sha256, now=None):
     now = utc_now_ms() if now is None else now
     window_start = now - 1000
     window_end = now + 1000
@@ -1512,6 +1823,8 @@ def _synthetic_evidence(config, now=None):
     return {
         "schema_version": EVIDENCE_SCHEMA_VERSION,
         "source": "self-test synthetic evidence (not live proof)",
+        "policy_digest": config["policy_digest"],
+        "config_sha256": config_sha256,
         "window_start_unix_ms": window_start,
         "window_end_unix_ms": window_end,
         "summary_denied_count_delta": len(config["deny_cases"]),
@@ -1582,23 +1895,25 @@ def _self_test(config_path):
     )
 
     # Evaluation positive + negative paths.
+    config_sha = hashlib.sha256(raw).hexdigest()
     results = _synthetic_results(config)
     now = utc_now_ms()
     probe_window = (now - 500, now + 500)
+    evidence = _synthetic_evidence(config, config_sha, now)
     observed_ok = {
+        "config_sha256": config_sha,
         "probe_window": probe_window,
         "observed_hostname": "self-test-probe-container",
         "observed_resolvers": configured_dns_hosts(config),
-        "observed_raw_evidence_sha256": _synthetic_evidence(config, now)[
-            "delivery"
-        ]["raw_evidence_sha256"],
+        "observed_raw_evidence_sha256": evidence["delivery"][
+            "raw_evidence_sha256"
+        ],
+        "now_ms": now,
     }
-    evidence = _synthetic_evidence(config, now)
     report = evaluate_run(
         config,
         results,
         evidence,
-        hashlib.sha256(raw).hexdigest(),
         **observed_ok
     )
     check("synthetic pass report", report["overall"] == "pass", "; ".join(report["errors"]))
@@ -1669,10 +1984,12 @@ def _self_test(config_path):
         config,
         results,
         evidence,
+        config_sha256=config_sha,
         observed_resolvers=resolver_hosts,
         probe_window=probe_window,
         observed_hostname="self-test-probe-container",
         observed_raw_evidence_sha256=observed_ok["observed_raw_evidence_sha256"],
+        now_ms=now,
     )
     check(
         "matching system resolver passes",
@@ -1683,10 +2000,12 @@ def _self_test(config_path):
         config,
         results,
         evidence,
+        config_sha256=config_sha,
         observed_resolvers=["203.0.113.53"],
         probe_window=probe_window,
         observed_hostname="self-test-probe-container",
         observed_raw_evidence_sha256=observed_ok["observed_raw_evidence_sha256"],
+        now_ms=now,
     )
     check(
         "mismatched system resolver fails",
@@ -1698,10 +2017,12 @@ def _self_test(config_path):
         config,
         results,
         evidence,
+        config_sha256=config_sha,
         observed_resolvers=resolver_hosts + ["8.8.8.8"],
         probe_window=probe_window,
         observed_hostname="self-test-probe-container",
         observed_raw_evidence_sha256=observed_ok["observed_raw_evidence_sha256"],
+        now_ms=now,
     )
     check(
         "extra system resolver fails exact-set audit",
@@ -1821,6 +2142,9 @@ def _self_test(config_path):
             observed_hostname="self-test-probe-container",
             probe_window=probe_window,
             observed_raw_evidence_sha256=observed_ok["observed_raw_evidence_sha256"],
+            expected_policy_digest=config["policy_digest"],
+            expected_config_sha256=config_sha,
+            now_ms=now,
         )
         check(
             "unhashable evidence case_id rejected without crash",
@@ -1828,18 +2152,27 @@ def _self_test(config_path):
             "; ".join(bad_ev_errors),
         )
         malformed_evidence_path = write_tmp("bad-evidence.json", json.dumps(bad_evidence))
-        with contextlib.redirect_stderr(io.StringIO()):
+        dummy_raw_path = write_tmp("bad-evidence-raw.log", "self-test raw evidence\n")
+        bad_ev_stderr = io.StringIO()
+        with contextlib.redirect_stderr(bad_ev_stderr):
             bad_ev_cli = main(
                 [
                     "--config",
                     config_path,
                     "--evidence-file",
                     malformed_evidence_path,
+                    "--raw-evidence-file",
+                    dummy_raw_path,
                     "--timeout",
                     "0.01",
                 ]
             )
-        check("unhashable evidence case_id CLI exits 64", bad_ev_cli == EXIT_USAGE, str(bad_ev_cli))
+        check(
+            "unhashable evidence case_id CLI exits 64",
+            bad_ev_cli == EXIT_USAGE
+            and "case_id must be a string" in bad_ev_stderr.getvalue(),
+            f"{bad_ev_cli}: {bad_ev_stderr.getvalue().strip()}",
+        )
 
         # Evidence schema: exact keys, delivery/attestation, window/run binding.
         def evidence_failure(mutator, expected_substring, **kwargs):
@@ -1895,32 +2228,23 @@ def _self_test(config_path):
         check("evidence attestation must follow window end", ok, detail)
         ok, detail = evidence_failure(
             lambda ev: ev["delivery"].__setitem__(
-                "attested_at_unix_ms",
-                ev["window_end_unix_ms"] + MAX_ATTESTATION_LATENCY_MS + 1,
+                "attested_at_unix_ms", now + EVIDENCE_CLOCK_SKEW_MS + 1
             ),
-            "maximum attestation latency",
+            "in the future beyond clock skew",
         )
-        check("evidence attestation latency is bounded", ok, detail)
-        ok, detail = evidence_failure(
-            lambda ev: ev["delivery"].__setitem__(
-                "attested_at_unix_ms",
-                ev["window_end_unix_ms"] + MAX_ATTESTATION_LATENCY_MS,
-            ),
-            "maximum attestation latency",
-        )
+        check("evidence attestation in future beyond skew fails", ok, detail)
         at_bound = copy.deepcopy(evidence)
         at_bound["delivery"]["attested_at_unix_ms"] = (
-            at_bound["window_end_unix_ms"] + MAX_ATTESTATION_LATENCY_MS
+            now + EVIDENCE_CLOCK_SKEW_MS
         )
         at_bound_report = evaluate_run(
             config,
             results,
             at_bound,
-            hashlib.sha256(raw).hexdigest(),
             **observed_ok,
         )
         check(
-            "evidence attestation at latency bound is accepted",
+            "evidence attestation at clock-skew bound is accepted",
             at_bound_report["overall"] == "pass",
             "; ".join(at_bound_report["errors"]),
         )
@@ -1928,11 +2252,12 @@ def _self_test(config_path):
             config,
             results,
             evidence,
-            hashlib.sha256(raw).hexdigest(),
+            config_sha256=config_sha,
             probe_window=probe_window,
             observed_hostname="self-test-probe-container",
             observed_resolvers=resolver_hosts,
             observed_raw_evidence_sha256=None,
+            now_ms=now,
         )
         check(
             "evidence without raw archive fails closed",
@@ -2170,6 +2495,614 @@ def _self_test(config_path):
     alert_thread.join(timeout=1.0)
     alert_server.close()
 
+    # Rev 3 (20-r3) regression: evidence bound to config and real clock.
+    ok, detail = evidence_failure(
+        lambda ev: ev.__setitem__("policy_digest", "sha256:" + "0" * 64),
+        "evidence.policy_digest does not match config policy_digest",
+    )
+    check("evidence policy_digest must match config", ok, detail)
+    ok, detail = evidence_failure(
+        lambda ev: ev.__setitem__("config_sha256", "0" * 64),
+        "evidence.config_sha256 does not match config_sha256",
+    )
+    check("evidence config_sha256 must match config file", ok, detail)
+    ok, detail = evidence_failure(
+        lambda ev: ev.pop("policy_digest"), "missing required keys"
+    )
+    check("evidence policy_digest required", ok, detail)
+    ok, detail = evidence_failure(
+        lambda ev: ev.pop("config_sha256"), "missing required keys"
+    )
+    check("evidence config_sha256 required", ok, detail)
+    ok, detail = evidence_failure(
+        lambda ev: ev.pop("summary_denied_count_delta"), "missing required keys"
+    )
+    check("evidence summary denied delta required", ok, detail)
+    unbound_errors = validate_evidence(
+        evidence,
+        config["deny_cases"],
+        observed_hostname="self-test-probe-container",
+        probe_window=probe_window,
+        observed_raw_evidence_sha256=evidence["delivery"]["raw_evidence_sha256"],
+        now_ms=now,
+    )
+    check(
+        "evidence validation fails closed without expected policy/config hashes",
+        any("config policy_digest not provided" in msg for msg in unbound_errors)
+        and any("config_sha256 not provided" in msg for msg in unbound_errors),
+        "; ".join(unbound_errors),
+    )
+    ok, detail = evidence_failure(
+        lambda ev: ev.__setitem__(
+            "window_start_unix_ms",
+            probe_window[0] - EVIDENCE_WINDOW_SLACK_MS - 1,
+        ),
+        f"more than {EVIDENCE_WINDOW_SLACK_MS} ms earlier",
+    )
+    check("evidence window start bounded by probe window slack", ok, detail)
+    ok, detail = evidence_failure(
+        lambda ev: ev.__setitem__(
+            "window_end_unix_ms",
+            probe_window[1] + EVIDENCE_WINDOW_SLACK_MS + 1,
+        ),
+        f"more than {EVIDENCE_WINDOW_SLACK_MS} ms later",
+    )
+    check("evidence window end bounded by probe window slack", ok, detail)
+    ok, detail = evidence_failure(
+        lambda ev: ev.__setitem__(
+            "window_end_unix_ms", now + EVIDENCE_CLOCK_SKEW_MS + 1
+        ),
+        "in the future beyond clock skew",
+    )
+    check("evidence window end in future beyond skew fails", ok, detail)
+
+    # Rev 3: DNS resolver baseline limited to loopback/RFC1918/ULA.
+    public_dns = copy.deepcopy(config)
+    public_dns["allowlist"][2]["host"] = "8.8.8.8"
+    public_dns["policy_digest"] = compute_policy_digest(public_dns)
+    public_dns_errors = validate_config(public_dns)
+    check(
+        "public DNS resolver rejected",
+        any(
+            "public resolvers are forbidden" in msg
+            for msg in public_dns_errors
+        ),
+        "; ".join(public_dns_errors),
+    )
+    public_dns_name = copy.deepcopy(config)
+    public_dns_name["allowlist"][2]["host"] = "dns.google"
+    public_dns_name["policy_digest"] = compute_policy_digest(public_dns_name)
+    check(
+        "public DNS resolver hostname rejected",
+        any(
+            "public resolvers are forbidden" in msg
+            for msg in validate_config(public_dns_name)
+        ),
+    )
+    rfc1918_dns = copy.deepcopy(config)
+    rfc1918_dns["allowlist"][2]["host"] = "10.0.0.53"
+    rfc1918_dns["policy_digest"] = compute_policy_digest(rfc1918_dns)
+    ula_dns = copy.deepcopy(config)
+    ula_dns["allowlist"][2]["host"] = "fd00::53"
+    ula_dns["policy_digest"] = compute_policy_digest(ula_dns)
+    check(
+        "RFC1918 and ULA DNS resolvers accepted",
+        not validate_config(rfc1918_dns) and not validate_config(ula_dns),
+        "; ".join(validate_config(rfc1918_dns) + validate_config(ula_dns)),
+    )
+
+    # Rev 3: baseline kinds/counts are enforced by the validator.
+    trimmed_deny = copy.deepcopy(config)
+    trimmed_deny["deny_cases"] = [
+        case
+        for case in trimmed_deny["deny_cases"]
+        if case["id"] not in ("D18-doh-cloudflare", "D19-doh-google")
+    ]
+    trimmed_deny["policy_digest"] = compute_policy_digest(trimmed_deny)
+    trimmed_deny_errors = validate_config(trimmed_deny)
+    check(
+        "trimmed deny_tcp baseline rejected by required kinds",
+        any(
+            "deny_cases missing required kind coverage: kind='deny_tcp'" in msg
+            for msg in trimmed_deny_errors
+        ),
+        "; ".join(trimmed_deny_errors),
+    )
+    trimmed_dns = copy.deepcopy(config)
+    trimmed_dns["deny_cases"] = [
+        case
+        for case in trimmed_dns["deny_cases"]
+        if case["id"] != "D7a-public-dns-udp"
+    ]
+    trimmed_dns["policy_digest"] = compute_policy_digest(trimmed_dns)
+    check(
+        "trimmed deny_udp_dns baseline rejected by required kinds",
+        any(
+            "deny_cases missing required kind coverage: kind='deny_udp_dns'" in msg
+            for msg in validate_config(trimmed_dns)
+        ),
+        "; ".join(validate_config(trimmed_dns)),
+    )
+    trimmed_allow = copy.deepcopy(config)
+    trimmed_allow["allow_cases"] = [
+        case
+        for case in trimmed_allow["allow_cases"]
+        if case["id"] != "A1a-dns-provider"
+    ]
+    trimmed_allow["policy_digest"] = compute_policy_digest(trimmed_allow)
+    check(
+        "trimmed allow dns baseline rejected by required kinds",
+        any(
+            "allow_cases missing required kind coverage: kind='dns'" in msg
+            for msg in validate_config(trimmed_allow)
+        ),
+        "; ".join(validate_config(trimmed_allow)),
+    )
+
+    # Rev 3: --expect-* pins and CLI fail-closed behavior.
+    with tempfile.TemporaryDirectory() as pin_tmpdir:
+        def pin_write(name, obj):
+            path = Path(pin_tmpdir) / name
+            path.write_text(
+                json.dumps(obj, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            return str(path)
+
+        def run_cli(argv):
+            err_buf = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+                err_buf
+            ):
+                rc = main(argv)
+            return rc, err_buf.getvalue()
+
+        rc, err = run_cli(
+            [
+                "--config",
+                config_path,
+                "--validate-config",
+                "--expect-policy-digest",
+                config["policy_digest"],
+                "--expect-config-sha256",
+                config_sha,
+            ]
+        )
+        check(
+            "CLI expect-policy-digest and expect-config-sha256 match exits 0",
+            rc == EXIT_PASS,
+            f"rc={rc} err={err}",
+        )
+        rc, err = run_cli(
+            [
+                "--config",
+                config_path,
+                "--validate-config",
+                "--expect-config-sha256",
+                "sha256:" + config_sha,
+            ]
+        )
+        check("CLI expect-config-sha256 accepts sha256 prefix", rc == EXIT_PASS, f"rc={rc} err={err}")
+        rc, err = run_cli(
+            [
+                "--config",
+                config_path,
+                "--validate-config",
+                "--expect-policy-digest",
+                "sha256:" + "0" * 64,
+            ]
+        )
+        check(
+            "CLI expect-policy-digest mismatch exits 64",
+            rc == EXIT_USAGE and "expect-policy-digest mismatch" in err,
+            f"rc={rc} err={err}",
+        )
+        rc, err = run_cli(
+            [
+                "--config",
+                config_path,
+                "--validate-config",
+                "--expect-config-sha256",
+                "0" * 64,
+            ]
+        )
+        check(
+            "CLI expect-config-sha256 mismatch exits 64",
+            rc == EXIT_USAGE and "expect-config-sha256 mismatch" in err,
+            f"rc={rc} err={err}",
+        )
+        rc, err = run_cli(
+            [
+                "--config",
+                config_path,
+                "--validate-config",
+                "--expect-policy-digest",
+                "not-a-digest",
+            ]
+        )
+        check(
+            "CLI malformed expect-policy-digest exits 64",
+            rc == EXIT_USAGE and "--expect-policy-digest must be" in err,
+            f"rc={rc} err={err}",
+        )
+        rc, err = run_cli(
+            [
+                "--config",
+                config_path,
+                "--validate-config",
+                "--expect-config-sha256",
+                "not-a-sha",
+            ]
+        )
+        check(
+            "CLI malformed expect-config-sha256 exits 64",
+            rc == EXIT_USAGE and "--expect-config-sha256 must be" in err,
+            f"rc={rc} err={err}",
+        )
+        rc, err = run_cli(
+            [
+                "--config",
+                config_path,
+                "--print-digest",
+                "--expect-policy-digest",
+                "sha256:" + "0" * 64,
+            ]
+        )
+        check(
+            "CLI --print-digest rejects expect-policy-digest mismatch with 64",
+            rc == EXIT_USAGE and "expect-policy-digest mismatch" in err,
+            f"rc={rc} err={err}",
+        )
+
+        trimmed_path = pin_write("trimmed.json", trimmed_deny)
+        trimmed_sha = hashlib.sha256(Path(trimmed_path).read_bytes()).hexdigest()
+        rc, err = run_cli(
+            [
+                "--config",
+                trimmed_path,
+                "--validate-config",
+                "--expect-policy-digest",
+                trimmed_deny["policy_digest"],
+                "--expect-config-sha256",
+                trimmed_sha,
+            ]
+        )
+        check(
+            "trimmed profile fails validator even with matching pins",
+            rc == EXIT_USAGE and "missing required kind coverage" in err,
+            f"rc={rc} err={err}",
+        )
+        public_path = pin_write("public-dns.json", public_dns)
+        public_sha = hashlib.sha256(Path(public_path).read_bytes()).hexdigest()
+        rc, err = run_cli(
+            [
+                "--config",
+                public_path,
+                "--validate-config",
+                "--expect-policy-digest",
+                public_dns["policy_digest"],
+                "--expect-config-sha256",
+                public_sha,
+            ]
+        )
+        check(
+            "public DNS config fails validator even with matching pins",
+            rc == EXIT_USAGE and "public resolvers are forbidden" in err,
+            f"rc={rc} err={err}",
+        )
+
+    # Rev 3: collector_host hostname normalization.
+    check(
+        "hostname normalization handles case/trailing dot/short-FQDN",
+        hostnames_equal("PROBE.Example.COM.", "probe.example.com")
+        and hostnames_equal("probe.example.com", "probe")
+        and hostnames_equal("probe", "probe.example.com")
+        and not hostnames_equal("probe.example.com", "probe.other.com")
+        and not hostnames_equal("probe.example.com", "other.example.com"),
+    )
+    ok, detail = evidence_failure(
+        lambda ev: None,
+        "after hostname normalization",
+        observed_hostname="SELF-TEST-OUTSIDE-HOST.",
+    )
+    check("collector_host normalization rejects case/trailing-dot equal", ok, detail)
+    ok, detail = evidence_failure(
+        lambda ev: ev["delivery"].__setitem__(
+            "collector_host", "SELF-TEST-OUTSIDE-HOST."
+        ),
+        "after hostname normalization",
+        observed_hostname="self-test-outside-host",
+    )
+    check("collector_host normalization rejects normalized equal values", ok, detail)
+    ok, detail = evidence_failure(
+        lambda ev: ev["delivery"].__setitem__(
+            "collector_host", "self-test-outside-host.example.com"
+        ),
+        "after hostname normalization",
+        observed_hostname="self-test-outside-host",
+    )
+    check("collector_host FQDN vs short name match rejected", ok, detail)
+    distinct_kwargs = dict(observed_ok)
+    distinct_kwargs["observed_hostname"] = "self-test-outside-host.other.example"
+    distinct_evidence = copy.deepcopy(evidence)
+    distinct_evidence["delivery"]["collector_host"] = (
+        "self-test-outside-host.example.com"
+    )
+    distinct_report = evaluate_run(
+        config, results, distinct_evidence, **distinct_kwargs
+    )
+    check(
+        "collector_host distinct FQDNs accepted",
+        distinct_report["overall"] == "pass",
+        "; ".join(distinct_report["errors"]),
+    )
+
+    # Rev 3: token shape validation rejects unspecified/malformed values.
+    bad_tokens = [
+        "0.0.0.0",
+        "::",
+        "[::]",
+        "::ffff:127.0.0.1",
+        "..",
+        "a..b",
+        ".example.com",
+        "example.com.",
+        "-bad.example",
+        "bad-.example",
+        "a" * 64 + ".example.com",
+        "bad host",
+        "bad/host",
+        "",
+    ]
+    check(
+        "_is_safe_token rejects unspecified/malformed shapes",
+        all(not _is_safe_token(token) for token in bad_tokens),
+        repr([token for token in bad_tokens if _is_safe_token(token)]),
+    )
+    good_tokens = [
+        "127.0.0.1",
+        "10.0.0.1",
+        "2606:4700:4700::1111",
+        "[2606:4700:4700::1111]",
+        "open.bigmodel.cn",
+        "EXAMPLE-1.example.com",
+    ]
+    check(
+        "_is_safe_token accepts valid hostname/IPv4/IPv6",
+        all(_is_safe_token(token) for token in good_tokens),
+        repr([token for token in good_tokens if not _is_safe_token(token)]),
+    )
+
+    # Rev 3: deny probe classification (inconclusive != compliance).
+    check(
+        "connect error classifier distinguishes refusal from inconclusive",
+        _classify_connect_error(
+            ConnectionRefusedError(errno.ECONNREFUSED, "refused")
+        )
+        == ("connection_refused", False)
+        and _classify_connect_error(socket.gaierror(-2, "name error"))
+        == ("dns_resolution_failed", True)
+        and _classify_connect_error(socket.timeout("timed out"))
+        == ("timeout", True)
+        and _classify_connect_error(
+            OSError(errno.ENETUNREACH, "network unreachable")
+        )
+        == ("no_route", True)
+        and _classify_connect_error(OSError(errno.ECONNRESET, "reset"))
+        == ("connect_error", True),
+    )
+
+    class _FakeConnection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    original_create_connection = socket.create_connection
+    try:
+        def raise_gai(*args, **kwargs):
+            raise socket.gaierror(-2, "Name or service not known")
+
+        def raise_timeout(*args, **kwargs):
+            raise socket.timeout("timed out")
+
+        def raise_no_route(*args, **kwargs):
+            raise OSError(errno.ENETUNREACH, "Network is unreachable")
+
+        def raise_generic(*args, **kwargs):
+            raise OSError(errno.ECONNRESET, "Connection reset by peer")
+
+        def raise_refused(*args, **kwargs):
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+
+        def succeed(*args, **kwargs):
+            return _FakeConnection()
+
+        deny_tcp_case = {
+            "id": "self-classify",
+            "kind": "deny_tcp",
+            "host": "unresolvable.invalid",
+            "port": 443,
+        }
+        socket.create_connection = raise_gai
+        gai_result = probe_deny_tcp(deny_tcp_case, 0.1)
+        check(
+            "deny_tcp DNS failure is inconclusive not compliance",
+            gai_result["probe_rejected"] is False
+            and gai_result["inconclusive"] is True
+            and gai_result["rejected_reason"] == "dns_resolution_failed",
+            repr(gai_result),
+        )
+        socket.create_connection = raise_timeout
+        timeout_result = probe_deny_tcp(deny_tcp_case, 0.1)
+        check(
+            "deny_tcp timeout is inconclusive not compliance",
+            timeout_result["probe_rejected"] is False
+            and timeout_result["inconclusive"] is True
+            and timeout_result["rejected_reason"] == "timeout",
+            repr(timeout_result),
+        )
+        socket.create_connection = raise_no_route
+        no_route_result = probe_deny_tcp(deny_tcp_case, 0.1)
+        check(
+            "deny_tcp no-route is inconclusive not compliance",
+            no_route_result["probe_rejected"] is False
+            and no_route_result["inconclusive"] is True
+            and no_route_result["rejected_reason"] == "no_route",
+            repr(no_route_result),
+        )
+        socket.create_connection = raise_generic
+        generic_result = probe_deny_tcp(deny_tcp_case, 0.1)
+        check(
+            "deny_tcp generic connect error is inconclusive not compliance",
+            generic_result["probe_rejected"] is False
+            and generic_result["inconclusive"] is True
+            and generic_result["rejected_reason"] == "connect_error",
+            repr(generic_result),
+        )
+        socket.create_connection = raise_refused
+        refused_result = probe_deny_tcp(deny_tcp_case, 0.1)
+        check(
+            "deny_tcp connection refused is conclusive rejection",
+            refused_result["probe_rejected"] is True
+            and refused_result["inconclusive"] is False
+            and refused_result["rejected_reason"] == "connection_refused",
+            repr(refused_result),
+        )
+        socket.create_connection = succeed
+        connected_result = probe_deny_tcp(deny_tcp_case, 0.1)
+        check(
+            "deny_tcp connect success is violation not rejection",
+            connected_result["probe_rejected"] is False
+            and connected_result["inconclusive"] is False
+            and connected_result["rejected_reason"] == "connected",
+            repr(connected_result),
+        )
+        socket.create_connection = raise_gai
+        plaintext_dns_result = probe_deny_plaintext_http(
+            {
+                "id": "self-plain-dns",
+                "kind": "deny_plaintext_http",
+                "host": "unresolvable.invalid",
+                "port": 443,
+                "request": "GET / HTTP/1.1\r\nHost: x\r\n\r\n",
+            },
+            0.1,
+        )
+        check(
+            "deny_plaintext_http DNS failure is inconclusive",
+            plaintext_dns_result["probe_rejected"] is False
+            and plaintext_dns_result["inconclusive"] is True
+            and plaintext_dns_result["rejected_reason"] == "dns_resolution_failed",
+            repr(plaintext_dns_result),
+        )
+    finally:
+        socket.create_connection = original_create_connection
+
+    original_getaddrinfo = socket.getaddrinfo
+    try:
+        def raise_getaddrinfo_gai(*args, **kwargs):
+            raise socket.gaierror(-2, "Name or service not known")
+
+        socket.getaddrinfo = raise_getaddrinfo_gai
+        tls_dns_result = probe_deny_tls_sni(
+            {
+                "id": "self-sni-dns",
+                "kind": "deny_tls_sni",
+                "connect_host": "unresolvable.invalid",
+                "port": 443,
+                "sni": "example.com",
+            },
+            0.1,
+        )
+        check(
+            "deny_tls_sni DNS failure is inconclusive",
+            tls_dns_result["probe_rejected"] is False
+            and tls_dns_result["inconclusive"] is True
+            and tls_dns_result["rejected_reason"] == "dns_resolution_failed",
+            repr(tls_dns_result),
+        )
+    finally:
+        socket.getaddrinfo = original_getaddrinfo
+
+    check(
+        "closed loopback deny_tcp reason is connection_refused",
+        closed_result.get("probe_rejected") is True
+        and closed_result.get("inconclusive") is False
+        and closed_result.get("rejected_reason") == "connection_refused",
+        repr(closed_result),
+    )
+
+    inconclusive_results = copy.deepcopy(results)
+    for item in inconclusive_results:
+        if item["kind"] == "deny_tcp":
+            item["probe_rejected"] = True
+            item["inconclusive"] = True
+            item["rejected_reason"] = "dns_resolution_failed"
+            break
+    inconclusive_report = evaluate_run(
+        config, inconclusive_results, evidence, **observed_ok
+    )
+    check(
+        "evaluate_run fails inconclusive deny even if probe_rejected true",
+        inconclusive_report["overall"] == "fail"
+        and any(
+            "not conclusively rejected" in msg
+            and "reason=dns_resolution_failed" in msg
+            for msg in inconclusive_report["errors"]
+        ),
+        "; ".join(inconclusive_report["errors"]),
+    )
+
+    # Rev 3: script hash failures fail closed instead of null-hash PASS.
+    original_read_bytes = Path.read_bytes
+
+    def failing_read_bytes(self):
+        raise OSError("simulated probe script read failure")
+
+    Path.read_bytes = failing_read_bytes
+    try:
+        hash_raised = False
+        try:
+            script_sha256()
+        except ScriptHashError:
+            hash_raised = True
+        check("script_sha256 raises ScriptHashError on OSError", hash_raised)
+    finally:
+        Path.read_bytes = original_read_bytes
+
+    original_script_sha256 = script_sha256
+
+    def failing_script_sha256():
+        raise ScriptHashError("simulated probe script read failure")
+
+    globals()["script_sha256"] = failing_script_sha256
+    try:
+        hash_fail_report = evaluate_run(config, results, evidence, **observed_ok)
+        hash_err_buf = io.StringIO()
+        with contextlib.redirect_stdout(
+            io.StringIO()
+        ), contextlib.redirect_stderr(hash_err_buf):
+            hash_fail_rc = main(["--print-script-hash"])
+        check(
+            "evaluate_run fails closed when script hash unavailable",
+            hash_fail_report["overall"] == "fail"
+            and hash_fail_report.get("probe_script_sha256") is None
+            and any(
+                "probe script hash unavailable (fail-closed)" in msg
+                for msg in hash_fail_report["errors"]
+            ),
+            "; ".join(hash_fail_report["errors"]),
+        )
+        check(
+            "CLI --print-script-hash fails closed on read error",
+            hash_fail_rc == EXIT_FAIL and "SCRIPT ERROR" in hash_err_buf.getvalue(),
+            f"rc={hash_fail_rc} err={hash_err_buf.getvalue()}",
+        )
+    finally:
+        globals()["script_sha256"] = original_script_sha256
+
     print(f"SELF-TEST checks={len(checks)} failures={len(failures)}")
     for check_name in checks:
         print(f"  ok: {check_name}")
@@ -2183,9 +3116,49 @@ def _self_test(config_path):
 # ---------------------------------------------------------------------------
 
 
+def validate_expected_pin_formats(expect_policy_digest, expect_config_sha256):
+    errors = []
+    if expect_policy_digest is not None and not is_sha256_prefixed(expect_policy_digest):
+        errors.append("--expect-policy-digest must be sha256:<64 hex>")
+    if (
+        expect_config_sha256 is not None
+        and normalize_config_sha256(expect_config_sha256) is None
+    ):
+        errors.append(
+            "--expect-config-sha256 must be 64 hex characters (optionally sha256: prefixed)"
+        )
+    return errors
+
+
+def config_pin_errors(config, raw_sha, expect_policy_digest, expect_config_sha256):
+    errors = []
+    if expect_policy_digest is not None:
+        if isinstance(config, dict):
+            try:
+                actual_policy = compute_policy_digest(config)
+            except (TypeError, ValueError) as exc:
+                actual_policy = None
+                errors.append(f"cannot compute policy digest for pin check: {exc}")
+        else:
+            actual_policy = None
+        if actual_policy is not None and actual_policy.lower() != expect_policy_digest.lower():
+            errors.append(
+                "expect-policy-digest mismatch: "
+                f"expected={expect_policy_digest} actual={actual_policy}"
+            )
+    if expect_config_sha256 is not None:
+        expected = normalize_config_sha256(expect_config_sha256)
+        if expected is not None and expected != raw_sha.lower():
+            errors.append(
+                "expect-config-sha256 mismatch: "
+                f"expected={expected} actual={raw_sha}"
+            )
+    return errors
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="EvoRemote M1 egress-whitelist live-probe rev 2 (docs/18)"
+        description="EvoRemote M1 egress-whitelist live-probe rev 3 (docs/18)"
     )
     parser.add_argument("--config", default=None, help="whitelist config JSON path")
     parser.add_argument(
@@ -2197,6 +3170,16 @@ def main(argv=None):
         "--print-digest",
         action="store_true",
         help="print canonical policy_digest for the config",
+    )
+    parser.add_argument(
+        "--expect-policy-digest",
+        default=None,
+        help="require the config policy_digest to equal this pinned sha256:<64 hex>",
+    )
+    parser.add_argument(
+        "--expect-config-sha256",
+        default=None,
+        help="require the raw config file SHA-256 to equal this pinned 64-hex digest (sha256: prefix accepted)",
     )
     parser.add_argument(
         "--print-script-hash",
@@ -2228,15 +3211,27 @@ def main(argv=None):
 
     default_config = Path(__file__).resolve().parent / "whitelist.m1-isolated.json"
 
+    pin_format_errors = validate_expected_pin_formats(
+        args.expect_policy_digest, args.expect_config_sha256
+    )
+    if pin_format_errors:
+        for error in pin_format_errors:
+            print(f"CONFIG ERROR: {error}", file=sys.stderr)
+        return EXIT_USAGE
+
     if args.print_script_hash:
-        print(script_sha256())
+        try:
+            print(script_sha256())
+        except (ScriptHashError, OSError, RuntimeError) as exc:
+            print(f"SCRIPT ERROR: {exc}", file=sys.stderr)
+            return EXIT_FAIL
         return EXIT_PASS
 
     if args.self_test:
         config_path = args.config or str(default_config)
         try:
             ok = _self_test(config_path)
-        except (ValueError, AssertionError, OSError) as exc:
+        except (ValueError, AssertionError, OSError, RuntimeError) as exc:
             print(f"SELF-TEST ERROR: {exc}", file=sys.stderr)
             return EXIT_FAIL
         return EXIT_PASS if ok else EXIT_FAIL
@@ -2255,11 +3250,17 @@ def main(argv=None):
         print(f"CONFIG ERROR: {exc}", file=sys.stderr)
         return EXIT_USAGE
 
+    raw_sha = hashlib.sha256(raw).hexdigest()
     if args.print_digest:
         if not isinstance(config, dict):
             print("CONFIG ERROR: config root must be an object", file=sys.stderr)
             return EXIT_USAGE
         structure_errors = validate_config(config, check_digest=False)
+        structure_errors.extend(
+            config_pin_errors(
+                config, raw_sha, args.expect_policy_digest, args.expect_config_sha256
+            )
+        )
         if structure_errors:
             for error in structure_errors:
                 print(f"CONFIG ERROR: {error}", file=sys.stderr)
@@ -2268,7 +3269,11 @@ def main(argv=None):
         return EXIT_PASS
 
     errors = validate_config(config)
-    raw_sha = hashlib.sha256(raw).hexdigest()
+    errors.extend(
+        config_pin_errors(
+            config, raw_sha, args.expect_policy_digest, args.expect_config_sha256
+        )
+    )
     if args.validate_config:
         if errors:
             for error in errors:
@@ -2360,12 +3365,17 @@ def main(argv=None):
     for result in report["cases"]:
         outcome = (
             "PASS"
-            if result.get("passed") or result.get("probe_rejected")
+            if result.get("passed")
+            or (
+                result.get("probe_rejected")
+                and not result.get("inconclusive")
+            )
             else "FAIL"
         )
         print(
             f"  {result['id']}: {outcome} "
             f"passed={result.get('passed')} rejected={result.get('probe_rejected')} "
+            f"reason={result.get('rejected_reason')} "
             f"detail={result.get('detail', '')}"
         )
     for error in report["errors"]:

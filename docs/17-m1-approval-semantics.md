@@ -1,10 +1,11 @@
 # EvoRemote M1 审批语义章（E6 夜间无人值守审批设计）
 
-- 日期：2026-12-22（**rev 2：20-r1 复核 RequestChanges 修订；含 20-r2 复核修订**）
-- 状态：**纯设计文档，供 Owner 审阅**；零产品代码改动，不实施任何审批逻辑。文中每条与既有设计不同的地方标注「新增」或「变更」并给出依据。修订范围见 §10「待 Owner 追认清单」、§11「20-r1 修订对照」与 §12「20-r2 修订对照」。
+- 日期：2026-12-22（**rev 3：20-r3 复核 RequestChanges 修订；含 20-r1/20-r2 修订**）
+- 状态：**纯设计文档，供 Owner 审阅**；零产品代码改动，不实施任何审批逻辑。文中每条与既有设计不同的地方标注「新增」或「变更」并给出依据。修订范围见 §10「待 Owner 追认清单」、§11「20-r1 修订对照」、§12「20-r2 修订对照」与 §13「20-r3 修订对照」；本轮仅修订文档与 `experiments/m1/egress-whitelist/probe_egress.py` 探针，不宣告任何产品实现。
 - 基线：`origin/main` `1eef50d`（含 docs/14 rev 3.2 `fb392f5`、docs/15 E2 Controller、docs/16 E3 Runner）。本轮继续与 docs/14 rev 3.2 的 **M1 隔离实验选项 b** 保持一致，不放宽任何语义正确性验收。
 - 20-r1 复审结论：Blocking×3（运行期撤销/执行 TOCTOU、resolver 集合等值审计、不可信 JSON 有界）、Major×3 与 Minor #7–#10 已在本 rev 2 与 docs/18 rev 2 逐项修订（对照见 §11）；本轮**不宣称**与 EvoBuddy #111 的进程内 `APPROVAL_GATE` 等价，见 §4.6。
-- 20-r2 复审结论（对 `848c2fd`）：2 个 Blocking 已在本修订闭合——①明确 active 租约的 **settle 例外**（用 begin 时记录的 `begun_fence_token` 报告结果并排空屏障，撤销后 `begin`/新授权仍拒绝），更新 G1/G2/G5 并发变异回归（见 §4.6、§8）；②`probe_egress.py` 在提供 `--evidence-file` 时强制要求 `--raw-evidence-file` 且校验哈希（详见 docs/18）。非阻塞项（`--print-digest` 结构化校验、attestation 延迟上限、摘录哈希无法自证切片）同步修订（见 §12、docs/18）。
+- 20-r2 复审结论（对 `848c2fd`）：2 个 Blocking 已在本修订闭合——①明确 active 租约的 **settle 例外**（用租约不可变 `fence_token` 报告结果并排空屏障，撤销后 `begin`/新授权仍拒绝；20-r3 起删除冗余的 `begun_fence_token`，见 §4.6），更新 G1/G2/G5 并发变异回归（见 §4.6、§8）；②`probe_egress.py` 在提供 `--evidence-file` 时强制要求 `--raw-evidence-file` 且校验哈希（详见 docs/18）。非阻塞项（`--print-digest` 结构化校验、attestation 时间界、摘录哈希无法自证切片）同步修订（见 §12、docs/18）。
+- 20-r3 复审结论（对 `3ec7f60`，9 项：Blocking×3、Major×3、Minor×3）：全盘采纳。①证据绑定 `policy_digest`/`config_sha256` 与真实时钟窗口（`probe_window ± 300000 ms`、`attested_at <= now + 300000 ms`），删除 7 天相对自证窗口；②所有 deny 探针输出 `rejected_reason`/`inconclusive`，DNS 解析失败/超时/无路由等不确定结果判 FAIL 而非合规，docs/18 对全部 deny 探针如实披露；③DNS allowlist 仅限 loopback/RFC1918/ULA IP 字面量，校验器强制 D1–D19 最小 kind 覆盖（`REQUIRED_*_KIND_COUNTS`），新增 `--expect-policy-digest`/`--expect-config-sha256` 钉死基线；④`collector_host` 主机名规范化比较并说明非自证机制；⑤`summary_denied_count_delta` 改为必需顶层键；⑥删除 `begun_fence_token`，统一为不可变 `lease.fence_token`（`begin` 校验相等故与 begin 时 fence by construction 等价）；⑦更新 PR#20 描述；⑧`_is_safe_token` 增加 IP/主机名形状校验（拒绝 `0.0.0.0`、`::`、`..` 等）；⑨`script_sha256` 读失败抛 `ScriptHashError` 并 fail-closed（报告不可出现 null 哈希 PASS）。逐项见 §13、docs/18。
 - 只读锚点：
   - EvoRemote `docs/14-production-plan.md` §3（审批语义既有设计）、§4 M1 安全门禁（选项 b 隔离实验）与 §0 C 条件判定纪律；`docs/02-protocol.md` §7、§11.1/§11.2；`docs/01-architecture-and-handoff.md` §5.2、§6。
   - EvoBuddy `origin/main` #110（`d19e4b9`，merge `b52e444`）、#111（`82c35e6`，merge `1325559`）、#112（`39eb2a9`，merge `925d85a`）。
@@ -28,7 +29,7 @@
 
 - **默认不自动批准**。自动通过只来自 owner 显式确认、绑定迁移包策略摘要、并在 commit 事务内兑换为 attempt 绑定的 pre-commit grant；且只允许选择 provider 的 `allow_once` 选项（新增：不得自动选 `allow_always`）。
 - **范围外 = 排队，不等于失败**，但排队必须发生在策略声明的允许范围内；策略未声明的工具类/路径/网络直接拒绝（fail-closed）。
-- **权威裁决在 Controller + 运行期执行租约（「新增」，20-r1 Blocking #1）**。Runner 不自行用本地缓存决定自动批准；每个工具权限请求先持久化到 Controller，由 Controller 原子检查当前 epoch/attempt/policy/grant，再返回裁决。**仅靠执行前复核不足**：Controller 为每次工具副作用签发单调 `fence_token` 的执行租约，Runner 必须在外部副作用开始前通过 `lease.begin` 与 Controller 权威状态做一次原子排序（`issued→active`），才开始副作用；撤销/收紧/过期与 `begin` 在同一权威存储中串行化，先撤销则 `begin` 拒绝、副作用不开始；先 `begin` 则在途租约作为 outstanding decision 由撤销屏障等待结算或转未知效果复核（撤销推进 `current_fence` 后，该 `active` 租约仍以 begin 时记录的 `begun_fence_token` 结算并排空屏障；`begin`/新授权仍拒），不宣称撤回已发生的外部副作用。详见 §4.6；**不再宣称与 #111 进程内 `APPROVAL_GATE` 等价**。
+- **权威裁决在 Controller + 运行期执行租约（「新增」，20-r1 Blocking #1）**。Runner 不自行用本地缓存决定自动批准；每个工具权限请求先持久化到 Controller，由 Controller 原子检查当前 epoch/attempt/policy/grant，再返回裁决。**仅靠执行前复核不足**：Controller 为每次工具副作用签发单调 `fence_token` 的执行租约，Runner 必须在外部副作用开始前通过 `lease.begin` 与 Controller 权威状态做一次原子排序（`issued→active`），才开始副作用；撤销/收紧/过期与 `begin` 在同一权威存储中串行化，先撤销则 `begin` 拒绝、副作用不开始；先 `begin` 则在途租约作为 outstanding decision 由撤销屏障等待结算或转未知效果复核（撤销推进 `current_fence` 后，该 `active` 租约仍以其不可变 `lease.fence_token` 结算并排空屏障；该值在 `begin` 成功时等于当时 `current_fence`，故与 begin 时 fence by construction 一致；`begin`/新授权仍拒），不宣称撤回已发生的外部副作用。详见 §4.6；**不再宣称与 #111 进程内 `APPROVAL_GATE` 等价**。
 - **过期/撤销/收紧对「下一次」请求、「在途未开始副作用」与「迟到」作答生效**；对已开始的副作用不声称撤回（对齐 docs/01 §7 未知效果）。若 profile 无法在工具副作用前提供 `lease.begin` 门，则不得启用自动授权（fail-closed 排队/拒绝），不得以 Runner 本地复核降级冒充 TOCTOU 闭合。
 - **provider 权限 kind 精确集合（「明确」，20-r1 Major #6）**：自动路径只接受已知 kind `{allow_once, allow_always, reject_once, reject_always}`，且仅当唯一 `allow_once` 存在时自动选它；未知/缺失 kind、多个 `allow_once`、仅 `allow_always`/reject 类均不自动批准并进入排队（§4.4/§5.2）。
 
@@ -63,8 +64,8 @@ EvoBuddy #110/#111/#112 的另外两处实现事实（用作对齐依据，不�
 | `grant_version` | 一次迁移授权代际（单调递增）；策略版本变更、grant 被撤销/替换时递增；审批请求与作答都必须匹配当前代际 |
 | `pre-commit grant` | owner 在 commit 前显式签发的无人值守授权对象；绑定 `tenant_id + migration_id + policy_version + policy_digest + scope + expires_at`，commit 时兑换并绑定目标 `attempt_id` 与 `execution_epoch` |
 | `approval request` | 某次 attempt 内一次工具权限请求的去重持久记录；携带 `approval_id/task/attempt/epoch/grant_version/scope/options/expires_at` |
-| `execution lease` | Controller 为**单次**工具副作用签发的短期单次执行租约；绑定 attempt/epoch/approval/grant/lease scope/option_id/option 指纹/expires_at、签发时 `fence_token` 快照与 begin 时记录的 `begun_fence_token`；仅 `active` 状态允许 Runner 开始外部副作用（§4.6） |
-| `fence_token` / `execution_fence` | attempt 级单调递增围栏代际；每次策略/grant/审批撤销、收紧、过期、attempt/epoch 变更递增；租约签发、`begin`、新授权裁决与事件均携带并校验当前 fence，旧 fence 被拒绝（`fence_mismatch`）。**唯一 settle 例外**：`active` 租约用 begin 时记录的 `begun_fence_token` 调 `settle` 报告 `applied/not_applied/unknown` 并释放撤销屏障；该例外不重新授权、不可再 `begin`/签发新租约（§4.6） |
+| `execution lease` | Controller 为**单次**工具副作用签发的短期单次执行租约；绑定 attempt/epoch/approval/grant/lease scope/option_id/option 指纹/expires_at 与**不可变** `fence_token`（签发时的 attempt fence 快照；`begin` 成功要求其等于当时 `current_fence`）；仅 `active` 状态允许 Runner 开始外部副作用（§4.6） |
+| `fence_token` / `execution_fence` | attempt 级单调递增围栏代际；每次策略/grant/审批撤销、收紧、过期、attempt/epoch 变更递增；租约签发、`begin`、新授权裁决与事件均携带并校验当前 fence，旧 fence 被拒绝（`fence_mismatch`）。租约上的 `fence_token` 签发后不可变。**唯一 settle 例外**：`active` 租约用其不可变 `lease.fence_token` 调 `settle` 报告 `applied/not_applied/unknown` 并释放撤销屏障；由于 `begin` 成功时要求 `lease.fence_token == current_fence`，该值**恒等于 begin 时 fence**（不再另设 `begun_fence_token` 字段）；例外不重新授权、不可再 `begin`/签发新租约（§4.6） |
 | `outstanding decision` | 已 `begin`（`lease.active`）但尚未 `settle` 的在途决定；撤销/收紧/过期不得对其已开始副作用声称撤回，撤销屏障必须等待其结算或超时转未知效果复核 |
 | `policy ceiling` | 服务器侧组织/项目/任务策略上限；包内策略只能等于或收紧它，不能放宽（docs/02 §11.1） |
 
@@ -285,7 +286,7 @@ Runner 收到 ACP `session/request_permission`（或等价工具权限请求）�
 
 - 未兑换 grant 过期：兑换拒绝 `grant_expired`，记录 `issued→expired` 审计；不得晚到复用。
 - 已兑换 grant 过期/撤销：在 Controller 原子事务中转换 `redeemed→expired/revoked`（落审计）、递增 attempt `fence_token`，并把该 attempt 所有 `issued` 状态执行租约原子置 `revoked/expired`（`begin` 必然拒绝，无副作用开始）；本次及后续请求不走自动路径，转入排队（过期）或以 `revoked` 拒绝（显式撤销，见 §5 决策表）。
-- 已在 `active` 的在途租约属于 outstanding decision：撤销/收紧/过期不得原地将其改为 `revoked` 或声称已撤回已开始副作用；必须由撤销屏障等待 Runner 用 `begun_fence_token` 调 `lease.settle`（即使 `current_fence` 已推进仍允许；见 §4.6 settle 例外），或超时转未知效果复核（docs/01 §7），期间不得宣称「撤销已排空/无在途执行」（§4.6）。
+- 已在 `active` 的在途租约属于 outstanding decision：撤销/收紧/过期不得原地将其改为 `revoked` 或声称已撤回已开始副作用；必须由撤销屏障等待 Runner 用该租约的不可变 `fence_token` 调 `lease.settle`（即使 `current_fence` 已推进仍允许；见 §4.6 settle 例外），或超时转未知效果复核（docs/01 §7），期间不得宣称「撤销已排空/无在途执行」（§4.6）。
 - 对已产生的 pending 审批：若 grant 被撤销，pending 记录本身不自动批准；作答校验继续按审批/grant 状态裁决（若审批/grant 已撤销 → `revoked` 拒绝迟到作答并关闭记录）。人工作答若在 policy 仍允许范围内且审批未被撤销，仍可由 owner 显式作答（并按下条走执行租约）；但这不来自 pre-grant 自动授权。
 - 撤销/过期不追溯撤销已执行的工具副作用；待核查的外部效果沿用 docs/01 §7 未知效果语义。
 
@@ -302,8 +303,7 @@ ExecutionLease {
   grant_id | null, grant_version,
   policy_version, policy_digest,
   option_id, option_fingerprint, lease_scope,
-  fence_token,                     // 签发时 attempt.current_fence 的快照（begin 必须等于 current_fence）
-  begun_fence_token | null,        // begin 成功时写入的 attempt.current_fence；settle 以此校验
+  fence_token,                     // 签发时 attempt.current_fence 的不可变快照；begin 必须等于 current_fence，settle 以此校验
   state: issued | active | settled | cancelled | revoked | expired,
   issued_at_unix_ms, expires_at_unix_ms,
   begun_at_unix_ms | null, settled_at_unix_ms | null,
@@ -316,7 +316,7 @@ ExecutionLease {
 
 `fence_token` 是 attempt 级单调递增 uint64（从 1 起）：每次策略收紧/版本变更、grant 撤销/过期/替换、审批撤销、迁移 abort、attempt/epoch 切换或管理性撤权时，在**同一权威事务**中 `current_fence += 1`。租约签发与 `lease.begin` 均要求 `fence_token == attempt.current_fence`；签发新租约、`begin`、自动/人工授权裁决及事件/审计一律拒绝旧 fence（`fence_mismatch`）。
 
-**settle 例外（20-r2 Blocking #1，显式定义）**：`begin` 成功把当时的 `lease.fence_token` 写入 `lease.begun_fence_token`。`lease.settle` 对处于 `active` 的租约按 **`lease.begun_fence_token`** 校验（不要求等于可能已被撤销/收紧/过期推进的 `attempt.current_fence`）：这保证 `begin` 先于撤销提交时，该 outstanding lease 仍能结算并排空撤销屏障，而不必只能等超时升级。该例外**仅限**报告终态结果（`applied`/`not_applied`/`unknown`）与 `active→settled` 转换，不授予执行许可、不让 `issued` 租约可 `begin`、不签发新租约或新授权；对撤销后排队的请求，`begin`/新租约仍按 `fence_mismatch`/`lease_revoked` 拒绝。非 `active` 租约（`issued`/`revoked`/`expired`/`cancelled`）的 `settle` 或 `fence_token != begun_fence_token` 的 `settle` 一律拒绝（`lease_not_active` / `fence_mismatch`）；已 `settled` 租约的重复 `settle` 由 §4.1a 幂等域先于状态检查返回原持久结果（同 fingerprint），不同 `settlement` 值视为冲突拒绝并审计。
+**settle 例外（20-r2 Blocking #1；20-r3 术语统一）**：租约的 `fence_token` 在签发时写入且不可变，`begin` 成功要求 `lease.fence_token == attempt.current_fence`，因此在 `active` 租约上该字段**恒等于 begin 时的 fence**（不存在单独的 `begun_fence_token` 字段，二者不再需要区分且已删除冗余字段）。`lease.settle` 对处于 `active` 的租约按 **`lease.fence_token`** 校验（不要求等于可能已被撤销/收紧/过期推进的 `attempt.current_fence`）：这保证 `begin` 先于撤销提交时，该 outstanding lease 仍能结算并排空撤销屏障，而不必只能等超时升级。该例外**仅限**报告终态结果（`applied`/`not_applied`/`unknown`）与 `active→settled` 转换，不授予执行许可、不让 `issued` 租约可 `begin`、不签发新租约或新授权；对撤销后排队的请求，`begin`/新租约仍按 `fence_mismatch`/`lease_revoked` 拒绝。非 `active` 租约（`issued`/`revoked`/`expired`/`cancelled`）的 `settle` 或请求 `fence_token != lease.fence_token` 的 `settle` 一律拒绝（`lease_not_active` / `fence_mismatch`）；已 `settled` 租约的重复 `settle` 由 §4.1a 幂等域先于状态检查返回原持久结果（同 fingerprint），不同 `settlement` 值视为冲突拒绝并审计。
 
 **固定状态表**（全部经显式状态表，非法转换拒绝并审计；终态不允许复活）：
 
@@ -326,14 +326,14 @@ ExecutionLease {
 | `issued` | `revoked` | grant/审批撤销、策略收紧、abort、权限撤权（同事务 `fence_token += 1`） | 未开始副作用；后续 `begin` 必拒 `lease_revoked`（或 `fence_mismatch`） |
 | `issued` | `expired` | `now > expires_at_unix_ms` 或该 attempt 授权过期 | 未开始副作用；`begin` 必拒 `lease_expired` |
 | `issued` | `cancelled` | Runner 在 begin 前明确放弃（如请求已过期/上游取消）且无副作用 | 不产生效果；审计保留 |
-| `active` | `settled` | Runner 调 `lease.settle` 报告结果；校验 `active` + `fence_token == lease.begun_fence_token`（允许 `current_fence` 已因撤销/收紧/过期推进，见 settle 例外） | 记录 `settlement`（`applied`/`not_applied`/`unknown`）；释放该 outstanding decision，更新撤销屏障；不授予新的执行权限 |
+| `active` | `settled` | Runner 调 `lease.settle` 报告结果；校验 `active` + `fence_token == lease.fence_token`（允许 `current_fence` 已因撤销/收紧/过期推进，见 settle 例外） | 记录 `settlement`（`applied`/`not_applied`/`unknown`）；释放该 outstanding decision，更新撤销屏障；不授予新的执行权限 |
 | `active` | `expired` | `now > lease_timeout` 或撤销屏障截止仍无 settle | **超时转未知效果**：写入 `unknown_effect_review_required` / `unknown_effect_review_id`（docs/01 §7），不得标记为未执行或已撤回；释放屏障为 unknown-effect-escalated |
 | `active` | `revoked` | 不允许直接转换 | 在途 effect 不可被撤回；撤销仅登记 `revoke_requested_at`，等待 settle 或超时进入未知效果复核 |
 
 **`begin` 与撤销的原子排序（核心不变量）**：`lease.begin` 的校验与 `issued→active` 转换、以及撤销/收紧/过期事务的 `fence_token += 1` + issued 租约撤销，必须在**同一权威存储的同一串行化事务/锁**（AGENTS.md 第 6–8 条：持久化存储互斥或 flock/事务序列化；16 线程 × 1200 轮回归与变异验证见 §8 G1）内执行。校验字段：租户/task/migration/attempt/epoch 为当前 owner；审批决定存在且未被撤销；grant 路径仍满足 §4.4 显式绑定（若为 pre-grant）；`lease.state == issued`；`lease.fence_token == attempt.current_fence`；`now <= lease.expires_at`；请求/选项指纹一致；profile 声明支持执行前 gate。因此：
 
 - **撤销先提交** → `current_fence` 递增且该 lease 已 `revoked/expired`，`begin` 校验失败（`lease_revoked`/`lease_expired`/`fence_mismatch`），Runner 不获得 `active`，**不产生外部副作用**。
-- **`begin` 先提交** → 事务返回 `active`、记录 `begun_fence_token = lease.fence_token` 并登记 outstanding decision；随后提交的撤销递增 `current_fence`、拒绝任何旧 fence 的新 `begin`、新授权裁决与租约签发（`fence_mismatch`），但不得把该 `active` 租约改成 `revoked`，而是登记撤销屏障等待其用 `begun_fence_token` 调 `settle`（settle 例外）；撤销事务/事件不得声称在途效果已撤回，只能表述为 `revocation_pending_unknown_inflight`，直到结算或超时转未知效果复核（`unknown_effect_escalated`）。`begin` 先提交后该活跃租约的 `settle` 必须成功可结算（不得因 `current_fence` 已推进而拒绝），否则屏障将永远只能靠超时升级——这是 G2/G5 并发回归显式锚定的语义。
+- **`begin` 先提交** → 事务校验 `lease.fence_token == attempt.current_fence` 后返回 `active`（租约保留不可变 `lease.fence_token`，即 begin 时 fence）并登记 outstanding decision；随后提交的撤销递增 `current_fence`、拒绝任何旧 fence 的新 `begin`、新授权裁决与租约签发（`fence_mismatch`），但不得把该 `active` 租约改成 `revoked`，而是登记撤销屏障等待其用 `lease.fence_token` 调 `settle`（settle 例外）；撤销事务/事件不得声称在途效果已撤回，只能表述为 `revocation_pending_unknown_inflight`，直到结算或超时转未知效果复核（`unknown_effect_escalated`）。`begin` 先提交后该活跃租约的 `settle` 必须成功可结算（不得因 `current_fence` 已推进而拒绝），否则屏障将永远只能靠超时升级——这是 G2/G5 并发回归显式锚定的语义。
 - Runner 不得在 `begin` 成功前把 allow 选项交给 provider；`begin` 失败时不得执行副作用（可按 §5.3/转换表拒绝该请求并保持/进入排队或 Blocked，落审计）。
 
 **撤销屏障**：每个 attempt 持久化 `revocation_barrier { barrier_id, triggered_by, fence_at_trigger, state: draining | drained | unknown_effect_escalated, pending_lease_ids, started_at, deadline }`。当撤销/收紧/过期事务提交后：所有旧 fence 的 `issued` 租约已原子撤销；屏障状态初始为 `draining` 若存在 `active` outstanding leases，否则 `drained`。屏障仅在：所有登记 `active` 租约均 `settled` 时转 `drained`；或到达 timeout 且未结算租约各生成未知效果复核记录后转 `unknown_effect_escalated`。任何 API 响应、审计摘要或迁移步骤凡声称撤销已生效/已无旧授权执行，必须读取屏障状态：`draining` 时返回/记录 `revocation_pending` 且不得声称排空；`unknown_effect_escalated` 时标明未知效果清单。屏障不阻塞已完成的权威状态转换持久化，但阻塞「撤销已完成」的对外声明与依赖排空前提的后续步骤；崩溃重启后从持久记录恢复屏障并继续等待/超时升级。
@@ -346,7 +346,7 @@ ExecutionLease {
 
 **Profile fail-closed 准入（不变量 9）**：运行期 profile 必须声明 `execution_gate: { lease_begin_required: true, adapter: <受支持适配器> }`，且工具宿主在同一执行路径上提供同步 pre-effect 钩子以完成 `lease.begin` 与本地执行闸门；缺少该能力、声明未知/不匹配、或适配器无法在副作用前完成调用时，Controller/ Runner 对相应工具类**不得进入自动批准路径**（`auto` 路径关闭；请求保持 pending 排队或按策略拒绝），落审计 `lease_begin_unsupported`，不得以「Runner 执行前再查一次」降级冒充闭合。M1 隔离实验选项 b 的 profile 若尚未具备该钩子，则 M1 自动授权门保持关闭（仅排队兜底 + 人工作答；人工作答同样经 lease begin），直到实现并满足 §8 G1–G6。
 
-**控制面接线（实现期需在 docs/02 §3 路由表补项）**：除 §4.2 的 grant 路由外，新增 RunnerPrincipal 认证操作 `POST /v1/tasks/{task_id}/leases/{lease_id}/begin` 与 `POST /v1/tasks/{task_id}/leases/{lease_id}/settle`（请求体 `deny_unknown_fields`，含 `attempt_id/execution_epoch/fence_token/idempotency_key`；settle 另含 `settlement`，其中 `fence_token` 为 `begun_fence_token`）；`GET /v1/tasks/{task_id}/attempts/{attempt_id}/barrier`（当前 owner 可读）返回撤销屏障/在途租约状态（不泄露跨租户）。跨租户/错误 attempt/旧 fence 的 begin 拒绝且不泄露存在性；settle 仅接受 `active` 租约且 `fence_token == begun_fence_token`（不要求等于当前 fence），非 active/错误 fence 拒绝；路由名可在 M1 实施评审定稿，但原子排序、持久化与 fail-closed 语义不可省略。
+**控制面接线（实现期需在 docs/02 §3 路由表补项）**：除 §4.2 的 grant 路由外，新增 RunnerPrincipal 认证操作 `POST /v1/tasks/{task_id}/leases/{lease_id}/begin` 与 `POST /v1/tasks/{task_id}/leases/{lease_id}/settle`（请求体 `deny_unknown_fields`，含 `attempt_id/execution_epoch/fence_token/idempotency_key`；settle 另含 `settlement`，其中 `fence_token` 为该租约的不可变 `lease.fence_token`，即 begin 时 fence）；`GET /v1/tasks/{task_id}/attempts/{attempt_id}/barrier`（当前 owner 可读）返回撤销屏障/在途租约状态（不泄露跨租户）。跨租户/错误 attempt/旧 fence 的 begin 拒绝且不泄露存在性；settle 仅接受 `active` 租约且 `fence_token == lease.fence_token`（不要求等于当前 fence），非 active/错误 fence 拒绝；路由名可在 M1 实施评审定稿，但原子排序、持久化与 fail-closed 语义不可省略。
 
 ---
 
@@ -491,7 +491,7 @@ EvoRemote 的「指纹」对象从插件的 `{capabilities, execution, content_h
 | B4 | 凭据绑定 | Ready/commit 凭据绑定 `policy_version + policy_digest + grant_id/grant_version`；跨迁移/跨 epoch 复用 grant 或交付旧 digest 被拒并审计 |
 | C1 | 范围内自动通过 | 有效 grant 覆盖的 `fs_write`/terminal 请求 0 人工自动通过，只选 `allow_once`，事件/审计链（`approval_requested`/`auto_approved`/`grant_redeemed`）完整，副作用落地 |
 | C2 | provider-kind 精确集与歧义 | 精确接受集 `{allow_once,allow_always,reject_once,reject_always}` + 唯一非空 `option_id` + 恰一个 `allow_once` 才自动；未知/缺失 kind、多个/零个 `allow_once`、仅 `allow_always`/reject、重复 `option_id` 均不自动批准并落对应审计原因，进入 `WaitingApproval` 排队，不产生副作用；已知 reject/no-op 并存且恰一个 `allow_once` 可自动 |
-| C3 | 执行租约 begin/撤销顺序与 settle 例外 | 撤销/收紧/过期先提交 → `begin` 必拒（`lease_revoked`/`lease_expired`/`fence_mismatch`），Runner 不获得 `active`、无副作用开始、拒绝落审计；`begin` 后撤销 → 租约为 outstanding decision，撤销递增 `current_fence` 使新 `begin`/新授权仍被拒；该 `active` 租约以 `begun_fence_token` 调 `settle` 必须成功并转 `draining→drained`（非 `active` 或错误 fence 的 settle 拒绝）；不声称撤回/排空直到 settle 或超时转未知效果复核 |
+| C3 | 执行租约 begin/撤销顺序与 settle 例外 | 撤销/收紧/过期先提交 → `begin` 必拒（`lease_revoked`/`lease_expired`/`fence_mismatch`），Runner 不获得 `active`、无副作用开始、拒绝落审计；`begin` 后撤销 → 租约为 outstanding decision，撤销递增 `current_fence` 使新 `begin`/新授权仍被拒；该 `active` 租约以不可变 `lease.fence_token` 调 `settle` 必须成功并转 `draining→drained`（非 `active` 或错误 fence 的 settle 拒绝）；不声称撤回/排空直到 settle 或超时转未知效果复核 |
 | C4 | fail-closed profile 准入 | profile 缺 `execution_gate.lease_begin_required=true`/适配器不支持/无同步 pre-effect 钩子 → 不启用自动授权，请求排队或拒绝并审计 `lease_begin_unsupported`，绝不本地复核降级；人工 allow 作答同样须 lease begin |
 | D1 | 范围外排队 | 策略声明为 `requires_approval` 的请求 → `WaitingApproval`（运行期状态，不是迁移 phase、不是失败）；无副作用派发；重启 Controller/Runner 后队列仍在 |
 | D2 | 离线/过期 | 客户端离线期间保持 pending；到达 `expires_at` 自动关单、不自动批准、不执行工具、落审计 |
@@ -501,9 +501,9 @@ EvoRemote 的「指纹」对象从插件的 `{capabilities, execution, content_h
 | F1 | 秘密与边界 | 审批 DTO/事件/审计不含秘密值；`requested_host_invoke` 申请 4 条 `mutation=true` 任一 → 422 `host_invoke_gated`；读路径仍可用 |
 | E4 | 显式策略拒绝结构化区分（20-r1 m10） | 命中 `denied` 项：顶层 `disabled` + details `{policy_denied:true, denial_kind:"policy_denied", matched_rule, policy_version, policy_digest}` 并落审计；通用任务禁用：`{policy_denied:false, denial_kind:"disabled"}`；二者可机器区分 |
 | F2 | C 条件纪律 | 预授予范围内审批 0 人工通过并有审计链；整夜仅排队不被记录为 C 条件通过 |
-| G1 | 并发排序与变异验证（Blocking #1，AGENTS 6–8） | 16 线程 × 1200 轮并发 revoke/tighten/expire 与 `lease.begin` 压测：不变式「撤销提交后无旧 fence begin 成功；无副作用在未获 active 时开始」零违反；并发 `begin`/撤销/`settle` 竞态下：撤销先提交则 begin 拒绝，begin 先提交则撤销后该 active 租约以 `begun_fence_token` settle 必成功并能排空屏障、且同轮新 begin/新租约仍全拒；改回 check-then-act/无原子串行、允许撤销后 begin、或拒绝旧 fence settle 的旧实现（变异）必须使该回归失败（记录变异验证）；flock/权威存储持锁者不得 unlink 锁文件（若用 flock） |
-| G2 | fence 单调与 settle 例外 | 每次撤销/收紧/过期/切换递增 `current_fence`；旧 fence 的 `begin`/新授权裁决/租约签发/事件一律 `fence_mismatch`；**唯一例外**：`active` 租约以 `begun_fence_token` 调 `settle` 成功（只记录结果并释放屏障，不授予新执行；`current_fence` 已推进也不拒）；非 `active` 租约 settle、或 `fence_token != begun_fence_token` 的 settle 拒绝并审计；active 租约不可直接转 revoked；非法状态转换拒绝并审计；变异测试：把 settle 也强制校验 `current_fence`（20-r2 前矛盾实现）必须使 G1/G3 回归失败 |
-| G3 | active outstanding 屏障 | begin 先于撤销时屏障 `draining` 直至该 active 租约以 `begun_fence_token` settle→`drained`（即使撤销已推进 `current_fence`）或超时→`unknown_effect_escalated` 并生成未知效果复核（docs/01 §7）；draining 时对外不得声称撤销完成/已排空；崩溃重启恢复屏障 |
+| G1 | 并发排序与变异验证（Blocking #1，AGENTS 6–8） | 16 线程 × 1200 轮并发 revoke/tighten/expire 与 `lease.begin` 压测：不变式「撤销提交后无旧 fence begin 成功；无副作用在未获 active 时开始」零违反；并发 `begin`/撤销/`settle` 竞态下：撤销先提交则 begin 拒绝，begin 先提交则撤销后该 active 租约以不可变 `lease.fence_token` settle 必成功并能排空屏障、且同轮新 begin/新租约仍全拒；改回 check-then-act/无原子串行、允许撤销后 begin、或拒绝旧 fence settle 的旧实现（变异）必须使该回归失败（记录变异验证）；flock/权威存储持锁者不得 unlink 锁文件（若用 flock） |
+| G2 | fence 单调与 settle 例外 | 每次撤销/收紧/过期/切换递增 `current_fence`；旧 fence 的 `begin`/新授权裁决/租约签发/事件一律 `fence_mismatch`；**唯一例外**：`active` 租约以不可变 `lease.fence_token` 调 `settle` 成功（只记录结果并释放屏障，不授予新执行；`current_fence` 已推进也不拒；`lease.fence_token` 由 `begin` 等式按构造等于 begin 时 fence）；非 `active` 租约 settle、或 `fence_token != lease.fence_token` 的 settle 拒绝并审计；active 租约不可直接转 revoked；非法状态转换拒绝并审计；变异测试：把 settle 也强制校验 `current_fence`（20-r2 前矛盾实现）必须使 G1/G3 回归失败 |
+| G3 | active outstanding 屏障 | begin 先于撤销时屏障 `draining` 直至该 active 租约以不可变 `lease.fence_token` settle→`drained`（即使撤销已推进 `current_fence`）或超时→`unknown_effect_escalated` 并生成未知效果复核（docs/01 §7）；draining 时对外不得声称撤销完成/已排空；崩溃重启恢复屏障 |
 | G4 | TTL 与过期竞态 | `issued` 租约到期 `begin` 拒绝 `lease_expired`；`active` 租约超时不能当成未执行，必须转未知效果复核；grant 过期/撤销时同事务撤销 issued 租约并递增 fence |
 | G5 | Runner 崩溃/重启与结算幂等 | active 租约在 Runner 重启后不基于本地内存重建；未 settle 到期转未知效果复核；重复 settle 幂等（同 lease/同 fingerprint 返回原结果；同 lease 不同 `settlement` 冲突拒绝）；并发重复 settle × 撤销 × 超时竞态回归（16 线程 × 1200 轮，含变异）：不得双结算、不得在 settle 后复活 `begin`/新授权，超时与 settle 竞争恰一终态、已 settle 不升级未知效果；把 settle 改为要求 `current_fence` 的变异必须使「begin 先、撤销后、settle 成功排空」用例失败 |
 | G6 | 人工作答/租约绑定 | 人工作答接受事务签发的 lease 绑定所选 option、当前 attempt/epoch/fence 与 policy digest；apply 前必须 begin；旧 epoch/attempt/fence 或撤销后作答被拒并审计 |
@@ -522,7 +522,7 @@ EvoRemote 的「指纹」对象从插件的 `{capabilities, execution, content_h
 | docs/01 §5.2 policy 类目（工具/路径/网络/资源/审批范围） | 一致；如实说明 §5.2 是状态包类目而非完整审批章 | 文首核对、§3.1 |
 | #111 闸门 state 枚举与拒因 | 复用 5 态 + 6 拒因命名/语义（顶层不扩张枚举）；前置条件 disabled/undeclared 顺序一致；显式策略 denied 以结构化 details `policy_denied` 区分；过期归类 pending/not_approved，作答/兑换保留具体 reason | §5.1–§5.4 |
 | #111 兜底记录/拒因审计 | 采用：拒绝全落审计、持久拒因记录；不把单进程内 `APPROVAL_GATE` 当作跨进程等价物 | §5.1、§5.2 |
-| 运行期撤销/执行 TOCTOU（#111 等价声明） | **不宣称与 #111 等价**；净新增 §4.6 执行租约/fencing/begin 原子排序/撤销屏障与 fail-closed profile 准入；settle 例外已显式定义（`begun_fence_token`，不授予新执行），撤销后 begin 仍拒；**本轮为设计，尚未实现**，实现须先通过 §8 G1–G6（含 16×1200 并发与变异验证）才可宣称该不变量成立 | §1、§4.4、§4.6、§8、§12 |
+| 运行期撤销/执行 TOCTOU（#111 等价声明） | **不宣称与 #111 等价**；净新增 §4.6 执行租约/fencing/begin 原子排序/撤销屏障与 fail-closed profile 准入；settle 例外已显式定义（不可变 `lease.fence_token`，由 begin 等式按构造等于 begin 时 fence；不授予新执行），撤销后 begin 仍拒；**本轮为设计，尚未实现**，实现须先通过 §8 G1–G6（含 16×1200 并发与变异验证）才可宣称该不变量成立 | §1、§4.4、§4.6、§8、§12 |
 | provider-kind 精确集与歧义 | 已知集 `{allow_once,allow_always,reject_once,reject_always}`，恰一个 `allow_once`+唯一 option_id 才自动；未知/缺失/多个/仅 allow_always/reject 不自动；不选 allow_always | §2 5a、§4.4、§5.2 |
 | grant TTL 强制上限 | `grant_policy.max_ttl_seconds` 必填整数 `1..28800`，进 digest/Ready 链；签发超限 `grant_ttl_exceeds_bound` | §3.1、§3.3、§4.1、§4.2 |
 | 幂等域（P2-1） | 键空间含租户/主体/操作/资源；内生 fingerprint；查重先于 gate；冲突审计；跨重启与保留策略；禁并行迁移 | §4.1a、§6、§8 B5 |
@@ -541,7 +541,7 @@ EvoRemote 的「指纹」对象从插件的 `{capabilities, execution, content_h
 
 | ID | 事项 | 本文当前默认（已写入） | 追认状态 |
 |---|---|---|---|
-| P1-1 | 执行租约 / fencing / 撤销屏障方案（20-r1 Blocking #1；20-r2 补 settle 例外） | Controller 签发 `ExecutionLease` + 单调 `fence_token`；所有 allow 决定（自动 + 人工）执行前经 `lease.begin` 原子排序；`begin` 成功记录 `begun_fence_token`，撤销推进 `current_fence` 后 active 租约仍以此结算报告结果并释放屏障（不授予新执行/新 begin 仍拒）；撤销屏障等待 settle/超时转未知效果复核；profile 无 pre-effect 钩子 fail-closed；新增 lease 路由与并发回归 G1–G6。实现属净新增、范围较大，需 Owner 追认方案与实现计划 | **待 Owner 追认** |
+| P1-1 | 执行租约 / fencing / 撤销屏障方案（20-r1 Blocking #1；20-r2 补 settle 例外） | Controller 签发 `ExecutionLease` + 单调 `fence_token`；所有 allow 决定（自动 + 人工）执行前经 `lease.begin` 原子排序；`begin` 成功要求租约不可变 `fence_token == current_fence`，撤销推进 `current_fence` 后 active 租约仍以此 `lease.fence_token` 结算报告结果并释放屏障（不授予新执行/新 begin 仍拒）；撤销屏障等待 settle/超时转未知效果复核；profile 无 pre-effect 钩子 fail-closed；新增 lease 路由与并发回归 G1–G6。实现属净新增、范围较大，需 Owner 追认方案与实现计划 | **待 Owner 追认** |
 | P2-1 | 幂等域作用域与保留策略（AGENTS #12） | 键空间 `(tenant_id, authenticated_principal_id, operation, resource_scope, idempotency_key)`；内生 fingerprint；查重先于 gate；冲突 `idempotency_conflict`；保留至迁移终态后至少 30 天；跨重启持久；并发首次请求原子裁决；禁并行迁移。保留期具体天数与清理策略需 Owner 追认 | **待 Owner 追认** |
 | P1-2 | 人工作答 allow 也经执行租约 begin（docs/02 §11.4） | §4.4 第 6 条 + §5.3 第 10 步把人工 allow 作答纳入 lease begin/settle 与撤销屏障；扩大租约适用面，需 Owner 追认 | **待 Owner 追认** |
 | P1-3 | 新增控制面路由 | grant 签发/撤销与 `leases/{id}/begin|settle`、`barrier` 查询路由（§4.2、§4.6）；最终路由名/线类型在 M1 E2/E6 实现评审定稿，需 Owner 追认接线范围 | **待 Owner 追认** |
@@ -578,8 +578,28 @@ EvoRemote 的「指纹」对象从插件的 `{capabilities, execution, content_h
 
 | 复核项 | 级别 | 本轮修订 | 位置 |
 |---|---|---|---|
-| #1 执行租约 fence 语义自相矛盾：撤销递增 `current_fence` 后 active 租约的 settle 按旧规则被 `fence_mismatch` 拒绝，屏障只能靠超时 | Blocking | 显式 **settle 例外**：`begin` 记录 `begun_fence_token = lease.fence_token`；`active` 租约以 `begun_fence_token` 调 `settle` 成功（即使 `current_fence` 已推进），仅报告 `applied/not_applied/unknown` 并释放撤销屏障；`begin`/新授权/新租约/事件仍对旧 fence 拒绝；非 active 或错误 fence 的 settle 拒绝；重复 settle 走幂等域。G1/G2/G3/G5 更新并新增并发 × 变异回归（含把 settle 改回强制 `current_fence` 的变异必须检出） | §0、§2（术语）、§4.5、§4.6、§5.3、§8 C3/G1/G2/G3/G5、§10 P1-1 |
+| #1 执行租约 fence 语义自相矛盾：撤销递增 `current_fence` 后 active 租约的 settle 按旧规则被 `fence_mismatch` 拒绝，屏障只能靠超时 | Blocking | 显式 **settle 例外**（20-r3 术语统一：删除 `begun_fence_token`，统一为不可变 `lease.fence_token`；`begin` 成功要求 `lease.fence_token == current_fence`，故其按构造等于 begin 时 fence）；`active` 租约以 `lease.fence_token` 调 `settle` 成功（即使 `current_fence` 已推进），仅报告 `applied/not_applied/unknown` 并释放撤销屏障；`begin`/新授权/新租约/事件仍对旧 fence 拒绝；非 active 或错误 fence 的 settle 拒绝；重复 settle 走幂等域。G1/G2/G3/G5 更新并新增并发 × 变异回归（含把 settle 改回强制 `current_fence` 的变异必须检出） | §0、§2（术语）、§4.5、§4.6、§5.3、§8 C3/G1/G2/G3/G5、§10 P1-1 |
 | #2 证据门可无需校验原始证据归档即 PASS：`--raw-evidence-file` 可选且缺失 observed hash 被接受 | Blocking | `probe_egress.py`：live 模式提供 `--evidence-file` 时必须同时给 `--raw-evidence-file`（缺失退出 64）；`validate_evidence` 在 `observed_raw_evidence_sha256 is None` 时直接判 FAIL（fail-closed），哈希不等仍 FAIL；保留哈希不匹配回归并新增「无原始归档」缺失回归与 CLI 退出 64 回归；docs/18 命令/判定/退出码同步更新 | docs/18 §3.2/§3.3/§3.4/§5；`probe_egress.py`（`validate_evidence`、`main`、self-test） |
 | 非阻塞：`--print-digest` 对结构非法配置也输出摘要并 exit 0 | Non-blocking | `--print-digest` 先执行结构校验（忽略声明摘要相等检查以保留「改配置后重算」工作流），结构非法（未知键/不可哈希 ID 等）退出 64；自测覆盖 | docs/18 §3.4/§5；`probe_egress.py`（`validate_config(check_digest=...)`、`main`） |
-| 非阻塞：`attested_at_unix_ms >= window_end` 允许任意未来时间 | Non-blocking | 新增强制延迟上限 `MAX_ATTESTATION_LATENCY_MS = 7 天`：`window_end < attested_at <= window_end + 604800000`，超限 FAIL；边界值自测覆盖 | docs/18 §3.2；`probe_egress.py` |
+| 非阻塞：`attested_at_unix_ms >= window_end` 允许任意未来时间 | Non-blocking | 20-r2 曾加入 7 天相对延迟上限；**20-r3 按 Blocking #1 已删除该相对自证规则**，改为绑定实时 probe run 与当前时钟的真实时间界（`window_*` 距 probe 窗口 ±300000 ms、`attested_at`/`window_end` 不得超过 `now + 300000 ms`），详见 §13 | docs/18 §3.2；`probe_egress.py` |
 | 非阻塞：每事件 `raw_excerpt_sha256` 无法与原始归档切片自动比对 | Non-blocking | 明确披露：脚本只验证格式/存在；Owner attestation 必须覆盖逐事件摘录与原始归档一致性，原始归档审查为强制步骤，不宣称脚本自动完成切片匹配 | docs/18 §2.3、§3.2、§3.3 |
+
+---
+
+## 13. 20-r3 复核修订对照表
+
+复核全文：`https://github.com/c2j/EvoRemote/pull/20#issuecomment-7943962500`（20-r3，对 `3ec7f60` 的 focused review，verdict RequestChanges：3 Blocking + 3 Major + 3 Minor）。Owner 全盘采纳，逐项落实如下（本轮 PR#20 保持 OPEN 呈 Owner 追认；未合并、未实施产品代码）：
+
+| # | 20-r3 审核项 | 级别 | 处置 | 落点 |
+|---|---|---|---|---|
+| #1 证据窗口可跨 1970–2096 自证/跨 profile 重放，未绑定真实时钟与配置基线 | Blocking | 证据 schema v2 顶层新增必需 `policy_digest`/`config_sha256` 并与配置重算摘要、原始配置文件 SHA-256 比对（缺失期望值 fail-closed）；窗口绑定实时 probe run（覆盖 probe_window 且 `window_start >= probe_start - 300000 ms`、`window_end <= probe_end + 300000 ms`、`window_end <= now + 300000 ms`）；`attested_at >= window_end` 且 `attested_at <= now + 300000 ms`；删除 7 天 `MAX_ATTESTATION_LATENCY_MS`/604800000 相对自证上限；自测覆盖移窗/未来窗/未来 attestation/错误摘要与配置 SHA | docs/18 rev 3；`probe_egress.py`（`validate_evidence`、`evaluate_run`、`_self_test`） |
+| #2 deny 探针将 DNS 解析失败/超时/无路由判为合规 | Blocking | `probe_deny_tcp` 输出 `rejected_reason` + `inconclusive`：`socket.gaierror`/DNS 失败、超时、无路由（ENETUNREACH/EHOSTUNREACH 等）、通用 connect error 均 `inconclusive=true`、`probe_rejected=false` → `evaluate_run` 明确 FAIL；仅 `connection_refused` 等可证明拒绝判合规，连接成功判违规；`deny_plaintext_http`/`deny_udp_dns`/`deny_udp`/`deny_tls_*`/`deny_icmp`/`deny_proxy_env` 同样输出理由与不确定分类；docs/18 对全部 deny 探针扩展 D14 诚实注记（外部执法点证据仍是必须） | docs/18 §2/§3.1/§3.3；`probe_egress.py`（`_classify_connect_error`、各 `probe_deny_*`、`evaluate_run`、`_self_test`） |
+| #3 基线可被裁剪/放宽（公共 resolver、删 D 用例）仍 exit 0 | Blocking | allowlist `protocol=dns` 主机必须是 loopback/10/8/172.16/12/192.168/16/::1/fc00::/7 内的 IP 字面量（公共 resolver 拒绝）；配置校验强制 `REQUIRED_ALLOW_KIND_COUNTS`（dns≥2、allow_tls_http≥2）与 `REQUIRED_DENY_KIND_COUNTS`（deny_tcp≥15 等 D1–D19 类别最小值），裁剪即退出 64；新增 `--expect-policy-digest` 与 `--expect-config-sha256`（接受 `sha256:` 前缀）在任何命令/实时运行前校验，失配或格式错误退出 64；自测覆盖裁剪/公共 DNS/钉死匹配与失配 | docs/18 §3.2/§3.4/§4；`probe_egress.py`（`validate_config`、`validate_expected_pin_formats`、`config_pin_errors`、`main`、`_self_test`） |
+| #4 `collector_host` 仅精确字符串比较，FQDN/短名/大小写可绕过；需说明非自证机制 | Major | 新增 `normalize_hostname`/`hostnames_equal`（去空白、小写、去尾点；短名与对应 FQDN 首标签视为同名；两个不同 FQDN 即使首标签相同也不等同）；`validate_evidence` 按规范化比较拒绝 probe 容器同名；docs/18 明确 `owner_attestation` 仍由 Owner 追认、`external_signature` 为独立核验路径，脚本不替代独立核验 | docs/18 §3.2/§3.3；`probe_egress.py`（`normalize_hostname`、`hostnames_equal`、`validate_evidence`、`_self_test`） |
+| #5 `summary_denied_count_delta` 非必需，缺失可绕过汇总证据检查 | Major | `summary_denied_count_delta` 纳入 `EVIDENCE_REQUIRED_TOP_KEYS`（与全部顶层键等同必需）；仍要求整数 ≥ 需证据 deny 用例数；自测覆盖缺失与过小 | docs/18 §3.2；`probe_egress.py`（`EVIDENCE_REQUIRED_TOP_KEYS`、`validate_evidence`、`_self_test`） |
+| #6 docs/17 §2 `begun_fence_token` 与不可变 fence 语义自相矛盾/冗余 | Major | 删除 `begun_fence_token`，统一为不可变 `lease.fence_token`：`begin` 成功要求 `lease.fence_token == attempt.current_fence`，故 active 租约该字段按构造等于 begin 时 fence；settle 仍以 `lease.fence_token` 校验（保留撤销后结算例外），状态表/路由/G1–G3 同步更新；不涉及产品代码实现 | docs/17 §0/§2/§4.5/§4.6/§8/§9/§10/§12；本表 |
+| #7 PR#20 描述仍为 rev1 统计（脚本行数、diff 规模、self-test 数） | Minor | 已用 `gh pr edit 20` 刷新为 rev3 实际统计、9 项修单处置与自测/摘要信息；PR 保持 OPEN 不合并 | PR#20 描述 |
+| #8 `_is_safe_token` 接受 `0.0.0.0`、`::`、`..` 等非法形状 | Minor | `_is_safe_token` 解析 IP 字面量（拒绝 unspecified 与 IPv4-mapped IPv6）或校验主机名标签（禁止空标签/`..`/首尾点/首尾连字符/标签>63/非法字符/方括号误用）；自测覆盖拒绝与合法样例 | `probe_egress.py`（`_is_safe_token`、`_self_test`） |
+| #9 `script_sha256` 读文件 OSError 返回 null 仍可能 PASS | Minor | `script_sha256` 读失败抛 `ScriptHashError`；`evaluate_run` 捕获后记录错误并将 overall 置 fail（报告仅在 fail 时可为 null）；`--print-script-hash` 非零退出并打印 `SCRIPT ERROR`；自测覆盖直接抛错、evaluate fail-closed 与 CLI 失败 | `probe_egress.py`（`ScriptHashError`、`script_sha256`、`evaluate_run`、`main`、`_self_test`） |
+
+**结论**：以上 9 项修订不改动 product code / 线类型；PR#20 维持 `docs/17 §10` 的 Owner 追认状态，不得自行合并；待 Coordinator 安排 20-r3 增量复核。
