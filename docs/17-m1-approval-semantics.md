@@ -1,10 +1,11 @@
 # EvoRemote M1 审批语义章（E6 夜间无人值守审批设计）
 
-- 日期：2026-12-22（**rev 3：20-r3 复核 RequestChanges 修订；含 20-r1/20-r2 修订**）
-- 状态：**纯设计文档，供 Owner 审阅**；零产品代码改动，不实施任何审批逻辑。文中每条与既有设计不同的地方标注「新增」或「变更」并给出依据。修订范围见 §10「待 Owner 追认清单」、§11「20-r1 修订对照」、§12「20-r2 修订对照」与 §13「20-r3 修订对照」；本轮仅修订文档与 `experiments/m1/egress-whitelist/probe_egress.py` 探针，不宣告任何产品实现。
+- 日期：2026-12-22（**rev 4：20-r3-recheck 复核 RequestChanges 修订；含 20-r1/20-r2/20-r3 修订**）
+- 状态：**纯设计文档，供 Owner 审阅**；零产品代码改动，不实施任何审批逻辑。文中每条与既有设计不同的地方标注「新增」或「变更」并给出依据。修订范围见 §10「待 Owner 追认清单」、§11「20-r1 修订对照」、§12「20-r2 修订对照」、§13「20-r3 修订对照」与 §14「20-r3-recheck 修订对照」；本轮仅修订文档与 `experiments/m1/egress-whitelist/probe_egress.py` 探针，不宣告任何产品实现。
 - 基线：`origin/main` `1eef50d`（含 docs/14 rev 3.2 `fb392f5`、docs/15 E2 Controller、docs/16 E3 Runner）。本轮继续与 docs/14 rev 3.2 的 **M1 隔离实验选项 b** 保持一致，不放宽任何语义正确性验收。
 - 20-r1 复审结论：Blocking×3（运行期撤销/执行 TOCTOU、resolver 集合等值审计、不可信 JSON 有界）、Major×3 与 Minor #7–#10 已在本 rev 2 与 docs/18 rev 2 逐项修订（对照见 §11）；本轮**不宣称**与 EvoBuddy #111 的进程内 `APPROVAL_GATE` 等价，见 §4.6。
 - 20-r2 复审结论（对 `848c2fd`）：2 个 Blocking 已在本修订闭合——①明确 active 租约的 **settle 例外**（用租约不可变 `fence_token` 报告结果并排空屏障，撤销后 `begin`/新授权仍拒绝；20-r3 起删除冗余的 `begun_fence_token`，见 §4.6），更新 G1/G2/G5 并发变异回归（见 §4.6、§8）；②`probe_egress.py` 在提供 `--evidence-file` 时强制要求 `--raw-evidence-file` 且校验哈希（详见 docs/18）。非阻塞项（`--print-digest` 结构化校验、attestation 时间界、摘录哈希无法自证切片）同步修订（见 §12、docs/18）。
+- 20-r3-recheck 复审结论（对 `18fec77`，verdict RequestChanges）：残留 Blocking-3、pin 贯穿、PR 描述、证据工作流时序与两个 minor 均在本 rev 4 逐项修复——硬编码不可裁剪基线（E3 DNS allowlist 协议计数 + A1a/A1b/A2/A3、D1–D19 逐 ID/目标规格）；所有带 pin 语义命令（含 `--self-test`/`--print-script-hash`）失配/格式错误退出 64；两阶段工作流（`--probe-only` 先探头保存窗口、probe 后 attest、`--evaluate-report` 评估，单次模式拒绝）；`_is_safe_token` 方括号仅允许 IPv6；`deny_udp_dns` socket 创建失败归 inconclusive；PR#20 描述刷新（保持 OPEN 待 Owner 追认、未合并、rev 4 未 push）。逐项见 §14、docs/18。
 - 20-r3 复审结论（对 `3ec7f60`，9 项：Blocking×3、Major×3、Minor×3）：全盘采纳。①证据绑定 `policy_digest`/`config_sha256` 与真实时钟窗口（`probe_window ± 300000 ms`、`attested_at <= now + 300000 ms`），删除 7 天相对自证窗口；②所有 deny 探针输出 `rejected_reason`/`inconclusive`，DNS 解析失败/超时/无路由等不确定结果判 FAIL 而非合规，docs/18 对全部 deny 探针如实披露；③DNS allowlist 仅限 loopback/RFC1918/ULA IP 字面量，校验器强制 D1–D19 最小 kind 覆盖（`REQUIRED_*_KIND_COUNTS`），新增 `--expect-policy-digest`/`--expect-config-sha256` 钉死基线；④`collector_host` 主机名规范化比较并说明非自证机制；⑤`summary_denied_count_delta` 改为必需顶层键；⑥删除 `begun_fence_token`，统一为不可变 `lease.fence_token`（`begin` 校验相等故与 begin 时 fence by construction 等价）；⑦更新 PR#20 描述；⑧`_is_safe_token` 增加 IP/主机名形状校验（拒绝 `0.0.0.0`、`::`、`..` 等）；⑨`script_sha256` 读失败抛 `ScriptHashError` 并 fail-closed（报告不可出现 null 哈希 PASS）。逐项见 §13、docs/18。
 - 只读锚点：
   - EvoRemote `docs/14-production-plan.md` §3（审批语义既有设计）、§4 M1 安全门禁（选项 b 隔离实验）与 §0 C 条件判定纪律；`docs/02-protocol.md` §7、§11.1/§11.2；`docs/01-architecture-and-handoff.md` §5.2、§6。
@@ -602,4 +603,21 @@ EvoRemote 的「指纹」对象从插件的 `{capabilities, execution, content_h
 | #8 `_is_safe_token` 接受 `0.0.0.0`、`::`、`..` 等非法形状 | Minor | `_is_safe_token` 解析 IP 字面量（拒绝 unspecified 与 IPv4-mapped IPv6）或校验主机名标签（禁止空标签/`..`/首尾点/首尾连字符/标签>63/非法字符/方括号误用）；自测覆盖拒绝与合法样例 | `probe_egress.py`（`_is_safe_token`、`_self_test`） |
 | #9 `script_sha256` 读文件 OSError 返回 null 仍可能 PASS | Minor | `script_sha256` 读失败抛 `ScriptHashError`；`evaluate_run` 捕获后记录错误并将 overall 置 fail（报告仅在 fail 时可为 null）；`--print-script-hash` 非零退出并打印 `SCRIPT ERROR`；自测覆盖直接抛错、evaluate fail-closed 与 CLI 失败 | `probe_egress.py`（`ScriptHashError`、`script_sha256`、`evaluate_run`、`main`、`_self_test`） |
 
-**结论**：以上 9 项修订不改动 product code / 线类型；PR#20 维持 `docs/17 §10` 的 Owner 追认状态，不得自行合并；待 Coordinator 安排 20-r3 增量复核。
+**结论**：以上 9 项修订不改动 product code / 线类型；PR#20 维持 `docs/17 §10` 的 Owner 追认状态，不得自行合并。20-r3-recheck 对 `18fec77` 的复核结果与 rev 4 处置见 §14；PR#20 保持 OPEN 待 Owner ratification。
+
+---
+
+## 14. 20-r3-recheck 复核修订对照表
+
+复核全文：`https://github.com/c2j/EvoRemote/pull/20#issuecomment-7945566389`（对 `18fec77` 的 20-r3-recheck，verdict RequestChanges；PR#20 保持 OPEN 待 Owner ratification，未合并）。逐项落实（rev 4；不改动 product code / 线类型）：
+
+| # | 20-r3-recheck 审核项 | 级别 | 处置 | 落点 |
+|---|---|---|---|---|
+| #1 Blocking-3 残留：config 删除 E3 DNS allowlist 仍过 `--validate-config`/`--print-digest`（即使 pin 匹配）；D18/D19 换同 kind 用例仍保持计数 | Blocking | `validate_config` 强制代码内硬编码、不可配置的基线：`REQUIRED_ALLOWLIST_PROTOCOL_COUNTS={"dns":1,"tls":2}`、`REQUIRED_ALLOW_CASE_SPECS`（A1a/A1b/A2/A3 逐 ID/kind/host/port/sni）、`REQUIRED_DENY_CASE_SPECS`（D1–D19 逐 ID/kind/host/port 或 connect_host/sni）；保留原有 kind 计数。缺 E3 DNS allowlist、删/换 D18/D19 ID、保留 ID 改目标或删换 A 用例均报错并退出 64（`--validate-config`/`--print-digest`/live 均执行），即使重算 `policy_digest` 且两枚 pin 匹配；自测覆盖直接与 CLI 匹配 pin 负例 | docs/18 §0/§2.1/§3.2/§3.4/§5.1/§5.2；`probe_egress.py`（硬编码基线常量、`validate_config`、`_self_test`） |
+| #2 pin 失配检查未贯穿：`--self-test`/`--print-script-hash` 在 pin 失配时仍 exit 0 | Major | 所有带 pin 语义命令统一退出 64：`--print-script-hash`/`--self-test` 提供 `--expect-*` 时先经 `load_config_for_pin_gate` 加载校验配置并比较 `config_pin_errors`（格式错误仍前置 64）；失配/格式错误均 64；无 pin 时行为不变；自测覆盖匹配/失配/altered-valid 配置 | docs/18 §0/§2.1/§3.2/§3.4/§5.1/§5.2；`probe_egress.py`（`load_config_for_pin_gate`、`main`、`_self_test`） |
+| #3 证据工作流时序矛盾：live evidence-before-probe 与 post-probe attestation 不可同时满足 | Major（Mars 前 operational） | 改为两阶段：阶段 1 `--probe-only --json-out probe_phase.json` 只执行探针并保存真实 `probe_window_start/end`（成功为 `pending_evidence` exit 0，失败 `probe_fail` exit 2；不接受证据、必须给 `--json-out`）；阶段 2 在 probe 后由容器外采集证据并 Owner attest，`--evaluate-report probe_phase.json --evidence-file ... --raw-evidence-file ...` 校验 phase 报告 schema/脚本哈希/配置摘要/config SHA/profile 兼容性后，以保存的 probe 窗口与 probe hostname/resolvers、评估时 `now_ms` 调用 `evaluate_run`（证据窗口绑定 probe 起止、`attested_at ∈ [window_end, now + 300000]`）；旧单次 live 模式退出 64；自测覆盖 phase 2 post-probe PASS、单次拒绝、phase 报告脚本哈希失配/畸形拒绝 | docs/18 §0/§3.1/§3.2/§3.3/§3.4/§5.1/§5.2/§5.3；`probe_egress.py`（`PROBE_REPORT_KEYS`、`precheck_probe_report`、`build_probe_phase_report`、`main`、`_self_test`） |
+| #4 PR#20 描述含陈旧「18fec77 unpushed」表述 | Major | 已用 `gh pr edit 20` 刷新 PR 描述为 rev 4 实际统计/状态：PR head 仍为 `18fec77`（`c2j/m1-gates`，OPEN 未合并），rev 4 提交位于本地分支 `c2j/m1gates-rev2-b` 未 push；剔除陈旧表述 | PR#20 描述 |
+| #5 方括号误用：`_is_safe_token("[127.0.0.1]")` 返回 True，与 docs/18 声明不符 | Minor | `_is_safe_token` 仅允许成对 `[...]` 包裹 IPv6 字面量；方括号 IPv4（如 `[127.0.0.1]`/`[10.0.0.1]`）与不配对括号拒绝；自测覆盖 | docs/18 §0/§5.1/§5.2；`probe_egress.py`（`_is_safe_token`、`_self_test`） |
+| #6 `probe_deny_udp_dns()` 在 try 外创建 socket，IPv6/locale `OSError` 会抛出而非 inconclusive | Minor | `socket.socket(...)` 与 `settimeout` 移入 try，创建失败由 `except OSError` 经 `_classify_connect_error` 归 `connect_error` 且 `inconclusive=true`、`probe_rejected=false`；`sock` 仅在创建成功后关闭；自测 monkeypatch socket 创建失败覆盖 | docs/18 §2.2/§5.1/§5.2；`probe_egress.py`（`probe_deny_udp_dns`、`_self_test`） |
+
+**结论**：rev 4 修复不改动 product code / 线类型；PR#20 保持 OPEN 待 Owner ratification（不得合并），rev 4 仅提交本地分支不 push；待 Coordinator 安排 20-r4 增量复核。

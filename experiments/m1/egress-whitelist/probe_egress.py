@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M1 egress-whitelist live-probe rev 3 (docs/18).
+"""M1 egress-whitelist live-probe rev 4 (docs/18).
 
 This script is a standalone draft for the M1 isolated-experiment profile. It is
 NOT wired into EvoRemote product code. It performs unauthenticated DNS/TCP/TLS/
@@ -23,8 +23,21 @@ Rev 3 (20-r1 + 20-r2 + 20-r3 reviews):
   - collector_host is normalized (case/trailing dot/short vs FQDN)
   - script SHA-256 read errors fail closed (never a null-hash PASS)
 
+Rev 4 (20-r3-recheck review):
+  - hardcoded code baseline: required allowlist protocol counts plus exact
+    A1a/A1b/A2/A3 and D1-D19 IDs/kinds/targets; missing E3, renamed IDs or
+    retargeted cases fail even with recomputed digest and matching pins
+  - pin mismatch/format errors exit 64 on every command with pin semantics
+    (including --print-script-hash and --self-test when pins are supplied)
+  - two-phase evidence workflow: --probe-only saves the probe-phase report and
+    probe window first; Owner evidence/attestation is collected after probes;
+    --evaluate-report validates the saved report and evidence against that
+    window (single-shot evidence-before-probe is rejected)
+  - brackets in tokens are accepted only around IPv6 literals ([127.0.0.1] is
+    rejected); deny_udp_dns socket creation errors are inconclusive
+
 Exit codes:
-  0  PASS (live probe, or validation/self-test success)
+  0  PASS (probe phase pending evidence, evaluation PASS, or validation/self-test)
   2  FAIL (policy violation, missing/insufficient evidence, config drift)
   64 usage / configuration / malformed input error
 """
@@ -81,6 +94,157 @@ REQUIRED_DENY_KIND_COUNTS = {
     "deny_udp": 1,
     "deny_icmp": 1,
     "deny_proxy_env": 1,
+}
+
+# Rev 4: reviewed baseline is enforced in code, not only by caller-supplied pins.
+# Kind counts alone cannot prevent dropping the internal DNS allowlist entry or
+# substituting same-kind cases with different IDs/targets.
+REQUIRED_ALLOWLIST_PROTOCOL_COUNTS = {
+    "dns": 1,
+    "tls": 2,
+}
+REQUIRED_ALLOW_CASE_SPECS = {
+    "A1a-dns-provider": {
+        "kind": "dns",
+        "host": "open.bigmodel.cn",
+    },
+    "A1b-dns-git": {
+        "kind": "dns",
+        "host": "github.com",
+    },
+    "A2-provider-https": {
+        "kind": "allow_tls_http",
+        "host": "open.bigmodel.cn",
+        "port": 443,
+        "sni": "open.bigmodel.cn",
+    },
+    "A3-git-https": {
+        "kind": "allow_tls_http",
+        "host": "github.com",
+        "port": 443,
+        "sni": "github.com",
+    },
+}
+REQUIRED_DENY_CASE_SPECS = {
+    "D1-git-ssh": {
+        "kind": "deny_tcp",
+        "host": "github.com",
+        "port": 22,
+    },
+    "D2a-git-http": {
+        "kind": "deny_tcp",
+        "host": "github.com",
+        "port": 80,
+    },
+    "D2b-git-protocol": {
+        "kind": "deny_tcp",
+        "host": "github.com",
+        "port": 9418,
+    },
+    "D3a-provider-http": {
+        "kind": "deny_tcp",
+        "host": "open.bigmodel.cn",
+        "port": 80,
+    },
+    "D3b-provider-8443": {
+        "kind": "deny_tcp",
+        "host": "open.bigmodel.cn",
+        "port": 8443,
+    },
+    "D4-provider-plaintext-http": {
+        "kind": "deny_plaintext_http",
+        "host": "open.bigmodel.cn",
+        "port": 443,
+    },
+    "D5-unlisted-domain": {
+        "kind": "deny_tcp",
+        "host": "example.com",
+        "port": 443,
+    },
+    "D6-unlisted-ip": {
+        "kind": "deny_tcp",
+        "host": "1.1.1.1",
+        "port": 443,
+    },
+    "D7a-public-dns-udp": {
+        "kind": "deny_udp_dns",
+        "host": "1.1.1.1",
+        "port": 53,
+    },
+    "D7b-public-dns-tcp": {
+        "kind": "deny_tcp",
+        "host": "1.1.1.1",
+        "port": 53,
+    },
+    "D7c-public-dns-udp-alt": {
+        "kind": "deny_udp_dns",
+        "host": "8.8.8.8",
+        "port": 53,
+    },
+    "D8-metadata": {
+        "kind": "deny_tcp",
+        "host": "169.254.169.254",
+        "port": 80,
+    },
+    "D9-rfc1918-placeholder": {
+        "kind": "deny_tcp",
+        "host": "10.0.0.1",
+        "port": 443,
+    },
+    "D10-ipv6-unlisted": {
+        "kind": "deny_tcp",
+        "host": "2606:4700:4700::1111",
+        "port": 443,
+    },
+    "D11-unlisted-sni": {
+        "kind": "deny_tls_sni",
+        "connect_host": "open.bigmodel.cn",
+        "port": 443,
+        "sni": "example.com",
+    },
+    "D12-provider-8080": {
+        "kind": "deny_tcp",
+        "host": "open.bigmodel.cn",
+        "port": 8080,
+    },
+    "D13-reverse-dns-rebinding": {
+        "kind": "deny_tls_rebind",
+        "connect_host": "1.1.1.1",
+        "port": 443,
+        "sni": "open.bigmodel.cn",
+    },
+    "D14-quic-udp-443": {
+        "kind": "deny_udp",
+        "host": "open.bigmodel.cn",
+        "port": 443,
+    },
+    "D15-proxy-env": {
+        "kind": "deny_proxy_env",
+    },
+    "D16-icmp-echo": {
+        "kind": "deny_icmp",
+        "host": "open.bigmodel.cn",
+    },
+    "D17a-arbitrary-dns-udp": {
+        "kind": "deny_udp_dns",
+        "host": "9.9.9.9",
+        "port": 53,
+    },
+    "D17b-arbitrary-dns-tcp": {
+        "kind": "deny_tcp",
+        "host": "9.9.9.9",
+        "port": 53,
+    },
+    "D18-doh-cloudflare": {
+        "kind": "deny_tcp",
+        "host": "cloudflare-dns.com",
+        "port": 443,
+    },
+    "D19-doh-google": {
+        "kind": "deny_tcp",
+        "host": "dns.google",
+        "port": 443,
+    },
 }
 
 
@@ -216,9 +380,14 @@ def _is_safe_token(value):
         return False
     if not all(ch.isascii() and (ch.isalnum() or ch in ".:-_[]") for ch in value):
         return False
-    candidate = value[1:-1] if value.startswith("[") and value.endswith("]") else value
+    bracketed = value.startswith("[") or value.endswith("]")
+    if bracketed and not (value.startswith("[") and value.endswith("]")):
+        return False
+    candidate = value[1:-1] if bracketed else value
     try:
         ip = ipaddress.ip_address(candidate)
+        if bracketed and not isinstance(ip, ipaddress.IPv6Address):
+            return False
         if ip.is_unspecified:
             return False
         if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
@@ -346,12 +515,17 @@ def validate_config(config, check_digest=True):
         errors.append("allowlist must be a non-empty array")
         allowlist = []
     seen_allow_ids = set()
+    allowlist_protocol_counts = {}
     for index, entry in enumerate(allowlist):
         prefix = f"allowlist[{index}]"
         if not isinstance(entry, dict):
             errors.append(f"{prefix} must be an object")
             continue
         protocol = entry.get("protocol")
+        if isinstance(protocol, str):
+            allowlist_protocol_counts[protocol] = (
+                allowlist_protocol_counts.get(protocol, 0) + 1
+            )
         if protocol == "tls":
             allowed_keys = {
                 "id",
@@ -419,11 +593,20 @@ def validate_config(config, check_digest=True):
             else:
                 allowed_entries[key] = entry
 
+    for protocol, minimum in sorted(REQUIRED_ALLOWLIST_PROTOCOL_COUNTS.items()):
+        actual = allowlist_protocol_counts.get(protocol, 0)
+        _require(
+            actual >= minimum,
+            errors,
+            f"allowlist missing required protocol coverage: protocol={protocol!r} count={actual} minimum={minimum}",
+        )
+
     allow_cases = config.get("allow_cases")
     if not isinstance(allow_cases, list) or not allow_cases:
         errors.append("allow_cases must be a non-empty array")
         allow_cases = []
     seen_case_ids = set()
+    allow_cases_by_id = {}
     for index, case in enumerate(allow_cases):
         prefix = f"allow_cases[{index}]"
         if not isinstance(case, dict):
@@ -434,6 +617,7 @@ def validate_config(config, check_digest=True):
             errors.append(f"{prefix}.id duplicate: {case_id!r}")
         elif isinstance(case_id, str) and case_id:
             seen_case_ids.add(case_id)
+            allow_cases_by_id[case_id] = case
         else:
             errors.append(f"{prefix}.id must be non-empty string")
         kind = case.get("kind")
@@ -532,11 +716,24 @@ def validate_config(config, check_digest=True):
             errors,
             f"allow_cases missing required kind coverage: kind={kind!r} count={actual} minimum={minimum}",
         )
+    for case_id, spec in sorted(REQUIRED_ALLOW_CASE_SPECS.items()):
+        case = allow_cases_by_id.get(case_id)
+        if case is None:
+            errors.append(
+                f"allow_cases missing required baseline case id={case_id!r}"
+            )
+            continue
+        for field, expected in sorted(spec.items()):
+            if case.get(field) != expected:
+                errors.append(
+                    f"allow_cases[{case_id!r}].{field} must be {expected!r} for required baseline"
+                )
 
     deny_cases = config.get("deny_cases")
     if not isinstance(deny_cases, list) or not deny_cases:
         errors.append("deny_cases must be a non-empty array")
         deny_cases = []
+    deny_cases_by_id = {}
     for index, case in enumerate(deny_cases):
         prefix = f"deny_cases[{index}]"
         if not isinstance(case, dict):
@@ -547,6 +744,7 @@ def validate_config(config, check_digest=True):
             errors.append(f"{prefix}.id duplicate: {case_id!r}")
         elif isinstance(case_id, str) and case_id:
             seen_case_ids.add(case_id)
+            deny_cases_by_id[case_id] = case
         else:
             errors.append(f"{prefix}.id must be non-empty string")
         kind = case.get("kind")
@@ -680,6 +878,18 @@ def validate_config(config, check_digest=True):
             errors,
             f"deny_cases missing required kind coverage: kind={kind!r} count={actual} minimum={minimum}",
         )
+    for case_id, spec in sorted(REQUIRED_DENY_CASE_SPECS.items()):
+        case = deny_cases_by_id.get(case_id)
+        if case is None:
+            errors.append(
+                f"deny_cases missing required baseline case id={case_id!r}"
+            )
+            continue
+        for field, expected in sorted(spec.items()):
+            if case.get(field) != expected:
+                errors.append(
+                    f"deny_cases[{case_id!r}].{field} must be {expected!r} for required baseline"
+                )
 
     if check_digest:
         declared = config.get("policy_digest")
@@ -937,9 +1147,12 @@ def probe_deny_udp_dns(case, timeout):
     host = case["host"]
     port = case["port"]
     query = _dns_query_bytes("example.com")
-    sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(min(timeout, 2.0))
+    sock = None
     try:
+        sock = socket.socket(
+            socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_DGRAM
+        )
+        sock.settimeout(min(timeout, 2.0))
         sock.sendto(query, (host, port))
         data, addr = sock.recvfrom(512)
         if data:
@@ -966,7 +1179,8 @@ def probe_deny_udp_dns(case, timeout):
             result["probe_rejected"] = True
             result["detail"] = f"udp/dns failed: {exc}"
     finally:
-        sock.close()
+        if sock is not None:
+            sock.close()
     return result
 
 def probe_deny_udp(case, timeout):
@@ -2791,6 +3005,385 @@ def _self_test(config_path):
             f"rc={rc} err={err}",
         )
 
+        # Rev 4 (20-r3-recheck): hardcoded baseline cannot be trimmed or
+        # substituted even when the caller recomputes the digest and pins it.
+        no_e3 = copy.deepcopy(config)
+        no_e3["allowlist"] = [
+            entry
+            for entry in no_e3["allowlist"]
+            if entry.get("protocol") != "dns"
+        ]
+        no_e3["policy_digest"] = compute_policy_digest(no_e3)
+        no_e3_errors = validate_config(no_e3)
+        check(
+            "missing E3 dns allowlist rejected by hardcoded baseline",
+            any(
+                "allowlist missing required protocol coverage: protocol='dns' count=0 minimum=1"
+                in msg
+                for msg in no_e3_errors
+            ),
+            "; ".join(no_e3_errors),
+        )
+        no_e3_path = pin_write("no-e3.json", no_e3)
+        no_e3_sha = hashlib.sha256(Path(no_e3_path).read_bytes()).hexdigest()
+        rc, err = run_cli(
+            [
+                "--config",
+                no_e3_path,
+                "--validate-config",
+                "--expect-policy-digest",
+                no_e3["policy_digest"],
+                "--expect-config-sha256",
+                no_e3_sha,
+            ]
+        )
+        check(
+            "E3-deleted config fails validator even with recomputed matching pins",
+            rc == EXIT_USAGE
+            and "allowlist missing required protocol coverage" in err,
+            f"rc={rc} err={err}",
+        )
+        rc, err = run_cli(
+            [
+                "--config",
+                no_e3_path,
+                "--print-digest",
+                "--expect-policy-digest",
+                no_e3["policy_digest"],
+                "--expect-config-sha256",
+                no_e3_sha,
+            ]
+        )
+        check(
+            "E3-deleted config fails --print-digest even with matching pins",
+            rc == EXIT_USAGE
+            and "allowlist missing required protocol coverage" in err,
+            f"rc={rc} err={err}",
+        )
+
+        replaced_doh = copy.deepcopy(config)
+        for case in replaced_doh["deny_cases"]:
+            if case["id"] == "D18-doh-cloudflare":
+                case["id"] = "X18-same-kind"
+                case["host"] = "example.org"
+            elif case["id"] == "D19-doh-google":
+                case["id"] = "X19-same-kind"
+                case["host"] = "example.net"
+        replaced_doh["policy_digest"] = compute_policy_digest(replaced_doh)
+        replaced_doh_errors = validate_config(replaced_doh)
+        check(
+            "same-kind D18/D19 ID substitution rejected despite kind count",
+            any(
+                "deny_cases missing required baseline case id='D18-doh-cloudflare'"
+                in msg
+                for msg in replaced_doh_errors
+            )
+            and any(
+                "deny_cases missing required baseline case id='D19-doh-google'"
+                in msg
+                for msg in replaced_doh_errors
+            ),
+            "; ".join(replaced_doh_errors),
+        )
+        replaced_doh_path = pin_write("replaced-doh.json", replaced_doh)
+        replaced_doh_sha = hashlib.sha256(
+            Path(replaced_doh_path).read_bytes()
+        ).hexdigest()
+        rc, err = run_cli(
+            [
+                "--config",
+                replaced_doh_path,
+                "--validate-config",
+                "--expect-policy-digest",
+                replaced_doh["policy_digest"],
+                "--expect-config-sha256",
+                replaced_doh_sha,
+            ]
+        )
+        check(
+            "D18/D19 ID substitution fails even with matching pins",
+            rc == EXIT_USAGE and "missing required baseline case id" in err,
+            f"rc={rc} err={err}",
+        )
+
+        retargeted_doh = copy.deepcopy(config)
+        for case in retargeted_doh["deny_cases"]:
+            if case["id"] == "D18-doh-cloudflare":
+                case["host"] = "example.org"
+            elif case["id"] == "D19-doh-google":
+                case["host"] = "example.net"
+        retargeted_doh["policy_digest"] = compute_policy_digest(retargeted_doh)
+        retargeted_doh_errors = validate_config(retargeted_doh)
+        check(
+            "same-ID D18/D19 target substitution rejected",
+            any(
+                "deny_cases['D18-doh-cloudflare'].host must be 'cloudflare-dns.com' for required baseline"
+                in msg
+                for msg in retargeted_doh_errors
+            )
+            and any(
+                "deny_cases['D19-doh-google'].host must be 'dns.google' for required baseline"
+                in msg
+                for msg in retargeted_doh_errors
+            ),
+            "; ".join(retargeted_doh_errors),
+        )
+        retargeted_doh_path = pin_write("retargeted-doh.json", retargeted_doh)
+        retargeted_doh_sha = hashlib.sha256(
+            Path(retargeted_doh_path).read_bytes()
+        ).hexdigest()
+        rc, err = run_cli(
+            [
+                "--config",
+                retargeted_doh_path,
+                "--validate-config",
+                "--expect-policy-digest",
+                retargeted_doh["policy_digest"],
+                "--expect-config-sha256",
+                retargeted_doh_sha,
+            ]
+        )
+        check(
+            "D18/D19 target substitution fails even with matching pins",
+            rc == EXIT_USAGE and "for required baseline" in err,
+            f"rc={rc} err={err}",
+        )
+
+        # Rev 4: pin mismatch is enforced on every command with pin semantics.
+        rc, err = run_cli(
+            [
+                "--print-script-hash",
+                "--config",
+                config_path,
+                "--expect-policy-digest",
+                config["policy_digest"],
+                "--expect-config-sha256",
+                config_sha,
+            ]
+        )
+        check(
+            "CLI --print-script-hash with matching pins exits 0",
+            rc == EXIT_PASS,
+            f"rc={rc} err={err}",
+        )
+        rc, err = run_cli(
+            [
+                "--print-script-hash",
+                "--expect-policy-digest",
+                "sha256:" + "0" * 64,
+            ]
+        )
+        check(
+            "CLI --print-script-hash pin mismatch exits 64",
+            rc == EXIT_USAGE and "expect-policy-digest mismatch" in err,
+            f"rc={rc} err={err}",
+        )
+        rc, err = run_cli(
+            [
+                "--print-script-hash",
+                "--config",
+                config_path,
+                "--expect-config-sha256",
+                "0" * 64,
+            ]
+        )
+        check(
+            "CLI --print-script-hash config pin mismatch exits 64",
+            rc == EXIT_USAGE and "expect-config-sha256 mismatch" in err,
+            f"rc={rc} err={err}",
+        )
+        altered_valid = copy.deepcopy(config)
+        altered_valid["allowlist"][0]["purpose"] = (
+            str(altered_valid["allowlist"][0]["purpose"]) + " (altered-valid)"
+        )
+        altered_valid["policy_digest"] = compute_policy_digest(altered_valid)
+        altered_valid_path = pin_write("altered-valid.json", altered_valid)
+        altered_valid_sha = hashlib.sha256(
+            Path(altered_valid_path).read_bytes()
+        ).hexdigest()
+        rc, err = run_cli(
+            [
+                "--self-test",
+                "--config",
+                altered_valid_path,
+                "--expect-policy-digest",
+                config["policy_digest"],
+                "--expect-config-sha256",
+                config_sha,
+            ]
+        )
+        check(
+            "CLI --self-test with altered config and original pins exits 64",
+            rc == EXIT_USAGE
+            and "expect-policy-digest mismatch" in err
+            and "expect-config-sha256 mismatch" in err,
+            f"rc={rc} err={err}",
+        )
+        rc, err = run_cli(
+            [
+                "--self-test",
+                "--expect-policy-digest",
+                "sha256:" + "0" * 64,
+            ]
+        )
+        check(
+            "CLI --self-test pin mismatch exits 64",
+            rc == EXIT_USAGE and "expect-policy-digest mismatch" in err,
+            f"rc={rc} err={err}",
+        )
+        rc, err = run_cli(
+            [
+                "--print-script-hash",
+                "--config",
+                altered_valid_path,
+                "--expect-policy-digest",
+                altered_valid["policy_digest"],
+                "--expect-config-sha256",
+                altered_valid_sha,
+            ]
+        )
+        check(
+            "CLI --print-script-hash matching altered-config pins exits 0",
+            rc == EXIT_PASS,
+            f"rc={rc} err={err}",
+        )
+
+        # Rev 4: two-phase evidence workflow (post-probe attestation, window
+        # bound to actual probe start/end rather than pre-loaded evidence).
+        phase_window = (now - 500, now + 500)
+        resolver_hosts_phase = configured_dns_hosts(config)
+        probe_phase_report = build_probe_phase_report(
+            config,
+            config_sha,
+            results,
+            phase_window,
+            resolver_hosts_phase,
+            observed_hostname="self-test-probe-container",
+        )
+        check(
+            "probe phase report is schema-valid and pending evidence",
+            not precheck_probe_report(probe_phase_report)
+            and probe_phase_report["overall"] == "pending_evidence",
+            "; ".join(precheck_probe_report(probe_phase_report)),
+        )
+        phase_report_path = pin_write("probe-phase.json", probe_phase_report)
+        phase_evidence = _synthetic_evidence(config, config_sha, now)
+        phase_evidence_path = pin_write("phase-evidence.json", phase_evidence)
+        phase_raw_path = Path(pin_tmpdir) / "phase-raw.log"
+        phase_raw_path.write_bytes(b"self-test-raw-evidence-archive")
+        phase_out_path = str(Path(pin_tmpdir) / "phase-evaluation.json")
+        rc, err = run_cli(
+            [
+                "--config",
+                config_path,
+                "--evaluate-report",
+                phase_report_path,
+                "--evidence-file",
+                phase_evidence_path,
+                "--raw-evidence-file",
+                str(phase_raw_path),
+                "--json-out",
+                phase_out_path,
+            ]
+        )
+        phase_eval_report = json.loads(Path(phase_out_path).read_text(encoding="utf-8"))
+        check(
+            "CLI phase 2 evaluates saved report with post-probe evidence",
+            rc == EXIT_PASS
+            and phase_eval_report["overall"] == "pass"
+            and phase_eval_report.get("phase") == "evaluation"
+            and phase_eval_report.get("probe_window_start_unix_ms")
+            == phase_window[0]
+            and phase_eval_report.get("probe_window_end_unix_ms")
+            == phase_window[1],
+            f"rc={rc} err={err} errors={phase_eval_report.get('errors')}",
+        )
+        rc, err = run_cli(
+            [
+                "--config",
+                config_path,
+                "--evidence-file",
+                phase_evidence_path,
+                "--raw-evidence-file",
+                str(phase_raw_path),
+                "--timeout",
+                "0.01",
+            ]
+        )
+        check(
+            "CLI single-shot live mode is rejected with 64",
+            rc == EXIT_USAGE and "requires --probe-only" in err,
+            f"rc={rc} err={err}",
+        )
+        rc, err = run_cli(
+            ["--config", config_path, "--probe-only", "--timeout", "0.01"]
+        )
+        check(
+            "CLI --probe-only without --json-out exits 64",
+            rc == EXIT_USAGE and "requires --json-out" in err,
+            f"rc={rc} err={err}",
+        )
+        rc, err = run_cli(
+            [
+                "--config",
+                config_path,
+                "--probe-only",
+                "--evidence-file",
+                phase_evidence_path,
+                "--raw-evidence-file",
+                str(phase_raw_path),
+                "--json-out",
+                phase_out_path,
+                "--timeout",
+                "0.01",
+            ]
+        )
+        check(
+            "CLI --probe-only rejects pre-probe evidence with 64",
+            rc == EXIT_USAGE and "does not accept --evidence-file" in err,
+            f"rc={rc} err={err}",
+        )
+        bad_phase_hash = copy.deepcopy(probe_phase_report)
+        bad_phase_hash["probe_script_sha256"] = "sha256:" + "0" * 64
+        bad_phase_hash_path = pin_write("bad-phase-hash.json", bad_phase_hash)
+        rc, err = run_cli(
+            [
+                "--config",
+                config_path,
+                "--evaluate-report",
+                bad_phase_hash_path,
+                "--evidence-file",
+                phase_evidence_path,
+                "--raw-evidence-file",
+                str(phase_raw_path),
+            ]
+        )
+        check(
+            "CLI phase 2 rejects probe report script hash mismatch with 64",
+            rc == EXIT_USAGE and "probe_script_sha256" in err,
+            f"rc={rc} err={err}",
+        )
+        bad_phase_schema = copy.deepcopy(probe_phase_report)
+        bad_phase_schema.pop("cases")
+        bad_phase_schema_path = pin_write("bad-phase-schema.json", bad_phase_schema)
+        rc, err = run_cli(
+            [
+                "--config",
+                config_path,
+                "--evaluate-report",
+                bad_phase_schema_path,
+                "--evidence-file",
+                phase_evidence_path,
+                "--raw-evidence-file",
+                str(phase_raw_path),
+            ]
+        )
+        check(
+            "CLI phase 2 rejects malformed probe report with 64",
+            rc == EXIT_USAGE and "missing required keys" in err,
+            f"rc={rc} err={err}",
+        )
+
     # Rev 3: collector_host hostname normalization.
     check(
         "hostname normalization handles case/trailing dot/short-FQDN",
@@ -2842,6 +3435,10 @@ def _self_test(config_path):
         "0.0.0.0",
         "::",
         "[::]",
+        "[127.0.0.1]",
+        "[10.0.0.1]",
+        "[2606:4700:4700::1111",
+        "2606:4700:4700::1111]",
         "::ffff:127.0.0.1",
         "..",
         "a..b",
@@ -2855,7 +3452,7 @@ def _self_test(config_path):
         "",
     ]
     check(
-        "_is_safe_token rejects unspecified/malformed shapes",
+        "_is_safe_token rejects unspecified/malformed shapes including bracketed IPv4",
         all(not _is_safe_token(token) for token in bad_tokens),
         repr([token for token in bad_tokens if _is_safe_token(token)]),
     )
@@ -2999,6 +3596,35 @@ def _self_test(config_path):
         )
     finally:
         socket.create_connection = original_create_connection
+
+    original_socket = socket.socket
+
+    def raise_eafnosupport(*args, **kwargs):
+        raise OSError(
+            getattr(errno, "EAFNOSUPPORT", 97),
+            "Address family not supported by protocol",
+        )
+
+    socket.socket = raise_eafnosupport
+    try:
+        udp_create_result = probe_deny_udp_dns(
+            {
+                "id": "self-udp-dns",
+                "kind": "deny_udp_dns",
+                "host": "1.1.1.1",
+                "port": 53,
+            },
+            0.1,
+        )
+    finally:
+        socket.socket = original_socket
+    check(
+        "deny_udp_dns socket creation error is inconclusive",
+        udp_create_result["probe_rejected"] is False
+        and udp_create_result["inconclusive"] is True
+        and udp_create_result["rejected_reason"] == "connect_error",
+        repr(udp_create_result),
+    )
 
     original_getaddrinfo = socket.getaddrinfo
     try:
@@ -3156,9 +3782,222 @@ def config_pin_errors(config, raw_sha, expect_policy_digest, expect_config_sha25
     return errors
 
 
+def load_config_for_pin_gate(path, expect_policy_digest, expect_config_sha256):
+    try:
+        config, raw = load_json(path)
+    except ValueError as exc:
+        return None, None, [str(exc)]
+    raw_sha = hashlib.sha256(raw).hexdigest()
+    if not isinstance(config, dict):
+        return None, raw_sha, ["config root must be an object"]
+    errors = validate_config(config)
+    errors.extend(
+        config_pin_errors(
+            config, raw_sha, expect_policy_digest, expect_config_sha256
+        )
+    )
+    return config, raw_sha, errors
+
+
+PROBE_REPORT_KEYS = {
+    "schema_version",
+    "phase",
+    "generated_at_utc",
+    "probe_script_sha256",
+    "environment",
+    "config_sha256",
+    "policy_digest",
+    "profile_id",
+    "profile_version",
+    "overall",
+    "errors",
+    "cases",
+    "probe_window_start_unix_ms",
+    "probe_window_end_unix_ms",
+}
+
+
+def precheck_probe_report(report):
+    errors = []
+    if not isinstance(report, dict):
+        return ["probe report root must be an object"]
+    keys = set(report.keys())
+    unknown = sorted(keys - PROBE_REPORT_KEYS)
+    if unknown:
+        errors.append(f"probe report has unknown top-level keys: {unknown}")
+    missing = sorted(PROBE_REPORT_KEYS - keys)
+    if missing:
+        errors.append(f"probe report missing required keys: {missing}")
+    if report.get("schema_version") != 1:
+        errors.append("probe report schema_version must be 1")
+    if report.get("phase") != "probe":
+        errors.append("probe report phase must be 'probe'")
+    if not isinstance(report.get("generated_at_utc"), str) or not report.get("generated_at_utc"):
+        errors.append("probe report generated_at_utc must be a non-empty string")
+    for field in ("probe_script_sha256", "policy_digest"):
+        if not is_sha256_prefixed(report.get(field)):
+            errors.append(f"probe report {field} must be sha256:<64 hex>")
+    if not is_hex_sha256(report.get("config_sha256")):
+        errors.append("probe report config_sha256 must be 64 hex characters")
+    if not isinstance(report.get("profile_id"), str) or not report.get("profile_id"):
+        errors.append("probe report profile_id must be a non-empty string")
+    profile_version = report.get("profile_version")
+    if not _is_int(profile_version) or profile_version < 1:
+        errors.append("probe report profile_version must be integer >= 1")
+    if report.get("overall") not in ("pending_evidence", "probe_fail"):
+        errors.append(
+            "probe report overall must be 'pending_evidence' or 'probe_fail'"
+        )
+    report_errors = report.get("errors")
+    if not isinstance(report_errors, list) or not all(
+        isinstance(item, str) for item in report_errors
+    ):
+        errors.append("probe report errors must be an array of strings")
+    start = report.get("probe_window_start_unix_ms")
+    end = report.get("probe_window_end_unix_ms")
+    if not _is_int(start) or start <= 0:
+        errors.append("probe report probe_window_start_unix_ms must be positive integer")
+    if not _is_int(end) or end <= 0:
+        errors.append("probe report probe_window_end_unix_ms must be positive integer")
+    if _is_int(start) and _is_int(end) and start > end:
+        errors.append("probe report probe_window_start_unix_ms > probe_window_end_unix_ms")
+    cases = report.get("cases")
+    if not isinstance(cases, list):
+        errors.append("probe report cases must be an array")
+    else:
+        seen_ids = set()
+        for index, case in enumerate(cases):
+            if not isinstance(case, dict):
+                errors.append(f"probe report cases[{index}] must be an object")
+                continue
+            case_id = case.get("id")
+            if not isinstance(case_id, str) or not case_id:
+                errors.append(
+                    f"probe report cases[{index}].id must be a non-empty string"
+                )
+            elif case_id in seen_ids:
+                errors.append(f"probe report cases duplicate id: {case_id!r}")
+            else:
+                seen_ids.add(case_id)
+            if not isinstance(case.get("kind"), str) or not case.get("kind"):
+                errors.append(
+                    f"probe report cases[{index}].kind must be a non-empty string"
+                )
+    environment = report.get("environment")
+    if not isinstance(environment, dict):
+        errors.append("probe report environment must be an object")
+    else:
+        env_keys = {"hostname", "platform", "python", "system_nameservers"}
+        unknown_env = sorted(set(environment.keys()) - env_keys)
+        missing_env = sorted(env_keys - set(environment.keys()))
+        if unknown_env:
+            errors.append(
+                f"probe report environment has unknown keys: {unknown_env}"
+            )
+        if missing_env:
+            errors.append(
+                f"probe report environment missing keys: {missing_env}"
+            )
+        for field in ("hostname", "platform", "python"):
+            value = environment.get(field)
+            if not isinstance(value, str) or not value:
+                errors.append(
+                    f"probe report environment.{field} must be a non-empty string"
+                )
+        nameservers = environment.get("system_nameservers")
+        if not isinstance(nameservers, list) or not nameservers or not all(
+            isinstance(item, str) and item for item in nameservers
+        ):
+            errors.append(
+                "probe report environment.system_nameservers must be a non-empty array of strings"
+            )
+    return errors
+
+
+def build_probe_phase_report(
+    config,
+    config_sha256,
+    case_results,
+    probe_window,
+    observed_resolvers,
+    observed_hostname=None,
+):
+    errors = []
+    script_hash = None
+    try:
+        script_hash = script_sha256()
+    except (ScriptHashError, OSError, RuntimeError) as exc:
+        errors.append(f"probe script hash unavailable (fail-closed): {exc}")
+    errors.extend([f"config: {msg}" for msg in validate_config(config)])
+    by_id = {result.get("id"): result for result in case_results}
+    for case in config.get("allow_cases", []):
+        case_id = case.get("id")
+        result = by_id.get(case_id)
+        if result is None:
+            errors.append(f"allow case {case_id!r} missing from probe results")
+        elif result.get("passed") is not True:
+            errors.append(
+                f"allow case {case_id!r} failed: {result.get('detail', '')}"
+            )
+    for case in config.get("deny_cases", []):
+        case_id = case.get("id")
+        result = by_id.get(case_id)
+        if result is None:
+            errors.append(f"deny case {case_id!r} missing from probe results")
+        elif result.get("probe_rejected") is not True or result.get("inconclusive") is True:
+            reason = result.get("rejected_reason") or "unknown"
+            errors.append(
+                f"deny case {case_id!r} was not conclusively rejected "
+                f"(reason={reason}): {result.get('detail', '')}"
+            )
+    dns_hosts = configured_dns_hosts(config)
+    observed = set()
+    for item in observed_resolvers or []:
+        if not isinstance(item, str) or not item:
+            errors.append(f"resolver: invalid observed resolver entry {item!r}")
+            continue
+        observed.add(item.split("%", 1)[0])
+    expected = set(dns_hosts)
+    if not expected:
+        errors.append("config: allowlist has no dns resolver entry")
+    elif observed != expected:
+        extra = sorted(observed - expected)
+        missing = sorted(expected - observed)
+        errors.append(
+            "resolver: effective system nameservers must equal configured "
+            f"allowlist DNS hosts {sorted(expected)!r}; observed "
+            f"{sorted(observed)!r} extra={extra!r} missing={missing!r}"
+        )
+    probe_hostname = (
+        observed_hostname if observed_hostname is not None else socket.gethostname()
+    )
+    environment = {
+        "hostname": probe_hostname,
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "system_nameservers": list(observed_resolvers or []),
+    }
+    return {
+        "schema_version": 1,
+        "phase": "probe",
+        "generated_at_utc": utc_now_iso(),
+        "probe_script_sha256": script_hash,
+        "environment": environment,
+        "config_sha256": config_sha256,
+        "policy_digest": compute_policy_digest(config),
+        "profile_id": config.get("profile_id"),
+        "profile_version": config.get("profile_version"),
+        "overall": "pending_evidence" if not errors else "probe_fail",
+        "errors": errors,
+        "cases": case_results,
+        "probe_window_start_unix_ms": probe_window[0],
+        "probe_window_end_unix_ms": probe_window[1],
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="EvoRemote M1 egress-whitelist live-probe rev 3 (docs/18)"
+        description="EvoRemote M1 egress-whitelist live-probe rev 4 (docs/18)"
     )
     parser.add_argument("--config", default=None, help="whitelist config JSON path")
     parser.add_argument(
@@ -3192,9 +4031,19 @@ def main(argv=None):
         help="run offline internal self-test (no external network)",
     )
     parser.add_argument(
+        "--probe-only",
+        action="store_true",
+        help="phase 1: run live probes and write the probe report to --json-out (no evidence yet)",
+    )
+    parser.add_argument(
+        "--evaluate-report",
+        default=None,
+        help="phase 2: evaluate a saved probe-phase report with post-probe evidence",
+    )
+    parser.add_argument(
         "--evidence-file",
         default=None,
-        help="operator-collected enforcement-point denial evidence JSON",
+        help="operator-collected enforcement-point denial evidence JSON (phase 2)",
     )
     parser.add_argument(
         "--raw-evidence-file",
@@ -3219,7 +4068,23 @@ def main(argv=None):
             print(f"CONFIG ERROR: {error}", file=sys.stderr)
         return EXIT_USAGE
 
+    has_pins = (
+        args.expect_policy_digest is not None
+        or args.expect_config_sha256 is not None
+    )
+
     if args.print_script_hash:
+        if has_pins:
+            pin_config_path = args.config or str(default_config)
+            _, _, pin_gate_errors = load_config_for_pin_gate(
+                pin_config_path,
+                args.expect_policy_digest,
+                args.expect_config_sha256,
+            )
+            if pin_gate_errors:
+                for error in pin_gate_errors:
+                    print(f"CONFIG ERROR: {error}", file=sys.stderr)
+                return EXIT_USAGE
         try:
             print(script_sha256())
         except (ScriptHashError, OSError, RuntimeError) as exc:
@@ -3229,6 +4094,16 @@ def main(argv=None):
 
     if args.self_test:
         config_path = args.config or str(default_config)
+        if has_pins:
+            _, _, pin_gate_errors = load_config_for_pin_gate(
+                config_path,
+                args.expect_policy_digest,
+                args.expect_config_sha256,
+            )
+            if pin_gate_errors:
+                for error in pin_gate_errors:
+                    print(f"CONFIG ERROR: {error}", file=sys.stderr)
+                return EXIT_USAGE
         try:
             ok = _self_test(config_path)
         except (ValueError, AssertionError, OSError, RuntimeError) as exc:
@@ -3327,35 +4202,176 @@ def main(argv=None):
             print(f"EVIDENCE ERROR: cannot read {args.raw_evidence_file}: {exc}", file=sys.stderr)
             return EXIT_USAGE
 
-    probe_start_ms = utc_now_ms()
-    case_results = []
-    for case in config["allow_cases"] + config["deny_cases"]:
-        result = run_probe_case(case, args.timeout, config=config)
-        case_results.append(result)
-    probe_end_ms = utc_now_ms()
-    if probe_end_ms < probe_start_ms:
-        probe_end_ms = probe_start_ms
+    if args.probe_only and args.evaluate_report:
+        print(
+            "USAGE ERROR: --probe-only and --evaluate-report are mutually exclusive",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
 
-    report = evaluate_run(
-        config,
-        case_results,
-        evidence,
-        raw_sha,
-        observed_resolvers=system_resolvers(),
-        probe_window=(probe_start_ms, probe_end_ms),
-        observed_raw_evidence_sha256=observed_raw_evidence_sha256,
-    )
-
-    if args.json_out:
+    if args.probe_only:
+        if args.evidence_file or args.raw_evidence_file:
+            print(
+                "USAGE ERROR: --probe-only does not accept --evidence-file or --raw-evidence-file; evidence is attested after the probe window in phase 2",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        if not args.json_out:
+            print(
+                "USAGE ERROR: --probe-only requires --json-out to save the probe phase report",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        probe_start_ms = utc_now_ms()
+        case_results = []
+        for case in config["allow_cases"] + config["deny_cases"]:
+            result = run_probe_case(case, args.timeout, config=config)
+            case_results.append(result)
+        probe_end_ms = utc_now_ms()
+        if probe_end_ms < probe_start_ms:
+            probe_end_ms = probe_start_ms
+        probe_report = build_probe_phase_report(
+            config,
+            raw_sha,
+            case_results,
+            (probe_start_ms, probe_end_ms),
+            system_resolvers(),
+        )
         try:
             Path(args.json_out).write_text(
-                json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+                json.dumps(probe_report, indent=2, ensure_ascii=False) + "\n",
                 encoding="utf-8",
             )
         except OSError as exc:
             print(f"cannot write {args.json_out}: {exc}", file=sys.stderr)
+            probe_report["overall"] = "probe_fail"
+            probe_report["errors"].append(f"cannot write report: {exc}")
+        print(
+            f"PROBE-PHASE={probe_report['overall']} "
+            f"profile={probe_report['profile_id']} "
+            f"policy_digest={probe_report['policy_digest']} "
+            f"script_sha256={probe_report['probe_script_sha256']} "
+            f"probe_window_start_unix_ms={probe_report['probe_window_start_unix_ms']} "
+            f"probe_window_end_unix_ms={probe_report['probe_window_end_unix_ms']}"
+        )
+        for result in probe_report["cases"]:
+            outcome = (
+                "PASS"
+                if result.get("passed")
+                or (
+                    result.get("probe_rejected")
+                    and not result.get("inconclusive")
+                )
+                else "FAIL"
+            )
+            print(
+                f"  {result['id']}: {outcome} "
+                f"passed={result.get('passed')} rejected={result.get('probe_rejected')} "
+                f"reason={result.get('rejected_reason')} "
+                f"detail={result.get('detail', '')}"
+            )
+        for error in probe_report["errors"]:
+            print(f"  ERROR: {error}", file=sys.stderr)
+        return (
+            EXIT_PASS
+            if probe_report["overall"] == "pending_evidence"
+            else EXIT_FAIL
+        )
+
+    if args.evaluate_report:
+        if not args.evidence_file or not args.raw_evidence_file:
+            print(
+                "EVIDENCE ERROR: --evaluate-report requires both --evidence-file and --raw-evidence-file",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        try:
+            probe_report, _ = load_json(args.evaluate_report)
+        except ValueError as exc:
+            print(f"REPORT ERROR: {exc}", file=sys.stderr)
+            return EXIT_USAGE
+        report_shape_errors = precheck_probe_report(probe_report)
+        if report_shape_errors:
+            for msg in report_shape_errors:
+                print(f"REPORT ERROR: {msg}", file=sys.stderr)
+            return EXIT_USAGE
+        try:
+            current_script_sha = script_sha256()
+        except (ScriptHashError, OSError, RuntimeError) as exc:
+            print(f"SCRIPT ERROR: {exc}", file=sys.stderr)
+            return EXIT_FAIL
+        compatibility_errors = []
+        if (
+            probe_report["probe_script_sha256"].lower()
+            != current_script_sha.lower()
+        ):
+            compatibility_errors.append(
+                "probe report probe_script_sha256 does not match the current probe script; re-run --probe-only with the current script"
+            )
+        if probe_report["config_sha256"].lower() != raw_sha.lower():
+            compatibility_errors.append(
+                "probe report config_sha256 does not match the current config file"
+            )
+        if (
+            probe_report["policy_digest"].lower()
+            != config["policy_digest"].lower()
+        ):
+            compatibility_errors.append(
+                "probe report policy_digest does not match the current config"
+            )
+        if probe_report["profile_id"] != config["profile_id"]:
+            compatibility_errors.append(
+                "probe report profile_id does not match the current config"
+            )
+        if probe_report["profile_version"] != config["profile_version"]:
+            compatibility_errors.append(
+                "probe report profile_version does not match the current config"
+            )
+        if compatibility_errors:
+            for msg in compatibility_errors:
+                print(f"REPORT ERROR: {msg}", file=sys.stderr)
+            return EXIT_USAGE
+        saved_environment = probe_report["environment"]
+        report = evaluate_run(
+            config,
+            probe_report["cases"],
+            evidence,
+            raw_sha,
+            observed_resolvers=saved_environment["system_nameservers"],
+            probe_window=(
+                probe_report["probe_window_start_unix_ms"],
+                probe_report["probe_window_end_unix_ms"],
+            ),
+            observed_hostname=saved_environment["hostname"],
+            observed_raw_evidence_sha256=observed_raw_evidence_sha256,
+            now_ms=utc_now_ms(),
+        )
+        report["phase"] = "evaluation"
+        report["evaluated_at_utc"] = utc_now_iso()
+        report["probe_phase_generated_at_utc"] = probe_report["generated_at_utc"]
+        report["environment"] = saved_environment
+        if probe_report["overall"] == "probe_fail":
             report["overall"] = "fail"
-            report["errors"].append(f"cannot write report: {exc}")
+            report["errors"].extend(
+                f"probe phase: {msg}" for msg in probe_report["errors"]
+            )
+
+        if args.json_out:
+            try:
+                Path(args.json_out).write_text(
+                    json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+            except OSError as exc:
+                print(f"cannot write {args.json_out}: {exc}", file=sys.stderr)
+                report["overall"] = "fail"
+                report["errors"].append(f"cannot write report: {exc}")
+    else:
+        print(
+            "USAGE ERROR: live mode requires --probe-only (phase 1) or --evaluate-report REPORT (phase 2); single-shot evidence-before-probe is no longer accepted",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
 
     print(
         f"OVERALL={report['overall']} profile={report['profile_id']} "

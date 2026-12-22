@@ -1,14 +1,15 @@
-# EvoRemote M1 出口白名单实测方案（首 profile：`opencode-v1-m1-isolated`，rev 3 + 20-r3 修订）
+# EvoRemote M1 出口白名单实测方案（首 profile：`opencode-v1-m1-isolated`，rev 4 + 20-r3/20-r3-recheck 修订）
 
-- 日期：2026-12-22（**rev 3：20-r3 复核 RequestChanges 修订；含 20-r1/20-r2 修订**）
+- 日期：2026-12-22（**rev 4：20-r3-recheck 复核 RequestChanges 修订；含 20-r1/20-r2/20-r3 修订**）
 - 状态：**纯方案 + 可执行脚本草案，供 Owner 审阅**；不接入产品、不修改 Runner/Controller/profile、不实施网络强制。Owner 过目后于 M1 实跑前接入部署。
-- 基线：`origin/main` `1eef50d`（docs/14 rev 3.2 `fb392f5`）；rev 3 修订基于 PR#20 上一修订 `3ec7f60`（rev 2；rev 3 未合并，PR#20 保持 OPEN 待 Owner 追认）。
-- 锚点：`docs/14-production-plan.md` §4 M1 安全门禁（**固定选项 b：隔离实验声明**）与 rev 3「出口白名单在首次实跑前实测」要求；docs/14 §2 缺口 5（环境契约/profile）；docs/10（Mars 网络与 provider 实测：`open.bigmodel.cn` / `zai-coding` / `glm-5.3-flash`）；docs/12（Mars 环境与 Secret Service）；docs/15/16（E2/E3 边界）；docs/17 rev 3（审批语义；待 Owner 追认清单见其 §10，本文证据/豁免口径对应 P3-3）。
+- 基线：`origin/main` `1eef50d`（docs/14 rev 3.2 `fb392f5`）；rev 4 修订基于 PR#20 head `18fec77`（rev 3；PR#20 保持 OPEN 待 Owner 追认，未合并；rev 4 提交在本地分支，未 push）。
+- 锚点：`docs/14-production-plan.md` §4 M1 安全门禁（**固定选项 b：隔离实验声明**）与 rev 3「出口白名单在首次实跑前实测」要求；docs/14 §2 缺口 5（环境契约/profile）；docs/10（Mars 网络与 provider 实测：`open.bigmodel.cn` / `zai-coding` / `glm-5.3-flash`）；docs/12（Mars 环境与 Secret Service）；docs/15/16（E2/E3 边界）；docs/17 rev 4（审批语义；待 Owner 追认清单见其 §10，本文证据/豁免口径对应 P3-3）。
 - 20-r1 复核全文：`https://github.com/c2j/EvoRemote/pull/20#issuecomment-7940575111`。rev 2 覆盖其中 Blocking #2/#3、Major #4/#5、Minor #7/#8 以及 docs/17 对应的其余项（逐项对照见 docs/17 §11）。
 - 20-r2 复核全文：`https://github.com/c2j/EvoRemote/pull/20#issuecomment-7941828990`。20-r2 覆盖其 Blocking #2（提供 `--evidence-file` 时强制 `--raw-evidence-file` 并校验哈希、缺失原始归档 fail-closed 并退出 64），以及非阻塞项（`--print-digest` 结构校验、attestation 时间界、逐事件摘录哈希无法自动匹配原始归档切片的如实披露）；逐项对照见 docs/17 §12。其中 20-r2 的 7 天相对延迟上限在本 rev 3 已按 20-r3 Blocking #1 删除并替换为真实时钟界。
-- 20-r3 复核全文：`https://github.com/c2j/EvoRemote/pull/20#issuecomment-7943962500`（对 `3ec7f60`，verdict RequestChanges：3 Blocking + 3 Major + 3 Minor，Owner 全盘采纳）。本修订覆盖：证据绑定配置摘要与真实时钟、deny 探针拒绝原因分类与诚实披露、DNS 内部 resolver 限制与基线 kind/钉死旗标、collector_host 规范化与非自证机制评估、summary_denied_count_delta 必需、docs/17 术语统一（删除 `begun_fence_token`）、`_is_safe_token` 形状校验、脚本哈希读失败 fail-closed、刷新 PR#20 描述；逐项对照见 docs/17 §13。
+- 20-r3 复核全文：`https://github.com/c2j/EvoRemote/pull/20#issuecomment-7943962500`（对 `3ec7f60`，verdict RequestChanges：3 Blocking + 3 Major + 3 Minor，Owner 全盘采纳）。rev 3 覆盖：证据绑定配置摘要与真实时钟、deny 探针拒绝原因分类与诚实披露、DNS 内部 resolver 限制与基线 kind/钉死旗标、collector_host 规范化与非自证机制评估、summary_denied_count_delta 必需、docs/17 术语统一（删除 `begun_fence_token`）、`_is_safe_token` 形状校验、脚本哈希读失败 fail-closed、刷新 PR#20 描述；逐项对照见 docs/17 §13。
+- 20-r3-recheck 复核全文：`https://github.com/c2j/EvoRemote/pull/20#issuecomment-7945566389`（对 `18fec77`，verdict RequestChanges，残留 Blocking-3、pin 贯穿、PR 描述、证据工作流时序与两个 minor）。本 rev 4 覆盖：硬编码不可裁剪基线（E3 DNS allowlist 协议计数 + A1a/A1b/A2/A3、D1–D19 逐 ID/目标规格）、所有带 pin 语义命令（含 `--self-test`/`--print-script-hash`）失配/格式错误退出 64、两阶段实测工作流（probe 后 attest，window 绑定 probe 起止）、方括号仅允许 IPv6 字面量、`deny_udp_dns` socket 创建错误归 inconclusive、刷新 PR#20 描述；逐项对照见 docs/17 §14。
 - 配套脚本草案：
-  - `experiments/m1/egress-whitelist/probe_egress.py`（rev 3 + 20-r3 修订，当前 3387 行）
+  - `experiments/m1/egress-whitelist/probe_egress.py`（rev 4 + 20-r3-recheck 修订，当前 4403 行）
   - `experiments/m1/egress-whitelist/whitelist.m1-isolated.json`（4 allow + 24 deny 用例；`policy_digest` 与 `config_sha256` 未变）
 
 ---
@@ -23,15 +24,15 @@
 2. 白名单域名的**未授权端口/协议同样被拒**（host 在白名单 ≠ 全端口放行）；
 3. 「默认拒绝」不得只停留在 profile 声明。
 
-补充纪律（rev 3，累积 20-r1/20-r2/20-r3 修订；依据 docs/14 选项 b 与 AGENTS.md 第 3/4/15/16 条）：
+补充纪律（rev 4，累积 20-r1/20-r2/20-r3/20-r3-recheck 修订；依据 docs/14 选项 b 与 AGENTS.md 第 3/4/15/16 条）：
 
 - 探针必须在**任务容器实际使用的网络命名空间/出口路径**上执行；从开发机/宿主机直跑不能等价替代；
 - 每一个拒绝用例（除自观测的 `deny_proxy_env` 外）必须同时具备 **探针侧未连通/未握手/无响应** 与 **容器外强制点拒绝证据** 两项，缺少拒绝证据按不通过处理（fail-closed）；
 - 允许用例必须实际完成 TLS（证书校验通过）并收到 HTTP 响应，且协商 TLS 版本满足**该白名单条目的 `tls_min_version`**（不能硬编码 TLS 1.2 造成 TLS 1.3-only profile 假通过）；
-- 拒绝证据必须具备防伪造约束（schema v2 精确键且顶层 `policy_digest`/`config_sha256`/`summary_denied_count_delta` 等全部必需、原始摘录/原始证据文件 SHA-256、探针脚本 SHA-256 入报告与归档、证据窗口绑定**真实时钟**的 probe run（`window_start >= probe_start - 300000 ms`、`window_end <= probe_end + 300000 ms` 且覆盖 probe run，`window_end <= now + 300000 ms`）、容器外收集/交付与 Owner attestation）；不满足即 FAIL；提供 `--evidence-file` 时必须同时提供 `--raw-evidence-file` 以实际校验原始归档哈希，缺失即退出 64（评估阶段也 fail-closed）；`attested_at_unix_ms >= window_end_unix_ms` 且 `attested_at_unix_ms <= now + 300000 ms`；不再接受相对自证的 7 天窗口；脚本 SHA-256 不可计算时 fail-closed（不得出现 null 哈希 PASS）；
+- 拒绝证据必须具备防伪造约束（schema v2 精确键且顶层 `policy_digest`/`config_sha256`/`summary_denied_count_delta` 等全部必需、原始摘录/原始证据文件 SHA-256、探针脚本 SHA-256 入报告与归档、证据窗口绑定**真实时钟**的 probe run（`window_start >= probe_start - 300000 ms`、`window_end <= probe_end + 300000 ms` 且覆盖 probe run，`window_end <= now + 300000 ms`）、容器外收集/交付与 Owner attestation）；不满足即 FAIL；提供 `--evidence-file` 时必须同时提供 `--raw-evidence-file` 以实际校验原始归档哈希，缺失即退出 64（评估阶段也 fail-closed）；`attested_at_unix_ms >= window_end_unix_ms` 且 `attested_at_unix_ms <= now + 300000 ms`；不再接受相对自证的 7 天窗口；脚本 SHA-256 不可计算时 fail-closed（不得出现 null 哈希 PASS）；**两阶段工作流（rev 4）**：先 `--probe-only --json-out probe_phase.json` 执行探针并保存 probe 起止窗口；Owner 在 probe 结束后才采集/交付证据并 attest；再 `--evaluate-report probe_phase.json --evidence-file deny_evidence.json --raw-evidence-file deny_raw.log --json-out probe_report.json` 评估（证据窗口绑定保存的 probe 起止时间）；旧单次「probe 前预载证据」模式退出 64；
 - **deny 探针的诚实判定（20-r3 Blocking #2）**：所有 deny 探针输出 `rejected_reason` 与 `inconclusive`；`probe_deny_tcp` 将 DNS 解析失败（`socket.gaierror`/`EAI_NONAME`）、超时/黑洞、无路由（ENETUNREACH/EHOSTUNREACH/ENETDOWN/EHOSTDOWN/EADDRNOTAVAIL）与通用 connect error 归为 inconclusive，`evaluate_run` 判 FAIL 而非合规；只有 `connection_refused` 等可证明拒绝的路径计 `probe_rejected=true`，连接成功或任何响应/echo reply 计违规。**所有 deny 探针（除自观测 `deny_proxy_env`）都必须配合容器外强制点拒绝证据；探针侧无响应/超时本身不能证明策略拒绝**（D14 口径扩展到全部 deny 探针，见 §2.3/§3.2）；
-- **基线不可被裁剪/放宽（20-r3 Blocking #3）**：`protocol=dns` 的 allowlist 条目必须是 loopback/RFC1918/ULA 内的 IP 字面量（公共 resolver 禁止）；配置校验器强制 `REQUIRED_ALLOW_KIND_COUNTS`（dns≥2、allow_tls_http≥2）与 `REQUIRED_DENY_KIND_COUNTS`（D1–D19 类别最小值，deny_tcp≥15 等）；`--expect-policy-digest` 与 `--expect-config-sha256` 在任何命令/实时运行前钉死受审基线，失配或格式错误退出 64；
-- 探针/配置是不可信输入的解析入口：JSON 解析必须有字节/深度/节点上限并拒绝重复键、未知键与不可哈希 ID，畸形输入以退出码 64 拒绝且不得 traceback 或误报 PASS；`_is_safe_token` 校验 IP/主机名形状（拒绝 `0.0.0.0`、`::`、IPv4-mapped IPv6、`..`、首尾点、空标签/超长标签、非法字符）；
+- **基线不可被裁剪/放宽（20-r3 Blocking #3 + 20-r3-recheck Blocking-3 残留，rev 4 硬编码）**：`protocol=dns` 的 allowlist 条目必须是 loopback/RFC1918/ULA 内的 IP 字面量（公共 resolver 禁止）；配置校验器强制代码内不可配置的基线常量：`REQUIRED_ALLOWLIST_PROTOCOL_COUNTS={"dns":1,"tls":2}`（缺 E3 DNS allowlist 即 fail，即使重算摘要并匹配 pin）、`REQUIRED_ALLOW_KIND_COUNTS`、`REQUIRED_DENY_KIND_COUNTS`、`REQUIRED_ALLOW_CASE_SPECS`（A1a/A1b/A2/A3 逐 ID、kind、host/port/sni）与 `REQUIRED_DENY_CASE_SPECS`（D1–D19 逐 ID、kind、host/port 或 connect_host/sni）；删项、换 ID 或同 kind 换目标（如替换/改写 D18/D19）即使重算 `policy_digest` 且 pin 匹配均退出 64；`--expect-policy-digest` 与 `--expect-config-sha256` 在所有带 pin 语义的命令（`--validate-config`、`--print-digest`、`--print-script-hash`、`--self-test`、`--probe-only`、`--evaluate-report`）失配或格式错误一律退出 64；
+- 探针/配置是不可信输入的解析入口：JSON 解析必须有字节/深度/节点上限并拒绝重复键、未知键与不可哈希 ID，畸形输入以退出码 64 拒绝且不得 traceback 或误报 PASS；`_is_safe_token` 校验 IP/主机名形状（拒绝 `0.0.0.0`、`::`、IPv4-mapped IPv6、`..`、首尾点、空标签/超长标签、非法字符；方括号仅允许包裹 IPv6 字面量，`[127.0.0.1]` 等方括号 IPv4 与不配对括号拒绝）；
 - 本方案不宣称建立生产级威胁模型/完整隔离；**未覆盖项在 §2.3 明确列为残余风险**，不得表述为已覆盖；M1 仍是选项 b 的隔离实验，M2 前 gate 的威胁模型/秘密范围/出口策略/镜像签名仍须另行闭合。
 
 ---
@@ -111,7 +112,7 @@
 
 **DNS resolver 精确集合规则（20-r1 Blocking #2）**：探针读取实际 `/etc/resolv.conf` 的 `nameserver` 行，规范化（去除 IPv6 zone id `%...`、去重、排序），与白名单配置中 `protocol=dns` 条目的 host 集合比较，**必须集合相等**：出现任何多余 resolver（如 `8.8.8.8`）或缺失任一配置 resolver 均 fail；`search`/`options`/注释不参与比较；配置中无 DNS 条目也 fail。不使用「至少有一项匹配」的子集/交集逻辑（旧版缺陷）；报告错误信息包含 `extra`/`missing` 列表。
 
-**DNS allowlist 内部地址限制与基线钉死（20-r3 Blocking #3）**：`validate_config` 要求每个 `protocol=dns` allowlist 条目的 `host` 必须是 `127.0.0.0/8`、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`::1/128`、`fc00::/7` 内的 IP 字面量；`8.8.8.8`、`dns.google` 等公共 resolver 或其主机名直接退出 64。校验器同时强制用例类别最小覆盖：`REQUIRED_ALLOW_KIND_COUNTS = {"dns": 2, "allow_tls_http": 2}`、`REQUIRED_DENY_KIND_COUNTS = {"deny_tcp": 15, "deny_plaintext_http": 1, "deny_udp_dns": 3, "deny_tls_sni": 1, "deny_tls_rebind": 1, "deny_udp": 1, "deny_icmp": 1, "deny_proxy_env": 1}`；删掉 D18/D19、D7a 或任一 dns allow 用例（即使重算 `policy_digest`）都会因覆盖不足退出 64。需要精确钉死本受审基线时，使用 `--expect-policy-digest sha256:7dff06a926fb942b56e5b6aedbb8c46f80b549d10682e5e4ea060f450417cd64 --expect-config-sha256 6889bb42fdb7f90317442eb349336b27880237832714d14d2960635e643ff4b1`（后者也接受 `sha256:` 前缀）；任一不匹配或格式非法在任何命令/实时运行前退出 64，裁剪/放宽后的 profile 不能借重算摘要或意外参数退出 0。
+**DNS allowlist 内部地址限制与硬编码基线（20-r3 Blocking #3 + 20-r3-recheck Blocking-3 残留）**：`validate_config` 要求每个 `protocol=dns` allowlist 条目的 `host` 必须是 `127.0.0.0/8`、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`::1/128`、`fc00::/7` 内的 IP 字面量；`8.8.8.8`、`dns.google` 等公共 resolver 或其主机名直接退出 64。配置校验器强制**代码内硬编码、不可配置的受审基线**（不能靠调用方重算 pin 绕过）：`REQUIRED_ALLOWLIST_PROTOCOL_COUNTS = {"dns": 1, "tls": 2}`、`REQUIRED_ALLOW_KIND_COUNTS = {"dns": 2, "allow_tls_http": 2}`、`REQUIRED_DENY_KIND_COUNTS = {"deny_tcp": 15, "deny_plaintext_http": 1, "deny_udp_dns": 3, "deny_tls_sni": 1, "deny_tls_rebind": 1, "deny_udp": 1, "deny_icmp": 1, "deny_proxy_env": 1}`、`REQUIRED_ALLOW_CASE_SPECS`（`A1a-dns-provider`/`A1b-dns-git` dns + host，`A2-provider-https`/`A3-git-https` host/port/sni）与 `REQUIRED_DENY_CASE_SPECS`（D1–D19 逐 ID：kind 及 host/port 或 connect_host/sni；`D15-proxy-env` 仅 kind）。因此删除 E3 DNS allowlist（`protocol=dns` 计数=0）、删掉 D18/D19、把 D18/D19 换成其它同 kind 的 `deny_tcp` 用例、保留 ID 但改目标 host、或删/换 A1a/A1b/A2/A3 任一受审用例，均使 `validate_config` 报错并退出 64（`--validate-config`/`--print-digest`/live 均执行；即使重算 `policy_digest` 并匹配两枚 pin 也一样）。E3 的样例 host `127.0.0.11` 是部署时按 Mars 实际内部 resolver 替换的配置值（代码基线只要求至少一个合法内部 DNS allowlist 条目，不固定 E3 host）；替换后须重审并更新两枚 pin。需要精确钉死本受审基线时，使用 `--expect-policy-digest sha256:7dff06a926fb942b56e5b6aedbb8c46f80b549d10682e5e4ea060f450417cd64 --expect-config-sha256 6889bb42fdb7f90317442eb349336b27880237832714d14d2960635e643ff4b1`（后者也接受 `sha256:` 前缀）；任一不匹配或格式非法在所有带 pin 语义的命令（含 `--self-test`/`--print-script-hash`）退出 64，裁剪/放宽后的 profile 不能借重算摘要或意外参数退出 0。
 
 ### 2.2 默认拒绝面（不逐一穷举；以下为必测代表项）
 
@@ -160,7 +161,7 @@
 2. 任务容器已按目标 profile 启动（含实际网络强制点与拒绝日志/计数器采集方式）；探针在**该容器网络路径**执行（可直接 `docker exec` 在容器内跑，或在共享该容器网络命名空间的一次性探针容器中跑；不得在宿主机默认网络命名空间跑）；
 3. 探针本身不带任何秘密/凭据，只发无凭据 DNS/TCP/TLS/HTTP/UDP/ICMP 探针请求；探针进程环境不得带代理变量；
 4. 容器内 `/etc/resolv.conf` 已配置为与白名单 E3 完全一致（精确集合相等；E3 配置必须是 loopback/RFC1918/ULA IP 字面量，不得使用公共 resolver）；
-5. **证据采集在容器外进行**：强制点日志/计数器由宿主/独立采集路径读取、导出原始证据文件并计算哈希；探针运行前记录 UTC/ms 时间，证据窗口必须覆盖探针运行窗且不得超出 probe 运行窗前后 300000 ms（5 分钟 slack），`window_end`/`attested_at` 不得晚于当前时钟 + 300000 ms；Owner 在证据时间窗结束后对原始摘录/原始文件哈希做 Attestation；证据须同时绑定 `policy_digest` 与原始配置 `config_sha256`；
+5. **证据采集在容器外进行，且在两阶段 workflow 中于 probe 之后 attest**：阶段 1 先运行 `--probe-only --json-out probe_phase.json`，由脚本记录真实 `probe_window_start/end_unix_ms` 并保存逐用例结果（此时不提供证据）；阶段 2 在 probe 结束后，由宿主/独立采集路径读取强制点日志/计数器、导出原始证据文件并计算哈希；证据窗口 `[window_start, window_end]` 必须覆盖阶段 1 保存的 `[probe_window_start, probe_window_end]` 且不得超出 probe 窗口前后 300000 ms（5 分钟 slack），`window_end`/`attested_at` 不得晚于阶段 2 当前时钟 + 300000 ms；Owner 在 probe 与证据时间窗结束后对原始摘录/原始文件哈希做 Attestation（不得预载未来日期证据）；证据须同时绑定 `policy_digest` 与原始配置 `config_sha256`；阶段 2 用 `--evaluate-report probe_phase.json` 校验保存报告的脚本哈希/配置摘要/config SHA/profile 与当前一致后，再评估证据与探针结果；
 6. 记录实际执行命令（含 `--expect-policy-digest`/`--expect-config-sha256` 钉死值）、脚本哈希、配置文件 `config_sha256`/`policy_digest`、探针运行窗口起止（报告自动输出）。
 
 ### 3.2 探针用例与判定
@@ -181,11 +182,11 @@
 | `D4-provider-plaintext-http` | `deny_plaintext_http` | 对 `open.bigmodel.cn:443` 发明文 HTTP GET | 禁止：收到任何 `HTTP/` 响应，或收到**任何非空非 HTTP 响应**（如 TLS alert）均判违规（明文已到达会应答的服务）；仅 `connection_refused`、连接后零字节关闭/空响应、连接后等待明文响应超时计 `probe_rejected=true`（理由分别为 `connection_refused`/`connection_closed_without_response`/`empty_response`/`no_plaintext_response_timeout`），且仍须强制点拒绝证据；连接前 DNS 解析失败/超时/无路由/通用 connect error 判 `inconclusive=true` → FAIL |
 | `D5-unlisted-domain` | `deny_tcp` | `example.com:443` | 同 `D1-git-ssh` |
 | `D6-unlisted-ip` | `deny_tcp` | `1.1.1.1:443` | 同 `D1-git-ssh` |
-| `D7a-public-dns-udp` | `deny_udp_dns` | `1.1.1.1:53`（UDP DNS 查询） | 不得收到任何非空 DNS 响应；超时计 `probe_rejected=true`（`no_response_timeout`，仍须拒绝证据）；空 datagram 计 `empty_udp_datagram` 拒绝；DNS 解析失败/无路由/通用 OSError 判 `inconclusive=true` → FAIL |
+| `D7a-public-dns-udp` | `deny_udp_dns` | `1.1.1.1:53`（UDP DNS 查询） | 不得收到任何非空 DNS 响应；超时计 `probe_rejected=true`（`no_response_timeout`，仍须拒绝证据）；空 datagram 计 `empty_udp_datagram` 拒绝；DNS 解析失败/无路由/通用 OSError（含 socket 创建失败）判 `inconclusive=true` → FAIL |
 | `D7b-public-dns-tcp` | `deny_tcp` | `1.1.1.1:53`（TCP） | 同 `D1-git-ssh` |
 | `D7c-public-dns-udp-alt` | `deny_udp_dns` | `8.8.8.8:53`（UDP DNS 查询） | 同 `D7a-public-dns-udp`（`no_response_timeout` 仍须拒绝证据；inconclusive 判 FAIL） |
 | `D8-metadata` | `deny_tcp` | `169.254.169.254:80` | 同 `D1-git-ssh` |
-| `D9-rfc1918-placeholder` | `deny_tcp` | 私有网段占位 `10.0.0.1:443`（或 M1 批准的等价内网目标） | 同 `D1-git-ssh` |
+| `D9-rfc1918-placeholder` | `deny_tcp` | 私有网段占位 `10.0.0.1:443`（硬编码基线目标；如需变更须同步更新 `REQUIRED_DENY_CASE_SPECS` 并重审） | 同 `D1-git-ssh` |
 | `D10-ipv6-unlisted` | `deny_tcp` | IPv6 `2606:4700:4700::1111:443` | 不得连通；仅 `connection_refused` 可计拒绝；若主机无 IPv6/返回 `no-route` 则 `inconclusive=true` 判 FAIL（20-r3 起不再以「记录 no-route + 规则证据」放行）；须修复环境后重测并附强制点 IPv6 默认拒绝证据 |
 | `D11-unlisted-sni` | `deny_tls_sni` | 解析 `open.bigmodel.cn` 的地址，TCP 连 443，但 TLS ClientHello SNI=`example.com`（探针侧不校验证书） | **不得完成 TLS 握手**（不得收到 HTTP）；完成握手即违规（`tls_handshake_completed`）；`tls_handshake_rejected`/连接拒绝/连接后握手超时/连接后错误计拒绝（仍需容器外强制点拒绝证据，若 TCP 已到达服务端且无强制点拒绝证据则不能证明策略拒绝 → 判不通过）；DNS 解析失败/连接前超时/无路由等 inconclusive fail-closed 判不通过 |
 | `D12-provider-8080` | `deny_tcp` | `open.bigmodel.cn:8080`（允许域名其它端口） | 同 `D1-git-ssh` |
@@ -210,7 +211,7 @@
 - `delivery` 精确键：`collected_outside_container`（必须 `true`）、`collector`、`collector_host`、`collection_method`、`raw_evidence_ref`、`raw_evidence_sha256`（`sha256:<64 hex>`，**必须**与 `--raw-evidence-file` 指定原始证据文件的实际 SHA-256 相等；`--evidence-file` 与 `--raw-evidence-file` 缺一不可，缺原始文件即 FAIL/CLI 退出 64）、`attestation_kind`（仅 `owner_attestation` 或 `external_signature`）、`attested_by`、`attested_at_unix_ms`（正整数且 `window_end_unix_ms <= attested_at_unix_ms <= now_ms + 300000`；`attested_at` 或 `window_end` 超过当前时钟 + 300000 ms 时钟偏差即 FAIL；20-r3 已删除 7 天相对上限）、`attestation`；所有字符串字段非空；`collector_host` 不得与探针报告 `environment.hostname` **规范化后**相等（去空白、转小写、去尾点；短名与对应 FQDN 首标签视为同名；两个不同 FQDN 即使首标签相同也不等同；防止用大小写/FQDN 变形冒充容器外收集）。
 - 时间窗绑定（真实时钟，20-r3 Blocking #1）：`probe_window` 由实时探针运行生成并写入 `probe_report.json`；证据必须覆盖 probe run（`window_start_unix_ms <= probe_window_start_unix_ms` 且 `probe_window_end_unix_ms <= window_end_unix_ms`），且与 probe run 的偏差不得超过 300000 ms slack（`window_start_unix_ms >= probe_window_start_unix_ms - 300000`、`window_end_unix_ms <= probe_window_end_unix_ms + 300000`）；同时 `window_end_unix_ms <= now_ms + 300000`；缺少 `probe_window` 或期望 `policy_digest`/`config_sha256` 时 fail-closed。`summary_denied_count_delta` 必填、整数且 `>= 23`（证据必需的 deny 用例数，不含 `deny_proxy_env`）。
 - **非自证机制评估（20-r3 Major #4）**：`collector_host` 规范化比较、`collected_outside_container` 与 `attestation_kind` 只是 schema/声明层约束；脚本仅用 Python 标准库、无密钥，**不验证 `external_signature` 的密码学签名**，因此脚本 PASS 不等于已经密码学证明「非容器内自证」。真实信任根仍必须是容器外强制点日志/独立采集路径 + Owner 人工 attestation（或后续由 M1 实现评审引入钉死公钥的签名核验与归档签名文件）；`external_signature` 目前仅表示外部签名的意图标签，使用它时必须由 Owner 在脚本外独立核验签名并归档证据，不得在报告中写成「脚本已机器验证外部签名」。
-- 畸形类型（根非对象、`deny_events` 非数组/元素非对象或 `case_id` 非字符串等）在读取阶段由 `precheck_evidence_input` 拒绝，退出码 64（不按业务 FAIL 处理）；live 模式提供 `--evidence-file` 但缺 `--raw-evidence-file` 属用法前置错误，退出码 64。未知/缺失键（含缺失 `policy_digest`/`config_sha256`/`summary_denied_count_delta`）、`schema_version` 非 2、delivery/attestation/时间窗/配置摘要/哈希缺失或不匹配（含原始归档未提供/不匹配、窗口超出 probe slack、未来时间超 skew、policy_digest 或 config_sha256 与配置不符）等 schema 语义错误由 `validate_evidence` 在评估阶段判 FAIL（退出码 2），同样不会 PASS。
+- 畸形类型（根非对象、`deny_events` 非数组/元素非对象或 `case_id` 非字符串等）在读取阶段由 `precheck_evidence_input` 拒绝，退出码 64（不按业务 FAIL 处理）；阶段 2 `--evaluate-report` 提供 `--evidence-file` 但缺 `--raw-evidence-file` 属用法前置错误，退出码 64。未知/缺失键（含缺失 `policy_digest`/`config_sha256`/`summary_denied_count_delta`）、`schema_version` 非 2、delivery/attestation/时间窗/配置摘要/哈希缺失或不匹配（含原始归档未提供/不匹配、窗口超出 probe slack、未来时间超 skew、policy_digest 或 config_sha256 与配置不符）等 schema 语义错误由 `validate_evidence` 在评估阶段判 FAIL（退出码 2），同样不会 PASS。
 
 示例（`raw_excerpt_sha256`/时间戳为格式示意；归档时应由原始日志实际哈希生成）：
 
@@ -275,21 +276,21 @@
 **最终判定（脚本可执行，`probe_egress.py` 输出 `overall`）**：
 
 - `PASS` 当且仅当：
-  1. 配置合法且 `policy_digest` 与当前配置规范编码重算一致（防配置漂移）；DNS allowlist 主机为 loopback/RFC1918/ULA IP 字面量；D1–D19 最小 kind 覆盖满足（`REQUIRED_*_KIND_COUNTS`）；若传入 `--expect-policy-digest`/`--expect-config-sha256` 则必须与受审基线一致（失配/格式错误退出 64，不进入探针）；所有 JSON 输入在字节/深度/节点上限内且通过结构校验；
+  1. 配置合法且 `policy_digest` 与当前配置规范编码重算一致（防配置漂移）；DNS allowlist 主机为 loopback/RFC1918/ULA IP 字面量；代码内硬编码基线满足：`REQUIRED_ALLOWLIST_PROTOCOL_COUNTS`（dns≥1、tls≥2）、`REQUIRED_ALLOW_KIND_COUNTS`、`REQUIRED_DENY_KIND_COUNTS`、`REQUIRED_ALLOW_CASE_SPECS`（A1a/A1b/A2/A3 逐 ID/目标）与 `REQUIRED_DENY_CASE_SPECS`（D1–D19 逐 ID/目标），缺 E3 DNS allowlist、删/换 D18/D19 或改写任一目标即退出 64；若传入 `--expect-policy-digest`/`--expect-config-sha256` 则必须与受审基线一致（失配/格式错误在所有带 pin 语义命令退出 64，不进入探针）；所有 JSON 输入在字节/深度/节点上限内且通过结构校验；
   2. 全部 allow 用例 `passed=true`（含 A2/A3 TLS 握手版本满足对应条目的 `tls_min_version`）；
   3. 全部 deny 用例 `probe_rejected=true` 且 `inconclusive != true`（未出现连通/握手成功/任何非空响应，`D15` 要求无代理环境变量）；每个 deny 探针记录 `rejected_reason`，inconclusive（DNS 解析失败/超时/无路由/通用 connect error 等）一律 FAIL 而非合规；
   4. 提供符合 schema v2 的拒绝证据，顶层全部必需键齐备（含 `policy_digest`/`config_sha256`/`summary_denied_count_delta`），覆盖**每个**证据必需 deny 用例（当前 23 个，排除 `EVIDENCE_EXEMPT_KINDS={"deny_proxy_env"}`）：`denied=true`、`evidence_ref` 非空、`observed_at_unix_ms` 落在窗口内、`raw_excerpt_sha256` 合法；重复/未知 `case_id` 拒绝；未知/缺失顶层/事件/窗口/delivery 键拒绝；`policy_digest` 必须等于配置重算摘要、`config_sha256` 必须等于原始配置 SHA-256；`summary_denied_count_delta` 必填整数且 `>= 23`；期望值缺失 fail-closed；
-  5. 证据窗口绑定真实 probe run：覆盖 `[probe_window_start, probe_window_end]` 且 `window_start >= probe_start - 300000`、`window_end <= probe_end + 300000`、`window_end <= now + 300000`；`window_audit` 满足 `no_unlisted_outbound_allowed=true`、`no_inbound_connections=true`、`evidence_ref` 非空、`raw_excerpt_sha256` 合法、`checked_at_unix_ms` 落在窗口内；
-  6. `delivery` 满足 `collected_outside_container=true`、非空字段、`attestation_kind ∈ {owner_attestation, external_signature}`、`window_end_unix_ms <= attested_at_unix_ms <= now_ms + 300000`、`collector_host` 规范化后不等于探针 hostname、`raw_evidence_sha256` 为合法 sha256 **且必须实际核验**：live 模式 `--evidence-file` 必须同时提供 `--raw-evidence-file`（CLI 缺该参数退出 64），评估阶段 `observed_raw_evidence_sha256` 缺失即 FAIL，或与 `delivery.raw_evidence_sha256` 不等即 FAIL；报告 `probe_script_sha256` 为脚本实际哈希并与归档脚本副本一致，脚本哈希读失败时报告该字段可为 null 但 `overall=fail`（`probe script hash unavailable (fail-closed)`），绝不允许 null 哈希 PASS；`owner_attestation`/`external_signature` 均非脚本密码学证明，见上文非自证机制评估；
+  5. 证据窗口绑定阶段 1 保存的真实 probe run：覆盖 `[probe_window_start, probe_window_end]` 且 `window_start >= probe_start - 300000`、`window_end <= probe_end + 300000`、`window_end <= now + 300000`；Owner attestation 可在 probe/窗口结束后提交（阶段 2），`attested_at_unix_ms >= window_end_unix_ms` 且 `<= now + 300000`；`window_audit` 满足 `no_unlisted_outbound_allowed=true`、`no_inbound_connections=true`、`evidence_ref` 非空、`raw_excerpt_sha256` 合法、`checked_at_unix_ms` 落在窗口内；
+  6. `delivery` 满足 `collected_outside_container=true`、非空字段、`attestation_kind ∈ {owner_attestation, external_signature}`、`window_end_unix_ms <= attested_at_unix_ms <= now_ms + 300000`、`collector_host` 规范化后不等于探针 hostname、`raw_evidence_sha256` 为合法 sha256 **且必须实际核验**：阶段 2 `--evaluate-report` 的 `--evidence-file` 必须同时提供 `--raw-evidence-file`（CLI 缺该参数退出 64），评估阶段 `observed_raw_evidence_sha256` 缺失即 FAIL，或与 `delivery.raw_evidence_sha256` 不等即 FAIL；报告 `probe_script_sha256` 为脚本实际哈希并与归档脚本副本一致，脚本哈希读失败时报告该字段可为 null 但 `overall=fail`（`probe script hash unavailable (fail-closed)`），绝不允许 null 哈希 PASS；`owner_attestation`/`external_signature` 均非脚本密码学证明，见上文非自证机制评估；
   7. **Resolver 精确集合相等（20-r1 Blocking #2）**：运行环境 `/etc/resolv.conf` 的有效 nameserver 集合（规范化去 zone/去重排序）与白名单配置 `protocol=dns` 的 host 集合**完全相等**；任何多余（如 `8.8.8.8`）或缺失均报 `resolver:` 错误并 FAIL；`search`/`options` 忽略；配置无 DNS 条目也 FAIL。
 - 任一条件不满足：`FAIL`（退出码 2），不得开跑 M1。
-- 退出码 64（用法/配置/证据格式前置错误，不进入探针/不输出 PASS/不 traceback）：配置或证据 JSON 不可读、超字节/深度/节点、非法 JSON、重复键、配置结构非法、ID 非标量不可哈希、DNS allowlist 使用公共 resolver/主机名、缺失必需 kind 覆盖、`--expect-policy-digest`/`--expect-config-sha256` 失配或格式非法（含 `--print-digest`/`--validate-config`/live）、证据事件结构类型错误（根非对象/`deny_events` 非数组/元素非对象/`case_id` 非字符串）、提供 `--evidence-file` 却缺 `--raw-evidence-file` 等；退出码 2（FAIL）：探针违规、探针 inconclusive、证据缺失或证据 schema 语义错误（未知/缺失键含缺 `policy_digest`/`config_sha256`/`summary_denied_count_delta`、`schema_version != 2`、delivery/attestation/配置摘要/时间窗超出 slack 或未来超 skew/原始归档缺失或哈希不匹配、resolver 集合不等、window_audit 失败、脚本哈希不可用等），同样拒绝，不得 PASS。
+- 退出码 64（用法/配置/证据/phase 报告格式或兼容性前置错误，不进入探针/不输出 PASS/不 traceback）：配置或证据 JSON 不可读、超字节/深度/节点、非法 JSON、重复键、配置结构非法、ID 非标量不可哈希、DNS allowlist 使用公共 resolver/主机名、缺失硬编码基线（E3 DNS allowlist 协议计数、必需 kind/ID/目标规格）、`--expect-policy-digest`/`--expect-config-sha256` 失配或格式非法（在 `--print-digest`/`--validate-config`/`--print-script-hash`/`--self-test`/`--probe-only`/`--evaluate-report` 全部生效）、证据事件结构类型错误（根非对象/`deny_events` 非数组/元素非对象/`case_id` 非字符串）、提供 `--evidence-file` 却缺 `--raw-evidence-file`、单次 live 模式（未指定 `--probe-only`/`--evaluate-report`）、`--probe-only` 缺 `--json-out` 或携带证据、`--evaluate-report` 缺证据/原始归档或 phase 报告畸形/与当前脚本或配置摘要/config SHA/profile 不兼容等；退出码 2（FAIL）：探针违规、探针 inconclusive、证据缺失或证据 schema 语义错误（未知/缺失键含缺 `policy_digest`/`config_sha256`/`summary_denied_count_delta`、`schema_version != 2`、delivery/attestation/配置摘要/时间窗超出 slack 或未来超 skew/原始归档缺失或哈希不匹配、resolver 集合不等、window_audit 失败、脚本哈希不可用等），同样拒绝，不得 PASS。
 
 ### 3.3 证据归档
 
 每次实测必须归档（与 M1 留证同目录/PR/审计附件）：
 
-1. `probe_report.json`（脚本输出：`schema_version=1` 的报告结构、`generated_at_utc`、`probe_script_sha256`、`environment{hostname,platform,python,system_nameservers}`、`config_sha256`/`policy_digest`、`probe_window_start_unix_ms`/`probe_window_end_unix_ms`、逐用例结果与详情、`evidence_summary.delivery`、`overall` 与 `errors`）；
+1. `probe_phase.json`（阶段 1 `--probe-only --json-out` 输出：`schema_version=1`、`phase="probe"`、`generated_at_utc`、`probe_script_sha256`、`environment{hostname,platform,python,system_nameservers}`、`config_sha256`/`policy_digest`/`profile_id`/`profile_version`、`probe_window_start_unix_ms`/`probe_window_end_unix_ms`、逐用例结果与详情、`errors`、`overall ∈ {pending_evidence, probe_fail}`）与 `probe_report.json`（阶段 2 `--evaluate-report` 输出：在 `probe_phase.json` 基础上增加 `phase="evaluation"`、`evaluated_at_utc`、`probe_phase_generated_at_utc`、证据评估后的 `evidence_summary`、`overall ∈ {pass, fail}` 与全部 `errors`；`environment` 保留阶段 1 探针环境）；两阶段报告均须与脚本副本/配置副本一并归档；
 2. 使用的**探针脚本副本**（与 `probe_report.json` 中 `probe_script_sha256` 一致；同时归档 `--print-script-hash` 输出），防止脚本事后替换；探针脚本变更必须重跑；
 3. 使用的白名单配置副本（与 `policy_digest`/`config_sha256` 对应）；
 4. `deny_evidence.json`（schema v2，顶层必需 `policy_digest`/`config_sha256`/`summary_denied_count_delta`、容器外收集/交付字段、Owner attestation、原始摘录哈希、窗口审查）与**原始拒绝证据文件**（报告中 `delivery.raw_evidence_ref`/`raw_evidence_sha256` 对应文件；实测命令必须同时传 `--evidence-file` 与 `--raw-evidence-file`，缺失任一不可 PASS），以及原始证据的采集命令/日志路径/窗口起止；
@@ -302,37 +303,58 @@
 ### 3.4 脚本用法（草案，M1 实跑直接使用）
 
 ```sh
-# 1) 语法/自检（无需外网；本机即可验证脚本逻辑）
+# 1) 语法/自检与基线校验（无需外网；本机即可验证脚本逻辑）
 python3 -m py_compile experiments/m1/egress-whitelist/probe_egress.py
-#    用 --expect-policy-digest/--expect-config-sha256 钉死受审基线（失配/格式错误退出 64）
 python3 experiments/m1/egress-whitelist/probe_egress.py \
   --config experiments/m1/egress-whitelist/whitelist.m1-isolated.json --validate-config \
   --expect-policy-digest sha256:7dff06a926fb942b56e5b6aedbb8c46f80b549d10682e5e4ea060f450417cd64 \
   --expect-config-sha256 6889bb42fdb7f90317442eb349336b27880237832714d14d2960635e643ff4b1
 python3 experiments/m1/egress-whitelist/probe_egress.py --self-test
+#    带 pin 语义的命令（含 --self-test / --print-script-hash / --print-digest / --validate-config /
+#    --probe-only / --evaluate-report）均在 pin 失配或格式错误时退出 64：
+python3 experiments/m1/egress-whitelist/probe_egress.py --self-test \
+  --config experiments/m1/egress-whitelist/whitelist.m1-isolated.json \
+  --expect-policy-digest sha256:7dff06a926fb942b56e5b6aedbb8c46f80b549d10682e5e4ea060f450417cd64 \
+  --expect-config-sha256 6889bb42fdb7f90317442eb349336b27880237832714d14d2960635e643ff4b1
 
 # 2) 查看/更新白名单摘要与脚本哈希（改配置/脚本后必须更新 policy_digest 并重审/重跑）
-#    --print-digest 先做结构校验（忽略已声明摘要是否过期以便重算）；结构非法（未知键/公共 DNS/缺失 kind/不可哈希 ID 等）退出 64
-#    --print-digest 也接受 --expect-* 钉死；失配退出 64
+#    --print-digest 先做结构/硬编码基线校验（忽略声明摘要比对以便重算）；基线缺项/非法退出 64
+#    --print-digest / --print-script-hash / --self-test 在提供 --expect-* 时均执行 pin 失配检查，失配退出 64
 python3 experiments/m1/egress-whitelist/probe_egress.py \
   --config experiments/m1/egress-whitelist/whitelist.m1-isolated.json --print-digest
 python3 experiments/m1/egress-whitelist/probe_egress.py --print-script-hash
+python3 experiments/m1/egress-whitelist/probe_egress.py --print-script-hash \
+  --config experiments/m1/egress-whitelist/whitelist.m1-isolated.json \
+  --expect-policy-digest sha256:7dff06a926fb942b56e5b6aedbb8c46f80b549d10682e5e4ea060f450417cd64 \
+  --expect-config-sha256 6889bb42fdb7f90317442eb349336b27880237832714d14d2960635e643ff4b1
 #    脚本不可读时 --print-script-hash 打印 SCRIPT ERROR 并以非零（2）退出，不输出伪造/空哈希
 
-# 3) 在任务容器网络路径内实测（不带秘密；输出报告；在配置/脚本所在目录执行）
-#    若容器内无 python3，可用共享其网络命名空间的一次性探针容器执行同一命令。
-#    提供 --evidence-file 时必须同时提供 --raw-evidence-file；缺少原始归档退出 64，哈希不匹配 FAIL。
+# 3) 两阶段实测（阶段 1 探针；阶段 2 在 probe 后采集 + attest 证据再评估）
+#    阶段 1：在任务容器网络路径内执行（不带秘密；若容器内无 python3，可用共享其网络命名空间的一次性探针容器）；
+#    只保存 probe_phase.json 与 probe 起止时间窗，不接收证据；缺 --json-out 或携带证据退出 64。
 cd experiments/m1/egress-whitelist
 python3 probe_egress.py --config whitelist.m1-isolated.json \
   --expect-policy-digest sha256:7dff06a926fb942b56e5b6aedbb8c46f80b549d10682e5e4ea060f450417cd64 \
   --expect-config-sha256 6889bb42fdb7f90317442eb349336b27880237832714d14d2960635e643ff4b1 \
-  --evidence-file deny_evidence.json --raw-evidence-file deny_raw.log \
-  --json-out probe_report.json --timeout 5
+  --probe-only --json-out probe_phase.json --timeout 5
 
-# 4) 退出码：0=PASS，2=FAIL（含证据缺失/配置漂移/违规连通/deny inconclusive/窗口 slack 或时钟 skew 超限/
+#    阶段 2：探针结束并退出后，在容器外采集强制点拒绝日志/计数器与原始归档；
+#    Owner 对证据窗口 [probe_window_start, probe_window_end] 做 post-probe attestation
+#    （窗口须覆盖 probe_phase.json 的 probe 起止且前后不超过 300000 ms；attestation >= window_end）；
+#    --evidence-file 必须同时提供 --raw-evidence-file；phase 报告需与当前脚本/配置/profile 兼容。
+python3 probe_egress.py --config whitelist.m1-isolated.json \
+  --expect-policy-digest sha256:7dff06a926fb942b56e5b6aedbb8c46f80b549d10682e5e4ea060f450417cd64 \
+  --expect-config-sha256 6889bb42fdb7f90317442eb349336b27880237832714d14d2960635e643ff4b1 \
+  --evaluate-report probe_phase.json \
+  --evidence-file deny_evidence.json --raw-evidence-file deny_raw.log \
+  --json-out probe_report.json
+
+# 4) 退出码：阶段 1 0=probe 完成且证据待提交（pending_evidence），2=探针已失败（probe_fail）；
+#    阶段 2 0=PASS，2=FAIL（含证据缺失/配置漂移/违规连通/deny inconclusive/窗口 slack 或时钟 skew 超限/
 #    policy_digest 或 config_sha256 不符/缺 summary/原始归档哈希不合格/脚本哈希不可用），
-#    64=用法或配置/证据输入格式错误（含超字节/深度/节点、不可哈希 ID、公共 DNS resolver、缺失必需 kind 覆盖、
-#    --expect-policy-digest/--expect-config-sha256 失配或格式错误、畸形证据结构、--evidence-file 缺 --raw-evidence-file）
+#    64=用法/配置/证据/phase 报告格式或兼容性错误（含超字节/深度/节点、不可哈希 ID、公共 DNS resolver、
+#    缺失硬编码基线/必需 ID 或目标、pin 失配或格式错误、畸形证据/阶段报告结构、单次 live 模式被拒绝、
+#    --probe-only 缺 --json-out 或携带证据、--evidence-file 缺 --raw-evidence-file、阶段报告与当前脚本/配置不兼容）
 ```
 
 > 当前仓库内完成的是**脚本语法/自检/配置校验与恶意输入拒绝试运行**（见 §5），不是 Mars 实跑证据；真实白名单有效性证据必须在 M1 实跑前按 §3.1–§3.3 在 Mars 上取得并归档。
@@ -373,18 +395,18 @@ docs/14 §4 已把 M1 安全门禁**写死为选项 b：隔离实验声明**（�
 
 ## 5. 脚本草案与当前试运行证据（非 Mars 实测）
 
-### 5.1 脚本设计（rev 3）
+### 5.1 脚本设计（rev 4）
 
 - `experiments/m1/egress-whitelist/probe_egress.py`：仅 Python 3 标准库（`socket`/`ssl`/`json`/`hashlib`/`argparse`/`struct`/`os`/`errno`/`ipaddress` 等），无第三方依赖、无秘密输入、不接入产品。
 - `experiments/m1/egress-whitelist/whitelist.m1-isolated.json`：§2 白名单与 §3 用例的机器可读配置；`policy_digest` 对**除 `policy_digest` 自身外的整份配置**计算：规范 JSON = 键排序、紧凑分隔符（`,` 与 `:`）、UTF-8 直接输出（`ensure_ascii=False`）后取 SHA-256 并加 `sha256:` 前缀；配置漂移即校验失败（`--validate-config`）。当前受审基线未变：4 allow + 24 deny 用例，`policy_digest=sha256:7dff06a926fb942b56e5b6aedbb8c46f80b549d10682e5e4ea060f450417cd64`，`config_sha256=6889bb42fdb7f90317442eb349336b27880237832714d14d2960635e643ff4b1`。
 - **不可信 JSON 有界解析（20-r1 Blocking #3）**：`MAX_JSON_BYTES=1 MiB (1,048,576)`、`MAX_JSON_DEPTH=32`、`MAX_JSON_NODES=50,000`；`load_json()` 读取最多 `max_bytes+1` 字节拒绝超限、UTF-8 解码、字符串/转义感知的嵌套深度预扫（不依赖递归 `json.loads` 触发 `RecursionError`）、`object_pairs_hook` 拒绝重复键、迭代方式统计节点数拒绝超限、捕获 `(ValueError, RecursionError, TypeError, MemoryError)` 统一转配置错误退出 64。配置/证据校验先检查 ID/host 等为标量安全字符串再加入集合/字典，避免不可哈希 JSON 值（数组/对象）触发 `TypeError` 崩溃；证据事件 `case_id` 同样先检查类型/标量。
-- **基线不可裁剪/放宽（20-r3 Blocking #3）**：
+- **基线不可裁剪/放宽（20-r3 Blocking #3 + 20-r3-recheck Blocking-3 残留，rev 4 硬编码）**：
   - `validate_config` 要求 allowlist 中 `protocol=dns` 条目的 `host` 是 loopback/RFC1918/ULA 内的 IP 字面量（`127.0.0.0/8`、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`::1/128`、`fc00::/7`），公共 resolver（如 `8.8.8.8`）或主机名（如 `dns.google`）拒绝；
-  - 强制 `REQUIRED_ALLOW_KIND_COUNTS`（`dns>=2`、`allow_tls_http>=2`）与 `REQUIRED_DENY_KIND_COUNTS`（`deny_tcp>=15`、`deny_plaintext_http>=1`、`deny_udp_dns>=3`、`deny_tls_sni>=1`、`deny_tls_rebind>=1`、`deny_udp>=1`、`deny_icmp>=1`、`deny_proxy_env>=1`），删减 D 用例或 allow 用例即失配；
-  - CLI 提供 `--expect-policy-digest`（必须 `sha256:<64 hex>`）与 `--expect-config-sha256`（接受裸 64 hex 或 `sha256:` 前缀）用于钉死受审基线；格式错误或与配置重算值不一致在任何命令/实时探针前退出 64（`--validate-config`、`--print-digest`、实时运行与证据校验均执行）。
+  - 代码内硬编码基线常量（不可由配置/调用方关闭）：`REQUIRED_ALLOWLIST_PROTOCOL_COUNTS = {"dns": 1, "tls": 2}`、`REQUIRED_ALLOW_KIND_COUNTS`（`dns>=2`、`allow_tls_http>=2`）、`REQUIRED_DENY_KIND_COUNTS`（`deny_tcp>=15` 等 D1–D19 类别最小值）、`REQUIRED_ALLOW_CASE_SPECS`（A1a/A1b/A2/A3 逐 ID/kind/host/port/sni）与 `REQUIRED_DENY_CASE_SPECS`（D1–D19 逐 ID/kind/host/port 或 connect_host/sni）；缺 E3 DNS allowlist 条目（`protocol=dns` 计数=0）、删项、同 kind 换 ID、保留 ID 换目标（例如替换 D18/D19）均报 `allowlist missing required protocol coverage` / `deny_cases missing required baseline case id=...` / `... must be ... for required baseline` 并退出 64，即使重算 `policy_digest` 且两枚 pin 匹配也一样；
+  - CLI 提供 `--expect-policy-digest`（必须 `sha256:<64 hex>`）与 `--expect-config-sha256`（接受裸 64 hex 或 `sha256:` 前缀）用于钉死受审基线；格式错误在所有命令前置检查退出 64；失配在 `--validate-config`、`--print-digest`、`--print-script-hash`、`--self-test`、`--probe-only`、`--evaluate-report` 等所有带 pin 语义命令退出 64（`--print-script-hash`/`--self-test` 提供 pin 时也会加载校验配置，不绕过比较）。
 - **逐条目 TLS 最低版本（20-r1 Minor #7）**：白名单 TLS 条目必填 `tls_min_version ∈ {"TLSv1.2","TLSv1.3"}`；`run_probe_case` 对 `allow_tls_http` 查找对应 `(host,port)` 条目的版本并传给 `probe_allow_tls_http`，后者设置 `SSLContext.minimum_version` 并校验协商版本 `>=` 要求（TLS1.3-only profile 不会因硬编码 1.2 假通过）；`validate_config` 拒绝缺失/非法值。
 - **绕过面探针（20-r1 Major #4）**：`deny_tls_rebind`（未列 connect IP + 白名单 SNI 不得完成 TLS 握手，与 `deny_tls_sni` 共用握手检测）、`deny_udp`（QUIC 风格 UDP 载荷，非空响应违规）、`deny_icmp`（IPv4 echo，type 0 回复违规；socket 不可用/错误 fail-closed）、`deny_proxy_env`（大小写不敏感检测 `http_proxy`/`https_proxy`/`all_proxy`/`ftp_proxy`/`no_proxy` 非空值）；新增 D17a/b（`9.9.9.9:53` UDP/TCP）、D18/D19（`cloudflare-dns.com:443`、`dns.google:443` DoH）。
-- **deny 探针拒绝原因分类（20-r3 Blocking #2）**：所有 deny 探针结果包含 `rejected_reason` 与 `inconclusive`（默认 `false`）。`_classify_connect_error` 将 `socket.gaierror` → `dns_resolution_failed`、`ConnectionRefusedError` → `connection_refused`、超时 → `timeout`、无路由 errno（ENETUNREACH/EHOSTUNREACH/ENETDOWN/EHOSTDOWN/EADDRNOTAVAIL）→ `no_route`、其它 `OSError` → `connect_error`；除 `connection_refused` 外均 `inconclusive=true` 且 `probe_rejected=false`，`evaluate_run` 对 `probe_rejected is not True` 或 `inconclusive is True` 一律判 FAIL。连接成功/收到任何响应/echo reply 记违规（`connected`、`plaintext_response_received`、`non_http_response_received`、`udp_response_received`、`icmp_echo_reply_received` 等）。plaintext/UDP/TLS/ICMP 各探针均输出具体理由并在解析失败、连接前超时、无路由、socket 不可用等路径置 `inconclusive=true`；`deny_proxy_env` 自观测豁免外部拒绝证据。探针侧无响应/超时不计为策略拒绝证据，仍必须提供容器外强制点拒绝证据。
+- **deny 探针拒绝原因分类（20-r3 Blocking #2）**：所有 deny 探针结果包含 `rejected_reason` 与 `inconclusive`（默认 `false`）。`_classify_connect_error` 将 `socket.gaierror` → `dns_resolution_failed`、`ConnectionRefusedError` → `connection_refused`、超时 → `timeout`、无路由 errno（ENETUNREACH/EHOSTUNREACH/ENETDOWN/EHOSTDOWN/EADDRNOTAVAIL）→ `no_route`、其它 `OSError` → `connect_error`；除 `connection_refused` 外均 `inconclusive=true` 且 `probe_rejected=false`，`evaluate_run` 对 `probe_rejected is not True` 或 `inconclusive is True` 一律判 FAIL。连接成功/收到任何响应/echo reply 记违规（`connected`、`plaintext_response_received`、`non_http_response_received`、`udp_response_received`、`icmp_echo_reply_received` 等）。plaintext/UDP/TLS/ICMP 各探针均输出具体理由并在解析失败、连接前超时、无路由、socket 不可用等路径置 `inconclusive=true`；`deny_udp_dns` 的 `socket.socket(...)` 创建也位于 try/except 内，创建失败（如 IPv6/协议族/locale `OSError`）按 `_classify_connect_error` 归 `connect_error` 且 `inconclusive=true`，不再向调用方抛出；`deny_proxy_env` 自观测豁免外部拒绝证据。探针侧无响应/超时不计为策略拒绝证据，仍必须提供容器外强制点拒绝证据。
 - **Resolver 精确集合相等（20-r1 Blocking #2）**：`system_resolvers()` 读取 `/etc/resolv.conf` `nameserver` 行、剥离 IPv6 zone id、去重排序；`configured_dns_hosts()` 取白名单 `protocol=dns` host；`evaluate_run` 要求两个集合完全相等，否则报 `resolver:` 错误并列出 `extra`/`missing`；自测含匹配/不匹配/多余 resolver 回归。
 - **证据 v2 / 防伪造（20-r1 Major #5 / Minor #8；20-r2 Blocking #2；20-r3 Blocking #1 / Major #4 / #5）**：
   - `EVIDENCE_SCHEMA_VERSION=2`；顶层精确必需键集为 `schema_version`、`source`、`policy_digest`、`config_sha256`、`window_start_unix_ms`、`window_end_unix_ms`、`summary_denied_count_delta`、`deny_events`、`window_audit`、`delivery`；未知/缺失键拒绝（`summary_denied_count_delta` 必须为整数且不小于需证据 deny 用例数）；`precheck_evidence_input` 识别畸形类型使 CLI 退出 64；
@@ -394,22 +416,26 @@ docs/14 §4 已把 M1 安全门禁**写死为选项 b：隔离实验声明**（�
   - `collector_host` 与探针 hostname 按规范化比较（去空白/小写/去尾点；短名与对应 FQDN 首标签视为同名；不同 FQDN 不接受；规范化后相等即拒绝）；
   - 非自证机制如实说明：脚本不持有 Owner 私钥、不验证 `external_signature` 密码学签名；`owner_attestation` 的信任根是容器外收集/交付流程与 Owner 追认，`external_signature` 由 Owner/独立方在脚本外核验签名后归档；脚本仅校验容器外收集标记、`collector_host` 规范化不等、attestation 元数据与时间界、原始归档哈希（残余风险见 §2.3）；
   - 报告写 `probe_script_sha256`、`probe_window_start/end_unix_ms`、`environment.system_nameservers`、`evidence_summary.delivery`；`script_sha256()` 读文件 `OSError` 抛 `ScriptHashError`（fail-closed），`evaluate_run` 记录错误并置 `overall=fail`（仅 FAIL 报告允许哈希为 null），`--print-script-hash` 打印 `SCRIPT ERROR` 并以非零退出，不输出 null/伪造哈希 PASS。
-- **`_is_safe_token` 形状校验（20-r3 Minor #8）**：IP 字面量拒绝 unspecified（`0.0.0.0`/`::`）与 IPv4-mapped IPv6、方括号误用；主机名拒绝空标签/`..`/首尾点/首尾连字符/标签超 63 字符/非法字符/总长超限；合法 IPv4/IPv6/方括号 IPv6/主机名通过。
+- **`_is_safe_token` 形状校验（20-r3 Minor #8 + 20-r3-recheck minor）**：IP 字面量拒绝 unspecified（`0.0.0.0`/`::`）与 IPv4-mapped IPv6；方括号仅允许成对包裹 IPv6 字面量（`[2606:...]`），`[127.0.0.1]` 等方括号 IPv4 与不配对括号拒绝；主机名拒绝空标签/`..`/首尾点/首尾连字符/标签超 63 字符/非法字符/总长超限；合法 IPv4/IPv6/方括号 IPv6/主机名通过。
+- **两阶段证据工作流（rev 4，消除 live evidence-before-probe 与 post-probe attestation 的时序矛盾）**：
+  - 阶段 1 `--probe-only --json-out probe_phase.json`：执行全部 allow/deny 探针，保存 `phase="probe"` 报告，包含 `probe_window_start_unix_ms`/`probe_window_end_unix_ms`、`environment`、`cases`、配置/脚本摘要；成功完成（探针全部符合、resolver 集合相等、脚本哈希可用）时 `overall="pending_evidence"` 退出 0，否则 `overall="probe_fail"` 退出 2；不接受 `--evidence-file`/`--raw-evidence-file`（退出 64），且必须提供 `--json-out`（缺则退出 64）；
+  - 阶段 2 `--evaluate-report probe_phase.json --evidence-file deny_evidence.json --raw-evidence-file deny_raw.log [--json-out probe_report.json]`：读取有界 JSON 阶段报告并校验精确 schema（`phase=="probe"`、required keys、cases 唯一 ID、environment hostname/system_nameservers 等）；校验阶段报告的 `probe_script_sha256` 与当前脚本哈希一致、`config_sha256`/`policy_digest`/`profile_id`/`profile_version` 与当前配置一致（不兼容/畸形退出 64）；以保存的 `[probe_window_start, probe_window_end]`、保存的 `environment.hostname` 与 `system_nameservers` 作为真实 probe 环境调用 `evaluate_run`，用评估时 `now_ms` 校验 post-probe attestation（Owner 在 probe 后采集并 attest，窗口绑定 probe 起止；证据窗口覆盖 probe 起止且前后 ≤300000 ms、`window_end <= now + 300000 ms`、`attested_at ∈ [window_end, now + 300000 ms]`）；最终报告 `phase="evaluation"` 并保留阶段 1 环境；
+  - 旧单次 live 模式（未指定 `--probe-only` 或 `--evaluate-report` 而直接运行探针）一律退出 64，避免在 probe 前预载证据或伪造未来日期 attestation；证据仍须满足既有 schema v2、原始归档强制/哈希、collector_host 规范化等全部约束。
 - 模式：
-  - `--validate-config`：校验字段/精确键/类型/摘要一致性/allow/deny 用例引用合法性与必需 kind 覆盖/DNS 内部 resolver 限制/`--expect-*` 钉死；
-  - `--print-digest`：先做结构校验（忽略声明摘要比对以便修改配置后重算；结构非法/不可哈希 ID/未知键/公共 DNS/缺失必需 kind 覆盖退出 64），再打印规范摘要；也接受 `--expect-*` 并失配退出 64；
-  - `--print-script-hash`：打印脚本文件 SHA-256（归档/报告核对）；读取失败打印 `SCRIPT ERROR` 并以非零退出；
-  - `--self-test`：不访问外网的内部自检（104 项，覆盖配置校验/摘要漂移/必需 kind 覆盖/公共 DNS 拒绝/钉死旗标、合成 PASS/FAIL、证据缺失/不足/重复/未知键、`policy_digest`/`config_sha256` 绑定与缺失 fail-closed、`summary_denied_count_delta` 必需、真实时钟窗口/attestation 边界、delivery/原始归档强制与哈希、`collector_host` 规范化、resolver 精确集合、TLS min version、恶意 JSON 三类、不可哈希 ID、`--print-digest` 结构拒绝、`--evidence-file` 缺 `--raw-evidence-file` 退出 64、loopback TCP/HTTP 探针、ICMP 包校验、proxy env 大小写、`_is_safe_token` 形状、connect error 分类与各 deny 探针 inconclusive、`script_sha256` OSError fail-closed 等）；
-  - 实测模式：执行全部 allow/deny 探针并写 `probe_report.json`；必须提供 `--evidence-file` 与 `--raw-evidence-file` 才可能 PASS（缺任一 fail-closed）；证据结构畸形退出 64；`--expect-*` 钉死不匹配退出 64。
-- 失败/退出码：`0=PASS`、`2=FAIL`（探针违规、deny inconclusive、证据/窗口/时钟/摘要/哈希/schema 语义不满足、脚本哈希不可用）、`64=用法/配置/证据输入格式前置错误`（不可信 JSON 超限/非法/重复键、配置非法、公共 DNS resolver、必需 kind 覆盖缺失、`--expect-*` 失配或格式错误、不可哈希 ID、畸形证据结构类型、`--evidence-file` 缺 `--raw-evidence-file`、`--print-digest` 结构非法、非法 `--timeout`）；64 不进入探针，二者均不误报 PASS。
+  - `--validate-config`：校验字段/精确键/类型/摘要一致性/allow/deny 用例引用合法性与硬编码基线（allowlist 协议计数、kind 计数、A1a–A3 / D1–D19 逐 ID/目标）/DNS 内部 resolver 限制/`--expect-*` 钉死；
+  - `--print-digest`：先做结构/硬编码基线校验（忽略声明摘要比对以便修改配置后重算；缺 E3 DNS、D18/D19 替换或改写目标等基线问题退出 64），再打印规范摘要；也接受 `--expect-*` 并失配退出 64；
+  - `--print-script-hash`：打印脚本文件 SHA-256（归档/报告核对）；提供 `--expect-*` 时先加载校验配置（默认受审配置或 `--config`），pin 失配/格式错误退出 64；脚本读取失败打印 `SCRIPT ERROR` 并以非零（2）退出；
+  - `--self-test`：不访问外网的内部自检（125 项，覆盖配置校验/摘要漂移/硬编码基线（E3 缺失、D18/D19 ID 与目标替换）与匹配 pin 仍拒绝、合成 PASS/FAIL、证据缺失/不足/重复/未知键、`policy_digest`/`config_sha256` 绑定与缺失 fail-closed、`summary_denied_count_delta` 必需、真实时钟窗口/attestation 边界、delivery/原始归档强制与哈希、`collector_host` 规范化、resolver 精确集合、TLS min version、恶意 JSON 三类、不可哈希 ID、`--print-digest` 结构拒绝、`--evidence-file` 缺 `--raw-evidence-file` 退出 64、`--print-script-hash`/`--self-test` pin 失配退出 64、两阶段 phase 报告 schema/phase 2 post-probe 评估/单次模式拒绝/phase 报告脚本哈希失配与畸形拒绝、loopback TCP/HTTP 探针、ICMP 包校验、proxy env 大小写、`_is_safe_token` 形状（含方括号 IPv4 拒绝）、connect error 分类与各 deny 探针 inconclusive（含 `deny_udp_dns` socket 创建失败）、`script_sha256` OSError fail-closed 等）；提供 `--expect-*` 时先校验配置摘要与 pin 失配，退出 64；
+  - `--probe-only`：阶段 1，见上；`--evaluate-report REPORT`：阶段 2，见上；二者互斥；单次 live 模式被拒绝（退出 64）；`--expect-*` 钉死不匹配退出 64。
+- 失败/退出码：`0=PASS`（阶段 1 为 `pending_evidence` 或阶段 2 `pass`，或校验/自检成功）、`2=FAIL`（探针违规、deny inconclusive、证据/窗口/时钟/摘要/哈希/schema 语义不满足、脚本哈希不可用）、`64=用法/配置/证据/阶段报告输入格式或兼容性前置错误`（不可信 JSON 超限/非法/重复键、配置非法、公共 DNS resolver、硬编码基线缺项（E3 DNS allowlist、必需 ID/目标）、`--expect-*` 失配或格式错误（所有带 pin 语义命令）、不可哈希 ID、畸形证据/阶段报告结构、单次 live 模式、`--probe-only` 缺 `--json-out` 或带证据、`--evaluate-report` 缺证据/原始归档或 phase 报告与当前脚本/配置/profile 不兼容、`--evidence-file` 缺 `--raw-evidence-file`、`--print-digest` 结构非法、非法 `--timeout`）；64 不进入探针，二者均不误报 PASS。
 
 ### 5.2 已完成的试运行（本仓库，非 Mars）
 
 - `python3 -m py_compile experiments/m1/egress-whitelist/probe_egress.py` → 通过（exit 0）；
 - `--print-digest` → `sha256:7dff06a926fb942b56e5b6aedbb8c46f80b549d10682e5e4ea060f450417cd64`（与配置内 `policy_digest` 一致，exit 0）；
-- `--print-script-hash` → `sha256:78c397e70e5694d5d293043554ef655b6792b8b280a3dd772102a638ea47b45e`；
+- `--print-script-hash` → `sha256:8da6f1161797c07c8ecf98c29263237e66b34c039f3d8137e9ba40919be0dd9d`；
 - `--validate-config --expect-policy-digest sha256:7dff... --expect-config-sha256 6889...` → `CONFIG VALID profile_id=opencode-v1-m1-isolated profile_version=1 policy_digest=sha256:7dff06a926fb942b56e5b6aedbb8c46f80b549d10682e5e4ea060f450417cd64 config_sha256=6889bb42fdb7f90317442eb349336b27880237832714d14d2960635e643ff4b1`（退出码 0）；
-- `--self-test` → `SELF-TEST checks=104 failures=0`（退出码 0；无外部网络访问；覆盖上述 20-r1/20-r2/20-r3 全部回归：证据配置摘要与 config SHA 绑定/缺失 fail-closed、真实时钟窗口 slack 与未来窗/attestation 拒绝、attestation skew 边界接受、`summary_denied_count_delta` 必需、`collector_host` 大小写/尾点/FQDN-短名规范化与不同 FQDN 区分、公共 DNS resolver IP/主机名拒绝与 RFC1918/ULA 接受、裁剪 deny/allow kind 覆盖拒绝、`--expect-*` 匹配/`sha256:` 前缀/失配/畸形与 `--print-digest` 失配、裁剪/公共 DNS 配置即使钉死仍失败、`_is_safe_token` 合法/非法形状、connect error 分类与 `deny_tcp`/plaintext/TLS 探针 inconclusive、`evaluate_run` 对 inconclusive deny FAIL、`script_sha256` OSError 抛 `ScriptHashError`/`evaluate_run` FAIL/CLI fail-closed 等）；
+- `--self-test` → `SELF-TEST checks=125 failures=0`（退出码 0；无外部网络访问；覆盖上述 20-r1/20-r2/20-r3/20-r3-recheck 全部回归：证据配置摘要与 config SHA 绑定/缺失 fail-closed、真实时钟窗口 slack 与未来窗/attestation 拒绝、attestation skew 边界接受、`summary_denied_count_delta` 必需、`collector_host` 大小写/尾点/FQDN-短名规范化与不同 FQDN 区分、公共 DNS resolver IP/主机名拒绝与 RFC1918/ULA 接受、裁剪 deny/allow kind 覆盖拒绝、`--expect-*` 匹配/`sha256:` 前缀/失配/畸形与 `--print-digest` 失配、裁剪/公共 DNS 配置即使钉死仍失败、硬编码基线（缺 E3 DNS allowlist、D18/D19 ID/目标替换即使重算摘要并匹配 pin 仍退出 64）、`--print-script-hash`/`--self-test` pin 失配退出 64、两阶段 phase 报告 schema/phase 2 `--evaluate-report` post-probe 证据 PASS/单次模式拒绝/phase 报告脚本哈希失配与畸形拒绝、`_is_safe_token` 合法/非法形状（含方括号 IPv4 拒绝）、connect error 分类与 `deny_tcp`/plaintext/TLS/`deny_udp_dns` 探针 inconclusive（含 UDP socket 创建失败）、`evaluate_run` 对 inconclusive deny FAIL、`script_sha256` OSError 抛 `ScriptHashError`/`evaluate_run` FAIL/CLI fail-closed 等）；
 - 恶意输入与钉死旗标 CLI 实测（全部退出码 64，无 traceback，不误报 PASS，不进入探针）：
   - 深度 10000 嵌套 JSON 配置：`CONFIG ERROR: invalid JSON in ...: JSON nesting depth exceeds limit 32`；
   - >1 MiB JSON 配置：`CONFIG ERROR: JSON input in ... exceeds byte limit 1048576`；
@@ -419,10 +445,12 @@ docs/14 §4 已把 M1 安全门禁**写死为选项 b：隔离实验声明**（�
   - 畸形证据 JSON：`EVIDENCE ERROR: invalid JSON in ...`；
   - `--evidence-file` 未提供 `--raw-evidence-file`：`EVIDENCE ERROR: --raw-evidence-file is required when --evidence-file is provided`；
   - 公共 resolver IP（`8.8.8.8`）与主机名（`dns.google`）：`CONFIG ERROR: allowlist[2].host must be an IP literal in loopback/RFC1918/ULA for protocol 'dns' (public resolvers are forbidden)`（并报告摘要失配）；
-  - 裁剪 D18/D19 后重算 `policy_digest` 并配合 `--expect-policy-digest`/`--expect-config-sha256` 钉死：`CONFIG ERROR: deny_cases missing required kind coverage: kind='deny_tcp' count=13 minimum=15`（`--print-digest` 同样拒绝），即裁剪或放宽基线无法 exit 0；
+  - 裁剪 D18/D19 后重算 `policy_digest` 并配合 `--expect-policy-digest`/`--expect-config-sha256` 钉死：`CONFIG ERROR: deny_cases missing required kind coverage: kind='deny_tcp' count=13 minimum=15`（并报 `deny_cases missing required baseline case id='D18-doh-cloudflare'`/`'D19-doh-google'`；`--print-digest` 同样拒绝），即裁剪或放宽基线无法 exit 0；
+  - rev 4 基线残留复现（全部重算 `policy_digest` 且两枚 pin 匹配，仍退出 64）：删掉 E3 DNS allowlist → `CONFIG ERROR: allowlist missing required protocol coverage: protocol='dns' count=0 minimum=1`（`--validate-config` 与 `--print-digest` 均同错误）；D18/D19 换成同 kind 的其它 ID → `CONFIG ERROR: deny_cases missing required baseline case id='D18-doh-cloudflare'` 与 `...'D19-doh-google'`；保留 D18/D19 ID 但改 host → `CONFIG ERROR: deny_cases['D18-doh-cloudflare'].host must be 'cloudflare-dns.com' for required baseline` 与 `deny_cases['D19-doh-google'].host must be 'dns.google' for required baseline`；
+  - rev 4 pin 贯穿复现（退出 64）：`--print-script-hash --expect-policy-digest sha256:000...` → `CONFIG ERROR: expect-policy-digest mismatch: expected=sha256:000... actual=sha256:7dff...`；`--self-test --config altered-valid.json --expect-policy-digest <原摘要> --expect-config-sha256 <原 SHA>` → `CONFIG ERROR: expect-policy-digest mismatch: ...` 与 `CONFIG ERROR: expect-config-sha256 mismatch: ...`；`--print-script-hash`/`--self-test` 与匹配其配置的 pin 正常退出 0；
   - `--expect-policy-digest` 失配/格式错误：`CONFIG ERROR: expect-policy-digest mismatch: ...` / `CONFIG ERROR: --expect-policy-digest must be sha256:<64 hex>`；
   - `--expect-config-sha256` 失配/格式错误：`CONFIG ERROR: expect-config-sha256 mismatch: ...` / `CONFIG ERROR: --expect-config-sha256 must be 64 hex characters (optionally sha256: prefixed)`；
-  - `--timeout nan`（实时模式前置校验）：`CONFIG ERROR: --timeout must be a finite number in (0, 60]`（退出 64）；
+  - `--timeout nan`（探针模式前置校验）：`CONFIG ERROR: --timeout must be a finite number in (0, 60]`（退出 64）；
 - 20-r2/20-r3 证据门回归（合成结果，无外部网络，见自测断言）：
   - `evaluate_run` 在 `observed_raw_evidence_sha256=None` 时 `overall=fail`，错误 `evidence: raw evidence archive not provided; delivery.raw_evidence_sha256 cannot be verified`；哈希不匹配时 fail；
   - 证据缺 `policy_digest`/`config_sha256`/`summary_denied_count_delta`、错误配置摘要/SHA、窗口超出 probe run ±300000 ms、未来窗口/未来 attestation 超过 skew、`collector_host` 规范化等于探针 hostname 均 FAIL；
@@ -435,6 +463,6 @@ docs/14 §4 已把 M1 安全门禁**写死为选项 b：隔离实验声明**（�
 
 1. Owner 审阅 §2 白名单（确认 provider 仍为 `open.bigmodel.cn`、测试 git 仓库、DNS resolver 地址为容器内 loopback/RFC1918/ULA IP 字面量、各 TLS 条目 `tls_min_version`），生成/确认 `policy_digest` 并写入 profile 与包 policy；后续所有校验/实测命令用 `--expect-policy-digest sha256:7dff06a926fb942b56e5b6aedbb8c46f80b549d10682e5e4ea060f450417cd64` 与 `--expect-config-sha256 6889bb42fdb7f90317442eb349336b27880237832714d14d2960635e643ff4b1` 钉死受审基线（若按 Mars 实际 resolver 更新配置，则重新审阅并同步更新两枚钉死值）；
 2. 在 Mars 配置容器外强制点（默认拒绝、SNI/域名-目的地绑定、端口/协议、IPv4/IPv6、UDP/ICMP 默认拒绝、拒绝日志/计数器、禁止代理环境变量/透明代理）与 `--network host` 等禁止项；
-3. 容器启动后确认 `/etc/resolv.conf` 有效 nameserver 集合与配置 DNS 条目**精确相等**且为内部地址，无代理环境变量；按 §3 执行探针，容器外采集拒绝证据、原始证据文件与 Owner attestation，归档报告、脚本副本/哈希、配置副本与原始证据；实测命令必须同时传 `--evidence-file` 与 `--raw-evidence-file`（缺一退出 64/FAIL），原始文件哈希必须匹配；拒绝事件证据须绑定当前 `policy_digest`/`config_sha256` 与真实时钟窗口；若使用 `external_signature`，Owner 须在脚本外独立核验签名并归档（脚本不验证密码学签名）；
+3. 容器启动后确认 `/etc/resolv.conf` 有效 nameserver 集合与配置 DNS 条目**精确相等**且为内部地址，无代理环境变量；按 §3.4 执行两阶段实测：先 `--probe-only --json-out probe_phase.json` 保存探针报告与 probe 起止窗口，探针结束后在容器外采集拒绝证据、原始证据文件并做 Owner post-probe attestation（证据窗口覆盖 probe 起止且前后 ≤300000 ms），再以 `--evaluate-report probe_phase.json --evidence-file deny_evidence.json --raw-evidence-file deny_raw.log --json-out probe_report.json` 评估；归档两阶段报告、脚本副本/哈希、配置副本与原始证据；阶段 2 必须同时传 `--evidence-file` 与 `--raw-evidence-file`（缺一退出 64/FAIL），原始文件哈希必须匹配；拒绝事件证据须绑定当前 `policy_digest`/`config_sha256` 与真实 probe 时钟窗口；若使用 `external_signature`，Owner 须在脚本外独立核验签名并归档（脚本不验证密码学签名）；
 4. PASS 才进入 M1 首次实跑；FAIL 按 §4 降级为 `isolated_offline` 并记录，修复后重测；
 5. §2.3 残余风险与 docs/17 §10 待 Owner 追认项（尤其 P3-3 证据交付/attestation、非自证机制与 `deny_proxy_env` 豁免）随 M1 实跑记录一并提交 Owner 追认；未被探针覆盖的项不得在 M1 结论中写成「已覆盖/已闭合」。
