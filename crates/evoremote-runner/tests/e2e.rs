@@ -1,8 +1,13 @@
 mod common;
 
 use common::*;
+use evoremote_controller::handback::{LocalOwnership, RemoteCredentialReplay};
+use evoremote_controller::reverse::{
+    LocalBaseline, RestoreStatus, restore_reverse_bundle,
+};
+use evoremote_controller::session_portability::PackagePolicy;
 use evoremote_runner::{AttemptStart, RuntimeState};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[test]
 fn container_e2e_controller_handoff_runner_resume_execute_reverse_bundle() {
@@ -240,10 +245,309 @@ fn container_e2e_controller_handoff_runner_resume_execute_reverse_bundle() {
         &flow.platform_instance_id,
     );
     old_claim.assert_error(409, "epoch_fenced");
+
+    // Every remaining old-epoch write path is rejected by the persistent
+    // fence, and the old epoch event never enters the task stream.
+    let forward_view = get_migration(addr, &flow.migration_id);
+    forward_view.assert_ok();
+    let forward_intent_id = forward_view.json["migration"]["start_intent"]["intent_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let old_ack = ack_start_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow.migration_id,
+        &forward_intent_id,
+        2,
+        &flow.target_attempt_id,
+        &flow.platform_instance_id,
+        true,
+    );
+    old_ack.assert_error(409, "epoch_fenced");
+    let old_event = internal_post(
+        addr,
+        &flow.target_token,
+        &format!("/internal/runners/{}/events", flow.target_runner_id),
+        json!({
+            "task_id": flow.task_id,
+            "execution_id": flow.execution_id,
+            "attempt_id": flow.target_attempt_id,
+            "execution_epoch": 2,
+            "event_type": "old_epoch_remote_event",
+            "payload": {"late": true}
+        }),
+    );
+    old_event.assert_error(409, "epoch_fenced");
+    let old_cancel = internal_post(
+        addr,
+        &flow.target_token,
+        &format!("/internal/runners/{}/cancel-status", flow.target_runner_id),
+        json!({
+            "task_id": flow.task_id,
+            "execution_epoch": 2,
+            "attempt_id": flow.target_attempt_id,
+            "status": "acknowledged"
+        }),
+    );
+    old_cancel.assert_error(409, "epoch_fenced");
+    let remote_events = task_events(addr, &flow.task_id);
+    assert!(!remote_events
+        .iter()
+        .any(|event| event["type"] == "old_epoch_remote_event"));
     assert!(audit_has(addr, "dispatch", "rejected:epoch_fenced"));
     assert!(audit_has(addr, "claim_start", "rejected:epoch_fenced"));
+    assert!(audit_has(addr, "ack_start", "rejected:epoch_fenced"));
+    assert!(audit_has(addr, "report_event", "rejected:epoch_fenced"));
+    assert!(audit_has(addr, "report_cancel_status", "rejected:epoch_fenced"));
+
+    // Consumed forward and reverse credentials cannot be replayed, even with
+    // a fresh idempotency key.
+    let forward_credential_replay = post_control(
+        addr,
+        DEVICE_TOKEN,
+        &format!("/v1/migrations/{}/commit", flow.migration_id),
+        control_envelope(
+            json!({"ready_credential": flow.ready_credential}),
+            Some("commit-forward-replay-after-reverse"),
+            None,
+            None,
+            None,
+        ),
+    );
+    forward_credential_replay.assert_error(409, "credential_replayed");
+    let reverse_credential_replay = post_control(
+        addr,
+        DEVICE_TOKEN,
+        "/v1/migrations/rv-e2e-mig/commit",
+        control_envelope(
+            json!({"ready_credential": reverse_credential}),
+            Some("commit-reverse-replay"),
+            None,
+            None,
+            None,
+        ),
+    );
+    reverse_credential_replay.assert_error(409, "credential_replayed");
+
+    // Local (laptop) consumption of the reverse bundle: hash verification,
+    // conflict detection that never overwrites local uncommitted changes, and
+    // a structured + textual prompt.
+    let laptop_workspace = env.dir.join("laptop-workspace");
+    let laptop_state = env.dir.join("laptop-state");
+    std::fs::create_dir_all(&laptop_workspace).unwrap();
+    std::fs::write(
+        laptop_workspace.join("result.txt"),
+        "local uncommitted laptop edit\n",
+    )
+    .unwrap();
+    let policy = PackagePolicy::default();
+    let bundle_bytes = serde_json::to_vec(&bundle).unwrap();
+    let mut tampered = bundle.clone();
+    tampered["files"]["result.txt"] = json!("tampered remote content\n");
+    let tampered_error = restore_reverse_bundle(
+        &serde_json::to_vec(&tampered).unwrap(),
+        &laptop_workspace,
+        &LocalBaseline::new(),
+        &policy,
+    )
+    .expect_err("tampered bundle must be rejected");
+    assert_eq!(tampered_error.code(), "bundle_artifact_hash_mismatch");
+    assert_eq!(
+        std::fs::read_to_string(laptop_workspace.join("result.txt")).unwrap(),
+        "local uncommitted laptop edit\n"
+    );
+    assert!(!laptop_workspace.join("prebuilt.txt").exists());
+    let conflicting = restore_reverse_bundle(
+        &bundle_bytes,
+        &laptop_workspace,
+        &LocalBaseline::new(),
+        &policy,
+    )
+    .expect("restore conflicting reverse bundle");
+    assert_eq!(conflicting.report.status, RestoreStatus::ConflictsPresent);
+    assert_eq!(conflicting.report.verified_files, 3);
+    assert_eq!(conflicting.report.conflicts.len(), 1);
+    assert_eq!(conflicting.report.conflicts[0].path, "result.txt");
+    assert_eq!(
+        conflicting.report.conflicts[0].kind,
+        "local_untracked_differs"
+    );
+    assert!(conflicting.report.conflicts[0].local_preserved);
+    let prompt = conflicting
+        .report
+        .conflict_prompt
+        .as_deref()
+        .expect("conflict prompt");
+    assert!(prompt.contains("result.txt"), "prompt={prompt}");
+    assert!(prompt.contains("未被覆盖"), "prompt={prompt}");
+    assert_eq!(
+        std::fs::read_to_string(laptop_workspace.join("result.txt")).unwrap(),
+        "local uncommitted laptop edit\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(laptop_workspace.join("prebuilt.txt")).unwrap(),
+        flow.prebuilt_content
+    );
+
+    // After the user resolves the conflict, a clean restore brings every file
+    // to the exact remote artifact hash.
+    std::fs::remove_file(laptop_workspace.join("result.txt")).unwrap();
+    let clean = restore_reverse_bundle(
+        &bundle_bytes,
+        &laptop_workspace,
+        &LocalBaseline::new(),
+        &policy,
+    )
+    .expect("clean reverse restore");
+    assert_eq!(clean.report.status, RestoreStatus::Clean);
+    assert!(clean.report.conflicts.is_empty());
+    assert!(clean.report.conflict_prompt.is_none());
+    let artifact_map = bundle["artifacts"].as_object().unwrap();
+    assert_eq!(artifact_map.len(), 3);
+    for (path, expected_hash) in artifact_map {
+        let bytes = std::fs::read(laptop_workspace.join(path)).unwrap();
+        assert_eq!(sha256_prefixed(&bytes), expected_hash.as_str().unwrap());
+    }
+    assert_eq!(
+        std::fs::read_to_string(laptop_workspace.join("result.txt")).unwrap(),
+        "result-payload\nterminal-line\n"
+    );
+    clean.baseline.save(&laptop_state).unwrap();
+    assert_eq!(
+        LocalBaseline::load(&laptop_state).unwrap().unwrap(),
+        clean.baseline
+    );
+
+    // Local execution-right reclaim: authoritative reverse commit restores
+    // local ownership at epoch 3 and keeps the remote epoch 2 fenced.
+    let reverse_migration_view = get_migration(addr, "rv-e2e-mig");
+    reverse_migration_view.assert_ok();
+    let ownership = LocalOwnership::acquire_from_authoritative_views(
+        &reverse_migration_view.json,
+        &task_after_reverse.json,
+    )
+    .expect("acquire local ownership");
+    assert_eq!(ownership.owner_kind, "local_runner");
+    assert_eq!(ownership.owner_epoch, 3);
+    assert_eq!(ownership.previous_remote_epoch, 2);
+    assert_eq!(ownership.active_fenced_epochs, vec![1, 2]);
+    ownership.save(&laptop_state).unwrap();
+    let reloaded = LocalOwnership::load(&laptop_state)
+        .unwrap()
+        .expect("persisted local ownership");
+    assert_eq!(reloaded, ownership);
+    reloaded
+        .admit_local_write("rv-e2e-desk-runner", "rv-e2e-desk-attempt", 3)
+        .expect("local owner write admitted");
+    assert_eq!(
+        reloaded
+            .admit_remote_write(&flow.target_runner_id, &flow.target_attempt_id, 2)
+            .unwrap_err()
+            .code(),
+        "epoch_fenced"
+    );
+    let forward_credential_id = forward_view.json["migration"]["ready_credential_id"]
+        .as_str()
+        .unwrap_or("fwd-ready-credential");
+    let replay = RemoteCredentialReplay {
+        credential_id: forward_credential_id,
+        migration_id: &flow.migration_id,
+        target_runner_id: &flow.target_runner_id,
+        issued_epoch: 2,
+        consumed: true,
+    };
+    assert_eq!(
+        reloaded.admit_remote_credential(&replay).unwrap_err().code(),
+        "credential_replayed"
+    );
+
     let audit = get_audit(addr);
     assert!(audit.iter().any(|record| record["operation"] == "commit" && record["outcome"] == "applied"));
     assert!(audit.iter().any(|record| record["operation"] == "claim_start" && record["outcome"] == "applied"));
     assert!(audit.iter().any(|record| record["operation"] == "ack_start" && record["outcome"] == "applied"));
+
+    // Controller restart (durable volume) preserves the fence and ownership:
+    // old remote credentials/writes stay rejected across the restart.
+    drop(runner);
+    drop(daemon);
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let old_identity_rejected = internal_get(
+        addr,
+        &flow.target_token,
+        &format!("/internal/runners/{}/freeze-report", flow.target_runner_id),
+    );
+    old_identity_rejected.assert_error(401, "runner_credential_rejected");
+    let restarted_token = register_runner(addr, &flow.target_runner_id);
+    assert_ne!(restarted_token, flow.target_token);
+    let restarted_dispatch = dispatch_req(
+        addr,
+        &restarted_token,
+        &flow.target_runner_id,
+        &flow.task_id,
+        &flow.target_attempt_id,
+        &flow.platform_instance_id,
+        2,
+        "op-after-restart-old-epoch",
+        "terminal_command",
+    );
+    restarted_dispatch.assert_error(409, "epoch_fenced");
+    let restarted_claim = claim_start_req(
+        addr,
+        &restarted_token,
+        &flow.target_runner_id,
+        "rv-e2e-mig",
+        2,
+        &flow.target_attempt_id,
+        &flow.platform_instance_id,
+    );
+    restarted_claim.assert_error(409, "epoch_fenced");
+    let task_after_restart = get_task(addr, &flow.task_id);
+    task_after_restart.assert_ok();
+    assert_eq!(task_after_restart.json["task"]["execution_epoch"], 3);
+    assert_eq!(
+        task_after_restart.json["task"]["active_fenced_epochs"],
+        serde_json::json!([1, 2])
+    );
+    let reverse_credential_replay_after_restart = post_control(
+        addr,
+        DEVICE_TOKEN,
+        "/v1/migrations/rv-e2e-mig/commit",
+        control_envelope(
+            json!({"ready_credential": reverse_credential}),
+            Some("commit-reverse-replay-after-restart"),
+            None,
+            None,
+            None,
+        ),
+    );
+    reverse_credential_replay_after_restart.assert_error(409, "credential_replayed");
+    let forward_credential_replay_after_restart = post_control(
+        addr,
+        DEVICE_TOKEN,
+        &format!("/v1/migrations/{}/commit", flow.migration_id),
+        control_envelope(
+            json!({"ready_credential": flow.ready_credential}),
+            Some("commit-forward-replay-after-restart"),
+            None,
+            None,
+            None,
+        ),
+    );
+    forward_credential_replay_after_restart.assert_error(409, "credential_replayed");
+    let reloaded_after_restart = LocalOwnership::load(&laptop_state)
+        .unwrap()
+        .expect("local ownership survives restart");
+    assert_eq!(
+        reloaded_after_restart
+            .admit_remote_write(&flow.target_runner_id, &flow.target_attempt_id, 2)
+            .unwrap_err()
+            .code(),
+        "epoch_fenced"
+    );
+    reloaded_after_restart
+        .admit_local_write("rv-e2e-desk-runner", "rv-e2e-desk-attempt", 3)
+        .expect("local owner write still admitted after restart");
 }
