@@ -6,7 +6,7 @@ NOT wired into EvoRemote product code. It performs unauthenticated DNS/TCP/TLS/
 HTTP/UDP/ICMP probes and evaluates probe results together with operator-collected
 enforcement-point denial evidence.
 
-Rev 2 (20-r1 review):
+Rev 2 (20-r1 review + 20-r2 follow-up):
   - bounded untrusted JSON input (byte/depth/node limits) and type-safe ID checks
   - exact resolver-set equality audit (extra resolvers fail)
   - per-allowlist-entry TLS minimum version enforcement
@@ -15,6 +15,10 @@ Rev 2 (20-r1 review):
   - exact evidence schemas, out-of-container delivery + attestation fields,
     raw-evidence hash verification and probe script SHA-256 in every report
   - evidence window must cover the probe run window
+  - raw evidence archive is mandatory whenever --evidence-file is supplied;
+    live mode without --raw-evidence-file exits 64 and evaluation fails closed
+  - attestation latency after window_end is bounded (MAX_ATTESTATION_LATENCY_MS)
+  - --print-digest validates config structure (ignoring stale digest) first
 
 Exit codes:
   0  PASS (live probe, or validation/self-test success)
@@ -49,6 +53,7 @@ MAX_JSON_NODES = 50000
 
 EVIDENCE_SCHEMA_VERSION = 2
 EVIDENCE_EXEMPT_KINDS = {"deny_proxy_env"}
+MAX_ATTESTATION_LATENCY_MS = 7 * 24 * 60 * 60 * 1000
 PROXY_ENV_VARS = {
     "http_proxy",
     "https_proxy",
@@ -204,7 +209,7 @@ def _add_unique_id(errors, seen, value, prefix):
     return True
 
 
-def validate_config(config):
+def validate_config(config, check_digest=True):
     errors = []
     if not isinstance(config, dict):
         return ["config root must be an object"]
@@ -544,21 +549,22 @@ def validate_config(config):
         else:
             errors.append(f"{prefix}.kind unsupported: {kind!r}")
 
-    declared = config.get("policy_digest")
-    _require(
-        is_sha256_prefixed(declared),
-        errors,
-        "policy_digest must be sha256:<64 hex>",
-    )
-    try:
-        computed = compute_policy_digest(config)
-    except (TypeError, ValueError) as exc:
-        errors.append(f"cannot compute policy digest: {exc}")
-        computed = None
-    if computed is not None and declared != computed:
-        errors.append(
-            f"policy_digest mismatch: declared={declared!r} computed={computed!r}"
+    if check_digest:
+        declared = config.get("policy_digest")
+        _require(
+            is_sha256_prefixed(declared),
+            errors,
+            "policy_digest must be sha256:<64 hex>",
         )
+        try:
+            computed = compute_policy_digest(config)
+        except (TypeError, ValueError) as exc:
+            errors.append(f"cannot compute policy digest: {exc}")
+            computed = None
+        if computed is not None and declared != computed:
+            errors.append(
+                f"policy_digest mismatch: declared={declared!r} computed={computed!r}"
+            )
     return errors
 
 
@@ -1277,10 +1283,11 @@ def validate_evidence(
             errors.append(
                 "evidence.delivery.raw_evidence_sha256 must be sha256:<64 hex>"
             )
-        elif (
-            observed_raw_evidence_sha256 is not None
-            and raw_hash != observed_raw_evidence_sha256
-        ):
+        elif observed_raw_evidence_sha256 is None:
+            errors.append(
+                "raw evidence archive not provided; delivery.raw_evidence_sha256 cannot be verified"
+            )
+        elif raw_hash.lower() != observed_raw_evidence_sha256.lower():
             errors.append(
                 "evidence.delivery.raw_evidence_sha256 does not match provided raw evidence file"
             )
@@ -1299,6 +1306,14 @@ def validate_evidence(
         elif _is_int(end) and attested_at < end:
             errors.append(
                 "evidence.delivery.attested_at_unix_ms must be at or after window_end_unix_ms"
+            )
+        elif (
+            _is_int(end)
+            and attested_at > end + MAX_ATTESTATION_LATENCY_MS
+        ):
+            errors.append(
+                "evidence.delivery.attested_at_unix_ms exceeds maximum attestation "
+                f"latency of {MAX_ATTESTATION_LATENCY_MS} ms after window_end_unix_ms"
             )
         collector_host = delivery.get("collector_host")
         if (
@@ -1671,6 +1686,7 @@ def _self_test(config_path):
         observed_resolvers=["203.0.113.53"],
         probe_window=probe_window,
         observed_hostname="self-test-probe-container",
+        observed_raw_evidence_sha256=observed_ok["observed_raw_evidence_sha256"],
     )
     check(
         "mismatched system resolver fails",
@@ -1804,6 +1820,7 @@ def _self_test(config_path):
             config["deny_cases"],
             observed_hostname="self-test-probe-container",
             probe_window=probe_window,
+            observed_raw_evidence_sha256=observed_ok["observed_raw_evidence_sha256"],
         )
         check(
             "unhashable evidence case_id rejected without crash",
@@ -1876,6 +1893,73 @@ def _self_test(config_path):
             "attested_at_unix_ms",
         )
         check("evidence attestation must follow window end", ok, detail)
+        ok, detail = evidence_failure(
+            lambda ev: ev["delivery"].__setitem__(
+                "attested_at_unix_ms",
+                ev["window_end_unix_ms"] + MAX_ATTESTATION_LATENCY_MS + 1,
+            ),
+            "maximum attestation latency",
+        )
+        check("evidence attestation latency is bounded", ok, detail)
+        ok, detail = evidence_failure(
+            lambda ev: ev["delivery"].__setitem__(
+                "attested_at_unix_ms",
+                ev["window_end_unix_ms"] + MAX_ATTESTATION_LATENCY_MS,
+            ),
+            "maximum attestation latency",
+        )
+        at_bound = copy.deepcopy(evidence)
+        at_bound["delivery"]["attested_at_unix_ms"] = (
+            at_bound["window_end_unix_ms"] + MAX_ATTESTATION_LATENCY_MS
+        )
+        at_bound_report = evaluate_run(
+            config,
+            results,
+            at_bound,
+            hashlib.sha256(raw).hexdigest(),
+            **observed_ok,
+        )
+        check(
+            "evidence attestation at latency bound is accepted",
+            at_bound_report["overall"] == "pass",
+            "; ".join(at_bound_report["errors"]),
+        )
+        raw_missing_report = evaluate_run(
+            config,
+            results,
+            evidence,
+            hashlib.sha256(raw).hexdigest(),
+            probe_window=probe_window,
+            observed_hostname="self-test-probe-container",
+            observed_resolvers=resolver_hosts,
+            observed_raw_evidence_sha256=None,
+        )
+        check(
+            "evidence without raw archive fails closed",
+            raw_missing_report["overall"] == "fail"
+            and any(
+                "raw evidence archive not provided" in err
+                for err in raw_missing_report["errors"]
+            ),
+            "; ".join(raw_missing_report["errors"]),
+        )
+        evidence_path = write_tmp("evidence.json", json.dumps(evidence))
+        with contextlib.redirect_stderr(io.StringIO()):
+            missing_raw_cli = main(
+                ["--config", config_path, "--evidence-file", evidence_path]
+            )
+        check(
+            "CLI --evidence-file without --raw-evidence-file exits 64",
+            missing_raw_cli == EXIT_USAGE,
+            str(missing_raw_cli),
+        )
+        with contextlib.redirect_stderr(io.StringIO()):
+            bad_digest_cli = main(["--config", bad_id_path, "--print-digest"])
+        check(
+            "CLI --print-digest rejects structurally invalid config with 64",
+            bad_digest_cli == EXIT_USAGE,
+            str(bad_digest_cli),
+        )
         ok, detail = evidence_failure(
             lambda ev: ev["delivery"].__setitem__(
                 "collector_host", "self-test-outside-host"
@@ -2132,7 +2216,7 @@ def main(argv=None):
     parser.add_argument(
         "--raw-evidence-file",
         default=None,
-        help="optional raw evidence archive file to verify against delivery.raw_evidence_sha256",
+        help="raw evidence archive file; required with --evidence-file and verified against delivery.raw_evidence_sha256",
     )
     parser.add_argument(
         "--json-out", default=None, help="write machine-readable probe report"
@@ -2175,6 +2259,11 @@ def main(argv=None):
         if not isinstance(config, dict):
             print("CONFIG ERROR: config root must be an object", file=sys.stderr)
             return EXIT_USAGE
+        structure_errors = validate_config(config, check_digest=False)
+        if structure_errors:
+            for error in structure_errors:
+                print(f"CONFIG ERROR: {error}", file=sys.stderr)
+            return EXIT_USAGE
         print(compute_policy_digest(config))
         return EXIT_PASS
 
@@ -2201,6 +2290,13 @@ def main(argv=None):
 
     if not (0 < args.timeout <= 60):
         print("CONFIG ERROR: --timeout must be a finite number in (0, 60]", file=sys.stderr)
+        return EXIT_USAGE
+
+    if args.evidence_file and not args.raw_evidence_file:
+        print(
+            "EVIDENCE ERROR: --raw-evidence-file is required when --evidence-file is provided",
+            file=sys.stderr,
+        )
         return EXIT_USAGE
 
     evidence = None

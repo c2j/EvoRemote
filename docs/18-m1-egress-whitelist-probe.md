@@ -1,12 +1,13 @@
-# EvoRemote M1 出口白名单实测方案（首 profile：`opencode-v1-m1-isolated`，rev 2）
+# EvoRemote M1 出口白名单实测方案（首 profile：`opencode-v1-m1-isolated`，rev 2 + 20-r2 修订）
 
-- 日期：2026-12-22（**rev 2：20-r1 复核 RequestChanges 修订**）
+- 日期：2026-12-22（**rev 2：20-r1 复核 RequestChanges 修订；含 20-r2 复核 Blocking/非阻塞修订**）
 - 状态：**纯方案 + 可执行脚本草案，供 Owner 审阅**；不接入产品、不修改 Runner/Controller/profile、不实施网络强制。Owner 过目后于 M1 实跑前接入部署。
-- 基线：`origin/main` `1eef50d`（docs/14 rev 3.2 `fb392f5`）；工作分支 `c2j/m1gates-rev2`（基于 PR#20 基线 `32370c9`）。
+- 基线：`origin/main` `1eef50d`（docs/14 rev 3.2 `fb392f5`）；工作分支基于 PR#20 rev 2 `848c2fd`。
 - 锚点：`docs/14-production-plan.md` §4 M1 安全门禁（**固定选项 b：隔离实验声明**）与 rev 3「出口白名单在首次实跑前实测」要求；docs/14 §2 缺口 5（环境契约/profile）；docs/10（Mars 网络与 provider 实测：`open.bigmodel.cn` / `zai-coding` / `glm-5.3-flash`）；docs/12（Mars 环境与 Secret Service）；docs/15/16（E2/E3 边界）；docs/17 rev 2（审批语义；待 Owner 追认清单见其 §10，本文证据/豁免口径对应 P3-3）。
-- 20-r1 复核全文：`https://github.com/c2j/EvoRemote/pull/20#issuecomment-7940575111`。本 rev 2 覆盖其中 Blocking #2/#3、Major #4/#5、Minor #7/#8 以及 docs/17 对应的其余项（逐项对照见 docs/17 §11）。
+- 20-r1 复核全文：`https://github.com/c2j/EvoRemote/pull/20#issuecomment-7940575111`。rev 2 覆盖其中 Blocking #2/#3、Major #4/#5、Minor #7/#8 以及 docs/17 对应的其余项（逐项对照见 docs/17 §11）。
+- 20-r2 复核全文：`https://github.com/c2j/EvoRemote/pull/20#issuecomment-7941828990`。本修订覆盖其 Blocking #2（提供 `--evidence-file` 时强制 `--raw-evidence-file` 并校验哈希、缺失原始归档 fail-closed 并退出 64），以及非阻塞项（`--print-digest` 结构校验、attestation 延迟上限、逐事件摘录哈希无法自动匹配原始归档切片的如实披露）；逐项对照见 docs/17 §12。
 - 配套脚本草案：
-  - `experiments/m1/egress-whitelist/probe_egress.py`（rev 2）
+  - `experiments/m1/egress-whitelist/probe_egress.py`（rev 2 + 20-r2 修订）
   - `experiments/m1/egress-whitelist/whitelist.m1-isolated.json`（24 个 deny 用例，`policy_digest` 已重算）
 
 ---
@@ -26,7 +27,7 @@
 - 探针必须在**任务容器实际使用的网络命名空间/出口路径**上执行；从开发机/宿主机直跑不能等价替代；
 - 每一个拒绝用例（除自观测的 `deny_proxy_env` 外）必须同时具备 **探针侧未连通/未握手/无响应** 与 **容器外强制点拒绝证据** 两项，缺少拒绝证据按不通过处理（fail-closed）；
 - 允许用例必须实际完成 TLS（证书校验通过）并收到 HTTP 响应，且协商 TLS 版本满足**该白名单条目的 `tls_min_version`**（不能硬编码 TLS 1.2 造成 TLS 1.3-only profile 假通过）；
-- 拒绝证据必须具备防伪造约束（schema v2 精确键、原始摘录/原始证据文件 SHA-256、探针脚本 SHA-256 入报告与归档、时间窗覆盖探针运行、容器外收集/交付与 Owner attestation）；不满足即 FAIL；
+- 拒绝证据必须具备防伪造约束（schema v2 精确键、原始摘录/原始证据文件 SHA-256、探针脚本 SHA-256 入报告与归档、时间窗覆盖探针运行、容器外收集/交付与 Owner attestation）；不满足即 FAIL；提供 `--evidence-file` 时必须同时提供 `--raw-evidence-file` 以实际校验原始归档哈希，缺失即退出 64（评估阶段也 fail-closed）；`attested_at_unix_ms` 不得超过窗口结束后 7 天（`604800000 ms`）；
 - 探针/配置是不可信输入的解析入口：JSON 解析必须有字节/深度/节点上限并拒绝重复键、未知键与不可哈希 ID，畸形输入以退出码 64 拒绝且不得 traceback 或误报 PASS；
 - 本方案不宣称建立生产级威胁模型/完整隔离；**未覆盖项在 §2.3 明确列为残余风险**，不得表述为已覆盖；M1 仍是选项 b 的隔离实验，M2 前 gate 的威胁模型/秘密范围/出口策略/镜像签名仍须另行闭合。
 
@@ -74,6 +75,7 @@
 - UDP/QUIC：`D14-quic-udp-443` 发送 QUIC 风格 UDP 载荷，收到任何非空响应判违规；无响应本身不能证明是策略拒绝，必须配合外部拒绝证据；任意非白名单 UDP 端口/协议的默认拒绝由强制点规则与审查保证，探针只覆盖代表项。
 - 容器内核逃逸、宿主提权、镜像供应链投毒不在本方案强制范围（M2 前 gate：威胁模型、镜像签名/SBOM）。
 - 探针是「策略有效性验证」而非「永久证明」；容器重建、profile/白名单/镜像/DNS/脚本变更后必须重跑。
+- **逐事件摘录哈希与原始归档切片的对应关系**：脚本只能校验每个 `deny_events[].raw_excerpt_sha256`/`window_audit.raw_excerpt_sha256` 的格式与非空，并校验整个原始归档文件的 SHA-256 与 `delivery.raw_evidence_sha256` 一致；脚本**无法**自动证明某条摘录哈希对应原始归档中的哪一切片。因此 Owner attestation 必须显式覆盖「逐事件摘录与原始归档一致」，且原始归档审查为强制步骤（20-r2 非阻塞项），不得仅凭脚本 PASS 宣称逐事件取证已机器自证。
 
 ### 1.3 强制点必须具备的性质（不限定具体产品）
 
@@ -138,7 +140,8 @@
 | 允许域名解析结果变化（DNS 重绑定时序） | 单次运行内 `D13` 检出未列 IP 配白名单 SNI；不持续观测 DNS 缓存变化 | **残余风险**：强制点须按域名的受控解析/绑定策略；探针为时点验证，变更后重测 |
 | TLS 1.3-only profile | `tls_min_version` 逐条生效；配置样例为 1.2，若改 1.3 必须更新配置并重算摘要 | **已覆盖（配置校验/探针按条目）**，但未在 Mars 实跑验证前不宣称 TLS1.3-only profile 已实测通过 |
 | 容器内核逃逸、宿主提权、镜像供应链 | 不在本方案强制范围 | **残余风险**：M2 前 gate（威胁模型、镜像签名/SBOM） |
-| 浮点/时间窗/本地时钟漂移 | 证据使用 unix ms 时间窗并要求包含探针运行窗 | 依赖 Mars/操作者时钟同步；时钟不一致导致窗口校验失败即 fail-closed，不绕过 |
+| 浮点/时间窗/本地时钟漂移 | 证据使用 unix ms 时间窗并要求包含探针运行窗；`attested_at_unix_ms` 限制在 `[window_end, window_end + 604800000]`（7 天） | 依赖 Mars/操作者时钟同步；时钟不一致导致窗口/attestation 校验失败即 fail-closed，不绕过；超 7 天未 attest 须重采/重证 |
+| 逐事件摘录哈希 ↔ 原始归档切片的机器匹配 | 脚本仅校验哈希格式与原始归档整体哈希；不自动切片匹配 | **残余风险（需 Owner attestation + 原始归档审查）**：Owner 必须 attest 逐事件摘录与原始归档一致；不得宣称脚本已验证切片内容（20-r2 非阻塞项） |
 
 ---
 
@@ -193,11 +196,11 @@
 **拒绝证据 schema v2（20-r1 Major #5 / Minor #8；精确键集，未知键/缺失键均拒绝）**：
 
 - 顶层允许键固定：`schema_version`（必须为 `2`）、`source`、`window_start_unix_ms`、`window_end_unix_ms`、`summary_denied_count_delta`（可选）、`deny_events`、`window_audit`、`delivery`；除 `summary_denied_count_delta` 外全部必填，**任何未知顶层键 reject**。
-- `deny_events[]` 每项精确键：`case_id`（非空标量字符串）、`denied`（必须为布尔 `true`）、`evidence_ref`（非空字符串）、`observed_at_unix_ms`（正整数，落在证据窗口内）、`raw_excerpt_sha256`（`sha256:<64 hex>`，对应原始日志摘录字节哈希）；重复 `case_id`、未知 `case_id`、缺失任一必填用例（按所有非豁免 deny 用例，当前 23 个）均 reject。
+- `deny_events[]` 每项精确键：`case_id`（非空标量字符串）、`denied`（必须为布尔 `true`）、`evidence_ref`（非空字符串）、`observed_at_unix_ms`（正整数，落在证据窗口内）、`raw_excerpt_sha256`（`sha256:<64 hex>`，对应原始日志摘录字节哈希；脚本只校验格式/存在性，逐事件摘录与原始归档切片的一致性由 Owner attestation 与原始归档审查负责，见 §2.3 残余风险）；重复 `case_id`、未知 `case_id`、缺失任一必填用例（按所有非豁免 deny 用例，当前 23 个）均 reject。
 - `window_audit` 精确键：`no_unlisted_outbound_allowed`（必须 `true`）、`no_inbound_connections`（必须 `true`）、`evidence_ref`（非空）、`checked_at_unix_ms`（正整数，落在窗口内）、`raw_excerpt_sha256`（`sha256:<64 hex>`）；未知/缺失键 reject。
-- `delivery` 精确键：`collected_outside_container`（必须 `true`）、`collector`、`collector_host`、`collection_method`、`raw_evidence_ref`、`raw_evidence_sha256`（`sha256:<64 hex>`，与 `--raw-evidence-file` 提供的原始证据文件哈希一致；提供即校验）、`attestation_kind`（仅 `owner_attestation` 或 `external_signature`）、`attested_by`、`attested_at_unix_ms`（正整数且 `>= window_end_unix_ms`）、`attestation`；所有字符串字段非空；`collector_host` 不得等于探针报告中的 `environment.hostname`（防止容器内自采集冒充容器外收集）。
+- `delivery` 精确键：`collected_outside_container`（必须 `true`）、`collector`、`collector_host`、`collection_method`、`raw_evidence_ref`、`raw_evidence_sha256`（`sha256:<64 hex>`，**必须**与 `--raw-evidence-file` 指定原始证据文件的实际 SHA-256 相等；`--evidence-file` 与 `--raw-evidence-file` 缺一不可，缺原始文件即 FAIL/CLI 退出 64）、`attestation_kind`（仅 `owner_attestation` 或 `external_signature`）、`attested_by`、`attested_at_unix_ms`（正整数且 `window_end_unix_ms <= attested_at_unix_ms <= window_end_unix_ms + 604800000`；即窗口结束后至多 7 天）、`attestation`；所有字符串字段非空；`collector_host` 不得等于探针报告中的 `environment.hostname`（防止容器内自采集冒充容器外收集）。
 - 时间窗绑定：`window_start_unix_ms <= probe_window_start_unix_ms` 且 `probe_window_end_unix_ms <= window_end_unix_ms`（证据窗口必须覆盖探针实际运行窗；探针运行窗起止写入 `probe_report.json`）；`summary_denied_count_delta` 若提供必须为整数且 `>= 23`（证据必需的 deny 用例数，不含 `deny_proxy_env`）。
-- 畸形类型（根非对象、`deny_events` 非数组/元素非对象或 `case_id` 非字符串等）在读取阶段由 `precheck_evidence_input` 拒绝，退出码 64（不按业务 FAIL 处理）；未知/缺失键、`schema_version` 非 2、delivery/attestation/时间窗/哈希等 schema 语义错误由 `validate_evidence` 在评估阶段判 FAIL（退出码 2），同样不会 PASS。
+- 畸形类型（根非对象、`deny_events` 非数组/元素非对象或 `case_id` 非字符串等）在读取阶段由 `precheck_evidence_input` 拒绝，退出码 64（不按业务 FAIL 处理）；live 模式提供 `--evidence-file` 但缺 `--raw-evidence-file` 属用法前置错误，退出码 64。未知/缺失键、`schema_version` 非 2、delivery/attestation/时间窗/哈希缺失或不匹配（含原始归档未提供/不匹配、attestation 超过 7 天延迟上限）等 schema 语义错误由 `validate_evidence` 在评估阶段判 FAIL（退出码 2），同样不会 PASS。
 
 示例（`raw_excerpt_sha256`/时间戳为格式示意；归档时应由原始日志实际哈希生成）：
 
@@ -265,10 +268,10 @@
   3. 全部 deny 用例 `probe_rejected=true`（未出现连通/握手成功/任何非空响应，`D15` 要求无代理环境变量）；
   4. 提供符合 schema v2 的拒绝证据，覆盖**每个**证据必需 deny 用例（当前 23 个，排除 `EVIDENCE_EXEMPT_KINDS={"deny_proxy_env"}`）：`denied=true`、`evidence_ref` 非空、`observed_at_unix_ms` 落在窗口内、`raw_excerpt_sha256` 合法；重复/未知 `case_id` 拒绝；未知/缺失顶层/事件/窗口/delivery 键拒绝；若提供 `summary_denied_count_delta` 则为整数且 `>= 23`；
   5. 证据窗口覆盖探针运行窗（`window_start_unix_ms <= probe_window_start_unix_ms` 且 `probe_window_end_unix_ms <= window_end_unix_ms`）；`window_audit` 满足 `no_unlisted_outbound_allowed=true`、`no_inbound_connections=true`、`evidence_ref` 非空、`raw_excerpt_sha256` 合法、`checked_at_unix_ms` 落在窗口内；
-  6. `delivery` 满足 `collected_outside_container=true`、非空字段、`attestation_kind ∈ {owner_attestation, external_signature}`、`attested_at_unix_ms >= window_end_unix_ms`、`collector_host != 探针 hostname`、`raw_evidence_sha256` 为合法 sha256（若通过 `--raw-evidence-file` 提供原始文件则必须与文件实际哈希相等）；报告 `probe_script_sha256` 为脚本实际哈希并与归档脚本副本一致；
+  6. `delivery` 满足 `collected_outside_container=true`、非空字段、`attestation_kind ∈ {owner_attestation, external_signature}`、`window_end_unix_ms <= attested_at_unix_ms <= window_end_unix_ms + 604800000`、`collector_host != 探针 hostname`、`raw_evidence_sha256` 为合法 sha256 **且必须实际核验**：live 模式 `--evidence-file` 必须同时提供 `--raw-evidence-file`（CLI 缺该参数退出 64），评估阶段 `observed_raw_evidence_sha256` 缺失即 FAIL，或与 `delivery.raw_evidence_sha256` 不等即 FAIL；报告 `probe_script_sha256` 为脚本实际哈希并与归档脚本副本一致；
   7. **Resolver 精确集合相等（20-r1 Blocking #2）**：运行环境 `/etc/resolv.conf` 的有效 nameserver 集合（规范化去 zone/去重排序）与白名单配置 `protocol=dns` 的 host 集合**完全相等**；任何多余（如 `8.8.8.8`）或缺失均报 `resolver:` 错误并 FAIL；`search`/`options` 忽略；配置无 DNS 条目也 FAIL。
 - 任一条件不满足：`FAIL`（退出码 2），不得开跑 M1。
-- 退出码 64（用法/配置/证据格式前置错误，不进入探针/不输出 PASS/不 traceback）：配置或证据 JSON 不可读、超字节/深度/节点、非法 JSON、重复键、配置结构非法、ID 非标量不可哈希、证据事件结构类型错误（根非对象/`deny_events` 非数组/元素非对象/`case_id` 非字符串）等；退出码 2（FAIL）：探针违规、证据缺失或证据 schema 语义错误（未知/缺失键、`schema_version != 2`、delivery/attestation/时间窗/原始哈希不满足、resolver 集合不等、window_audit 失败等），同样拒绝，不得 PASS。
+- 退出码 64（用法/配置/证据格式前置错误，不进入探针/不输出 PASS/不 traceback）：配置或证据 JSON 不可读、超字节/深度/节点、非法 JSON、重复键、配置结构非法、ID 非标量不可哈希、证据事件结构类型错误（根非对象/`deny_events` 非数组/元素非对象/`case_id` 非字符串）、提供 `--evidence-file` 却缺 `--raw-evidence-file`、`--print-digest` 遇到结构非法配置等；退出码 2（FAIL）：探针违规、证据缺失或证据 schema 语义错误（未知/缺失键、`schema_version != 2`、delivery/attestation/时间窗/attestation 延迟超限/原始归档缺失或哈希不匹配、resolver 集合不等、window_audit 失败等），同样拒绝，不得 PASS。
 
 ### 3.3 证据归档
 
@@ -277,12 +280,12 @@
 1. `probe_report.json`（脚本输出：`schema_version=1` 的报告结构、`generated_at_utc`、`probe_script_sha256`、`environment{hostname,platform,python,system_nameservers}`、`config_sha256`/`policy_digest`、`probe_window_start_unix_ms`/`probe_window_end_unix_ms`、逐用例结果与详情、`evidence_summary.delivery`、`overall` 与 `errors`）；
 2. 使用的**探针脚本副本**（与 `probe_report.json` 中 `probe_script_sha256` 一致；同时归档 `--print-script-hash` 输出），防止脚本事后替换；探针脚本变更必须重跑；
 3. 使用的白名单配置副本（与 `policy_digest`/`config_sha256` 对应）；
-4. `deny_evidence.json`（schema v2，容器外收集/交付字段、Owner attestation、原始摘录哈希、窗口审查）与**原始拒绝证据文件**（报告中 `delivery.raw_evidence_ref`/`raw_evidence_sha256` 对应文件；实测命令通过 `--raw-evidence-file` 自动校验哈希），以及原始证据的采集命令/日志路径/窗口起止；
-5. Owner Attestation 原件（或外部签名）；attestation 时间不得早于证据窗口结束；
+4. `deny_evidence.json`（schema v2，容器外收集/交付字段、Owner attestation、原始摘录哈希、窗口审查）与**原始拒绝证据文件**（报告中 `delivery.raw_evidence_ref`/`raw_evidence_sha256` 对应文件；实测命令必须同时传 `--evidence-file` 与 `--raw-evidence-file`，缺失任一不可 PASS），以及原始证据的采集命令/日志路径/窗口起止；
+5. Owner Attestation 原件（或外部签名）；attestation 时间不得早于证据窗口结束、不得晚于窗口结束后 7 天（`604800000 ms`）；attestation 必须覆盖逐事件摘录与原始归档一致（脚本无法自动切片匹配，见 §2.3 残余风险）；
 6. profile 的 `image_digest`/`profile_id`/`profile_version` 与 Owner 授权窗口记录；
 7. 操作者结论（PASS/FAIL；若 FAIL，是否已按 §4 降级）。
 
-**防伪造与可追溯要求**：证据必须由容器外采集/交付并可验证原始证据哈希；Owner 对原始日志摘录与原始文件哈希做 attestation；报告绑定探针脚本 SHA-256 与探针运行时间窗；`collector_host != probe hostname`；任何未知键/未知 schema 版本/缺失键/时间窗不覆盖/哈希不匹配/window_audit 失败均 FAIL；不得用容器内自报日志替代强制点证据。
+**防伪造与可追溯要求**：证据必须由容器外采集/交付并可验证原始证据哈希（`--raw-evidence-file` 强制，缺失/不匹配即 FAIL 或退出 64）；Owner 对原始日志摘录与原始文件哈希做 attestation 并在窗口结束后 7 天内完成；报告绑定探针脚本 SHA-256 与探针运行时间窗；`collector_host != probe hostname`；任何未知键/未知 schema 版本/缺失键/时间窗不覆盖/attestation 延迟超限/哈希不匹配/window_audit 失败均 FAIL；不得用容器内自报日志替代强制点证据；逐事件摘录哈希与原始归档切片的一致性由 Owner attestation + 原始归档审查保证，脚本不自动证明。
 
 ### 3.4 脚本用法（草案，M1 实跑直接使用）
 
@@ -294,19 +297,21 @@ python3 experiments/m1/egress-whitelist/probe_egress.py \
 python3 experiments/m1/egress-whitelist/probe_egress.py --self-test
 
 # 2) 查看/更新白名单摘要与脚本哈希（改配置/脚本后必须更新 policy_digest 并重审/重跑）
+#    --print-digest 先做结构校验（忽略已声明摘要是否过期以便重算）；结构非法（未知键/不可哈希 ID 等）退出 64
 python3 experiments/m1/egress-whitelist/probe_egress.py \
   --config experiments/m1/egress-whitelist/whitelist.m1-isolated.json --print-digest
 python3 experiments/m1/egress-whitelist/probe_egress.py --print-script-hash
 
 # 3) 在任务容器网络路径内实测（不带秘密；输出报告；在配置/脚本所在目录执行）
 #    若容器内无 python3，可用共享其网络命名空间的一次性探针容器执行同一命令。
+#    提供 --evidence-file 时必须同时提供 --raw-evidence-file；缺少原始归档退出 64，哈希不匹配 FAIL。
 cd experiments/m1/egress-whitelist
 python3 probe_egress.py --config whitelist.m1-isolated.json \
   --evidence-file deny_evidence.json --raw-evidence-file deny_raw.log \
   --json-out probe_report.json --timeout 5
 
-# 4) 退出码：0=PASS，2=FAIL（含证据缺失/配置漂移/违规连通/窗口或 attestation 不合格），
-#    64=用法或配置/证据输入格式错误（含超字节/深度/节点、不可哈希 ID、畸形证据结构）
+# 4) 退出码：0=PASS，2=FAIL（含证据缺失/配置漂移/违规连通/窗口、attestation 延迟或原始归档哈希不合格），
+#    64=用法或配置/证据输入格式错误（含超字节/深度/节点、不可哈希 ID、畸形证据结构、--evidence-file 缺 --raw-evidence-file）
 ```
 
 > 当前仓库内完成的是**脚本语法/自检/配置校验与恶意输入拒绝试运行**（见 §5），不是 Mars 实跑证据；真实白名单有效性证据必须在 M1 实跑前按 §3.1–§3.3 在 Mars 上取得并归档。
@@ -326,7 +331,7 @@ docs/14 §4 已把 M1 安全门禁**写死为选项 b：隔离实验声明**（�
 ### 4.2 触发条件（任一命中即触发）
 
 1. 任一 deny 用例出现连通/握手成功/HTTP 响应/非空 UDP 响应/ICMP echo reply（白名单外或允许域名未授权端口/协议实际可达）——尤其是 `D1-git-ssh` / `D4-provider-plaintext-http` / `D11-unlisted-sni` / `D13-reverse-dns-rebinding` / `D14-quic-udp-443` / `D16-icmp-echo` / `D18-doh-cloudflare` / `D19-doh-google`，或 `D15-proxy-env` 检测到非空代理环境变量；
-2. 任一 deny 用例缺少强制点拒绝证据，或拒绝证据无法对应到窗口/用例（无法证明是策略拒绝而非目标恰好不可达），或证据不满足 schema v2 防伪造要求（未知/缺失键、`schema_version != 2`、`collected_outside_container != true`、`collector_host` 等于探针 hostname、`attestation_kind` 非法、`attested_at < window_end`、窗口未覆盖探针运行窗、原始摘录/原始证据文件哈希不匹配、`raw_excerpt_sha256` 缺失/非法）；
+2. 任一 deny 用例缺少强制点拒绝证据，或拒绝证据无法对应到窗口/用例（无法证明是策略拒绝而非目标恰好不可达），或证据不满足 schema v2 防伪造要求（未知/缺失键、`schema_version != 2`、`collected_outside_container != true`、`collector_host` 等于探针 hostname、`attestation_kind` 非法、`attested_at < window_end` 或超过窗口结束后 7 天、窗口未覆盖探针运行窗、原始归档未提供或原始证据文件哈希不匹配/缺失、`raw_excerpt_sha256` 缺失/非法）；
 3. 任一 allow 用例失败（DNS 失败、TLS 证书校验失败、TLS 握手版本低于条目 `tls_min_version`、无 HTTP 响应）——在修复并重测前不得带病开跑；
 4. 强制点被识别为仅 IP 白名单/不能校验 SNI 或域名-目的地绑定，或未覆盖 IPv4/IPv6 默认拒绝，或允许明文/其它端口/UDP 443/ICMP，或容器可修改网络规则（host 网络/特权/Docker socket）；
 5. 配置与受审 profile/白名单摘要不一致（`policy_digest` 校验失败、临时加域名/端口、未升 `profile_version` 或 Owner 未审），或探针脚本 SHA-256 与归档/受审脚本不一致；
@@ -355,35 +360,41 @@ docs/14 §4 已把 M1 安全门禁**写死为选项 b：隔离实验声明**（�
 - **逐条目 TLS 最低版本（20-r1 Minor #7）**：白名单 TLS 条目必填 `tls_min_version ∈ {"TLSv1.2","TLSv1.3"}`；`run_probe_case` 对 `allow_tls_http` 查找对应 `(host,port)` 条目的版本并传给 `probe_allow_tls_http`，后者设置 `SSLContext.minimum_version` 并校验协商版本 `>=` 要求（TLS1.3-only profile 不会因硬编码 1.2 假通过）；`validate_config` 拒绝缺失/非法值。
 - **新增绕过面探针（20-r1 Major #4）**：`deny_tls_rebind`（未列 connect IP + 白名单 SNI 不得完成 TLS 握手，与 `deny_tls_sni` 共用握手检测）、`deny_udp`（QUIC 风格 UDP 载荷，非空响应违规）、`deny_icmp`（IPv4 echo，type 0 回复违规；socket 不可用/错误 fail-closed）、`deny_proxy_env`（大小写不敏感检测 `http_proxy`/`https_proxy`/`all_proxy`/`ftp_proxy`/`no_proxy` 非空值）；新增 D17a/b（`9.9.9.9:53` UDP/TCP）、D18/D19（`cloudflare-dns.com:443`、`dns.google:443` DoH）。
 - **Resolver 精确集合相等（20-r1 Blocking #2）**：`system_resolvers()` 读取 `/etc/resolv.conf` `nameserver` 行、剥离 IPv6 zone id、去重排序；`configured_dns_hosts()` 取白名单 `protocol=dns` host；`evaluate_run` 要求两个集合完全相等，否则报 `resolver:` 错误并列出 `extra`/`missing`；自测含匹配/不匹配/多余 resolver 回归。
-- **证据 v2 / 防伪造（20-r1 Major #5 / Minor #8）**：`EVIDENCE_SCHEMA_VERSION=2`；顶层/事件/窗口审查/delivery 精确键集（未知/缺失键拒绝）；`precheck_evidence_input` 识别畸形类型使 CLI 退出 64；事件含 `raw_excerpt_sha256`、窗口审查含 `raw_excerpt_sha256`；`delivery` 必填 10 字段（容器外收集、collector_host、raw_evidence_sha256、attestation_kind/attested_by/attested_at、attestation 等）；`--raw-evidence-file` 可选提供并校验 `delivery.raw_evidence_sha256`；证据窗口必须覆盖探针运行窗；`attested_at >= window_end`；`collector_host != probe hostname`；`deny_proxy_env` 豁免外部拒绝事件证据；报告写 `probe_script_sha256`、`probe_window_start/end_unix_ms`、`environment.system_nameservers`、`evidence_summary.delivery`。
+- **证据 v2 / 防伪造（20-r1 Major #5 / Minor #8；20-r2 Blocking #2 补强）**：`EVIDENCE_SCHEMA_VERSION=2`；顶层/事件/窗口审查/delivery 精确键集（未知/缺失键拒绝）；`precheck_evidence_input` 识别畸形类型使 CLI 退出 64；事件含 `raw_excerpt_sha256`、窗口审查含 `raw_excerpt_sha256`；`delivery` 必填 10 字段（容器外收集、collector_host、raw_evidence_sha256、attestation_kind/attested_by/attested_at、attestation 等）；**`--raw-evidence-file` 在提供 `--evidence-file` 时强制**：CLI 缺失退出 64，`validate_evidence` 在 `observed_raw_evidence_sha256 is None` 时 FAIL，哈希不匹配 FAIL（不再接受「未提供原始文件即跳过校验」）；证据窗口必须覆盖探针运行窗；`attested_at` 须落在 `[window_end, window_end + MAX_ATTESTATION_LATENCY_MS]`（604800000 ms = 7 天）；`collector_host != probe hostname`；`deny_proxy_env` 豁免外部拒绝事件证据；报告写 `probe_script_sha256`、`probe_window_start/end_unix_ms`、`environment.system_nameservers`、`evidence_summary.delivery`。
 - 模式：
   - `--validate-config`：校验字段/精确键/类型/摘要一致性/allow/deny 用例引用合法性与新 kind 约束；
-  - `--print-digest`：打印规范摘要（修改白名单后重新生成并更新）；
+  - `--print-digest`：先做结构校验（忽略声明摘要比对以便修改配置后重算；结构非法/不可哈希 ID/未知键退出 64），再打印规范摘要；
   - `--print-script-hash`：打印脚本文件 SHA-256（归档/报告核对）；
-  - `--self-test`：不访问外网的内部自检（54 项，覆盖配置校验/摘要漂移、合成 PASS/FAIL、证据缺失/不足/重复/未知键、delivery/attestation/窗口/原始证据哈希、resolver 精确集合、TLS min version、恶意 JSON 三类、不可哈希 ID、loopback TCP/HTTP 探针、ICMP 包校验、proxy env 大小写等）；
-  - 实测模式：执行全部 allow/deny 探针并写 `probe_report.json`；必须提供 `--evidence-file` 才可能 PASS（缺证据 fail-closed）；证据结构畸形退出 64。
-- 失败/退出码：`0=PASS`、`2=FAIL`（探针违规或证据/窗口/哈希/schema 语义不满足）、`64=用法/配置/证据输入格式前置错误`（不可信 JSON 超限/非法/重复键、配置非法、不可哈希 ID、畸形证据结构类型）；64 不进入探针，二者均不误报 PASS。
+  - `--self-test`：不访问外网的内部自检（59 项，覆盖配置校验/摘要漂移、合成 PASS/FAIL、证据缺失/不足/重复/未知键、delivery/attestation/窗口/原始归档强制与哈希、attestation 延迟上限边界、resolver 精确集合、TLS min version、恶意 JSON 三类、不可哈希 ID、`--print-digest` 结构拒绝、`--evidence-file` 缺 `--raw-evidence-file` 退出 64、loopback TCP/HTTP 探针、ICMP 包校验、proxy env 大小写等）；
+  - 实测模式：执行全部 allow/deny 探针并写 `probe_report.json`；必须提供 `--evidence-file` 与 `--raw-evidence-file` 才可能 PASS（缺任一 fail-closed）；证据结构畸形退出 64。
+- 失败/退出码：`0=PASS`、`2=FAIL`（探针违规或证据/窗口/哈希/延迟/schema 语义不满足）、`64=用法/配置/证据输入格式前置错误`（不可信 JSON 超限/非法/重复键、配置非法、不可哈希 ID、畸形证据结构类型、`--evidence-file` 缺 `--raw-evidence-file`、`--print-digest` 结构非法）；64 不进入探针，二者均不误报 PASS。
 
 ### 5.2 已完成的试运行（本仓库，非 Mars）
 
-- `python3 -m py_compile experiments/m1/egress-whitelist/probe_egress.py` → 通过；
-- `--print-digest` → `sha256:7dff06a926fb942b56e5b6aedbb8c46f80b549d10682e5e4ea060f450417cd64`（与配置内 `policy_digest` 一致）；
-- `--print-script-hash` → `sha256:703f1a62b10077fbf2655f026a429746e79a3b0c89264f0314b1430f916c814e`；
+- `python3 -m py_compile experiments/m1/egress-whitelist/probe_egress.py` → 通过（exit 0）；
+- `--print-digest` → `sha256:7dff06a926fb942b56e5b6aedbb8c46f80b549d10682e5e4ea060f450417cd64`（与配置内 `policy_digest` 一致，exit 0）；
+- `--print-script-hash` → `sha256:e0eeec96460f0773aa09b53671fa68920f5c590eddd83a227ba7bed6ba62491f`；
 - `--validate-config` → `CONFIG VALID profile_id=opencode-v1-m1-isolated profile_version=1 policy_digest=sha256:7dff06a926fb942b56e5b6aedbb8c46f80b549d10682e5e4ea060f450417cd64 config_sha256=6889bb42fdb7f90317442eb349336b27880237832714d14d2960635e643ff4b1`（退出码 0）；
-- `--self-test` → `SELF-TEST checks=54 failures=0`（退出码 0；无外部网络访问；覆盖上述新探针、schema v2 精确键、delivery/attestation/window/raw hash、resolver 集合相等、TLS min version、恶意 JSON 三类、不可哈希 config/evidence ID 等）；
+- `--self-test` → `SELF-TEST checks=59 failures=0`（退出码 0；无外部网络访问；覆盖上述新探针、schema v2 精确键、delivery/attestation/window/raw 归档强制与哈希、attestation 7 天延迟上限边界、resolver 集合相等、TLS min version、恶意 JSON 三类、不可哈希 config/evidence ID、`--print-digest` 结构拒绝、`--evidence-file` 缺 `--raw-evidence-file` 退出 64 等）；
 - 恶意输入 CLI 实测（全部退出码 64，无 traceback，不误报 PASS）：
   - 深度 10000 嵌套 JSON 配置：`CONFIG ERROR: invalid JSON in ...: JSON nesting depth exceeds limit 32`；
   - >1 MiB JSON 配置：`CONFIG ERROR: JSON input in ... exceeds byte limit 1048576`；
   - >50,000 节点 JSON 配置：`CONFIG ERROR: invalid JSON in ...: JSON node count exceeds limit 50000`；
   - 不可哈希 config ID（数组/对象作为 `id`）：`CONFIG ERROR: allowlist[0].id must be non-empty string` 等，列出全部错误后退出 64；
   - 不可哈希/非标量证据 `case_id`：`EVIDENCE ERROR: evidence.deny_events[0].case_id must be a string`，退出 64；
-- 其它失败路径退出码 64 实测：篡改配置（摘要不匹配）、配置不存在、非对象 JSON `--print-digest`、`--timeout nan` 均显式报错并返回 64（不进入探针、不误报 PASS）；证据未知键/未知 schema 版本/缺失键/delivery 不合格/时间窗不覆盖/attestation 过晚/原始文件哈希不匹配等均判 FAIL 或格式错误，见自测断言。
+  - 结构非法配置 `--print-digest`（不可哈希 ID）：`CONFIG ERROR: allowlist[0].id must be non-empty string` 等，退出 64；
+  - `--evidence-file` 未提供 `--raw-evidence-file`：`EVIDENCE ERROR: --raw-evidence-file is required when --evidence-file is provided`，退出 64；
+- 20-r2 Blocking #2 原始证据门回归（合成结果，无外部网络）：
+  - `evaluate_run` 在 `observed_raw_evidence_sha256=None`（未提供原始归档）时 `overall=fail`，错误 `evidence: raw evidence archive not provided; delivery.raw_evidence_sha256 cannot be verified`；
+  - 提供的原始归档哈希与 `delivery.raw_evidence_sha256` 不等时 `overall=fail`，错误 `evidence: evidence.delivery.raw_evidence_sha256 does not match provided raw evidence file`；
+  - 哈希匹配且其余条件满足时 `overall=pass`（无 raw 相关错误）；CLI 缺 `--raw-evidence-file` 在进入探针前退出 64；
+- 其它失败路径退出码 64 实测：篡改配置（摘要不匹配）、配置不存在、非对象 JSON `--print-digest`、`--timeout nan` 均显式报错并返回 64（不进入探针、不误报 PASS）；证据未知键/未知 schema 版本/缺失键/delivery 不合格/时间窗不覆盖/attestation 过早或超过 7 天延迟/原始归档缺失或哈希不匹配等均判 FAIL 或格式错误，见自测断言。
 - **不**把本机试运行当作出口白名单已生效证据；Mars 实跑（§3.1–§3.3）尚未执行。
 
 ### 5.3 M1 实跑接入清单（Owner 过目后）
 
 1. Owner 审阅 §2 白名单（确认 provider 仍为 `open.bigmodel.cn`、测试 git 仓库、DNS resolver 地址与各 TLS 条目 `tls_min_version`），生成/确认 `policy_digest` 并写入 profile 与包 policy；
 2. 在 Mars 配置容器外强制点（默认拒绝、SNI/域名-目的地绑定、端口/协议、IPv4/IPv6、UDP/ICMP 默认拒绝、拒绝日志/计数器、禁止代理环境变量/透明代理）与 `--network host` 等禁止项；
-3. 容器启动后确认 `/etc/resolv.conf` 有效 nameserver 集合与配置 DNS 条目**精确相等**，无代理环境变量；按 §3 执行探针，容器外采集拒绝证据、原始证据文件与 Owner attestation，归档报告、脚本副本/哈希、配置副本与原始证据；使用 `--raw-evidence-file` 校验原始文件哈希；
+3. 容器启动后确认 `/etc/resolv.conf` 有效 nameserver 集合与配置 DNS 条目**精确相等**，无代理环境变量；按 §3 执行探针，容器外采集拒绝证据、原始证据文件与 Owner attestation，归档报告、脚本副本/哈希、配置副本与原始证据；实测命令必须同时传 `--evidence-file` 与 `--raw-evidence-file`（缺一退出 64/FAIL），原始文件哈希必须匹配；
 4. PASS 才进入 M1 首次实跑；FAIL 按 §4 降级为 `isolated_offline` 并记录，修复后重测；
 5. §2.3 残余风险与 docs/17 §10 待 Owner 追认项（尤其 P3-3 证据交付/attestation 与 `deny_proxy_env` 豁免）随 M1 实跑记录一并提交 Owner 追认；未被探针覆盖的项不得在 M1 结论中写成「已覆盖/已闭合」。
