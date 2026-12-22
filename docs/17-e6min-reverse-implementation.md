@@ -147,7 +147,7 @@ docker run --rm -v "$PWD":/work:ro -w /work \
 | 执行权回迁：远端 fence 释放 → 本地恢复 → 旧远端重放拒绝 | §3 + 2 项 handback 单元测试；e2e 旧 epoch ack/event/cancel/dispatch/claim 409、正反向凭据重放 409、本地 `admit_remote_write`/`admit_remote_credential` 拒绝 + M3 变异红 | 通过 |
 | 正向+回迁完整闭环测试扩展（基于 `container_e2e` 先例） | `e2e.rs` 单测扩展（正向执行→反向包→Controller 反向迁移→本地恢复/冲突/ownership→旧 epoch/凭据拒绝→daemon 重启） | 通过（容器） |
 | `cargo test --workspace` 全绿（只增不减） | 容器 **135 passed / 0 failed / 1 ignored**（基线 128/0/1）；宿主命中既有 macOS `O_NONBLOCK` 缺陷（§6.2） | 容器通过；宿主如实记录既有限制 |
-| `git status` 干净、不 push | 本地提交后 `git status` 干净；未 push；无 `.qoder/` 等本地配置入库 | 待提交后复核（见交付报告） |
+| `git status` 干净、不 push | 本地提交完成，提交后 `git status` 干净；未执行 push；无 `.qoder/` 等本地配置入库 | 通过 |
 
 ## 8. 未验证/诚实边界
 
