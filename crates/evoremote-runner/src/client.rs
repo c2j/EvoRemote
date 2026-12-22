@@ -53,7 +53,11 @@ impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.status {
             Some(status) => write!(f, "controller {} ({}): {}", status, self.code, self.message),
-            None => write!(f, "controller transport error ({}): {}", self.code, self.message),
+            None => write!(
+                f,
+                "controller transport error ({}): {}",
+                self.code, self.message
+            ),
         }
     }
 }
@@ -61,6 +65,7 @@ impl std::fmt::Display for ClientError {
 impl std::error::Error for ClientError {}
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Registration {
     pub tenant_id: evoremote_protocol::TenantId,
     pub runner_id: RunnerId,
@@ -69,6 +74,7 @@ pub struct Registration {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HeartbeatView {
     pub runner_id: RunnerId,
     pub frozen: bool,
@@ -77,6 +83,7 @@ pub struct HeartbeatView {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StartClaimView {
     pub intent_id: IntentId,
     pub migration_id: MigrationId,
@@ -88,6 +95,7 @@ pub struct StartClaimView {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AckStartView {
     pub intent_id: IntentId,
     pub start_state: String,
@@ -96,6 +104,7 @@ pub struct AckStartView {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DispatchView {
     pub operation_id: OperationId,
     pub accepted: bool,
@@ -104,6 +113,7 @@ pub struct DispatchView {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EventAck {
     pub sequence: u64,
     pub stream_epoch: u64,
@@ -111,6 +121,7 @@ pub struct EventAck {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReconcileView {
     pub reconciled: bool,
     pub frozen: bool,
@@ -130,15 +141,43 @@ pub struct ControllerClient {
     runner_id: RunnerId,
     token: String,
     timeout_ms: u64,
+    allow_non_loopback: bool,
+}
+
+fn ensure_loopback(addr: SocketAddr, allow_non_loopback: bool) -> Result<(), ClientError> {
+    if addr.ip().is_loopback() || allow_non_loopback {
+        return Ok(());
+    }
+    Err(ClientError {
+        status: None,
+        code: "non_loopback_controller_denied".to_string(),
+        message: format!(
+            "controller address {addr} is not loopback; v1 requires loopback or explicit opt-in"
+        ),
+        details: Value::Null,
+        transport: false,
+        authoritative_state_required: false,
+    })
 }
 
 impl ControllerClient {
     pub fn new(addr: SocketAddr, runner_id: RunnerId, token: String, timeout_ms: u64) -> Self {
+        Self::new_with_loopback_opt_in(addr, runner_id, token, timeout_ms, false)
+    }
+
+    pub fn new_with_loopback_opt_in(
+        addr: SocketAddr,
+        runner_id: RunnerId,
+        token: String,
+        timeout_ms: u64,
+        allow_non_loopback: bool,
+    ) -> Self {
         Self {
             addr,
             runner_id,
             token,
             timeout_ms,
+            allow_non_loopback,
         }
     }
 
@@ -156,6 +195,17 @@ impl ControllerClient {
         runner_id: &RunnerId,
         timeout_ms: u64,
     ) -> Result<Registration, ClientError> {
+        Self::register_with_loopback_opt_in(addr, pairing_token, runner_id, timeout_ms, false)
+    }
+
+    pub fn register_with_loopback_opt_in(
+        addr: SocketAddr,
+        pairing_token: &str,
+        runner_id: &RunnerId,
+        timeout_ms: u64,
+        allow_non_loopback: bool,
+    ) -> Result<Registration, ClientError> {
+        ensure_loopback(addr, allow_non_loopback)?;
         let body = RegisterRunnerBody {
             runner_id: runner_id.clone(),
         };
@@ -183,11 +233,8 @@ impl ControllerClient {
         format!("/internal/runners/{}/{}", self.runner_id, suffix)
     }
 
-    fn post_internal(
-        &self,
-        suffix: &str,
-        body: &impl Serialize,
-    ) -> Result<Value, ClientError> {
+    fn post_internal(&self, suffix: &str, body: &impl Serialize) -> Result<Value, ClientError> {
+        ensure_loopback(self.addr, self.allow_non_loopback)?;
         let bytes = serde_json::to_vec(body).map_err(protocol_client_error)?;
         let path = self.runner_path(suffix);
         let reply = http_request_raw(
@@ -247,15 +294,9 @@ impl ControllerClient {
     }
 
     pub fn freeze_report(&self) -> Result<Value, ClientError> {
+        ensure_loopback(self.addr, self.allow_non_loopback)?;
         let path = self.runner_path("freeze-report");
-        let reply = http_request_raw(
-            self.addr,
-            "GET",
-            &path,
-            &self.token,
-            None,
-            self.timeout_ms,
-        )?;
+        let reply = http_request_raw(self.addr, "GET", &path, &self.token, None, self.timeout_ms)?;
         parse_reply(reply)
     }
 
@@ -380,10 +421,14 @@ fn http_request_raw(
         .and_then(|_| stream.flush())
         .map_err(|e| transport_error(format!("write {addr}{path} failed: {e}")))?;
     let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|e| transport_error(format!("read {addr}{path} failed: {e}")))?;
-    if raw.len() > 16 * 1024 * 1024 {
+    let max_response = 16 * 1024 * 1024;
+    {
+        let mut limited = (&mut stream).take((max_response + 1) as u64);
+        limited
+            .read_to_end(&mut raw)
+            .map_err(|e| transport_error(format!("read {addr}{path} failed: {e}")))?;
+    }
+    if raw.len() > max_response {
         return Err(ClientError {
             status: None,
             code: "response_too_large".to_string(),
@@ -396,7 +441,9 @@ fn http_request_raw(
     let header_end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| transport_error("malformed http response: no header terminator".to_string()))?;
+        .ok_or_else(|| {
+            transport_error("malformed http response: no header terminator".to_string())
+        })?;
     let header_text = String::from_utf8_lossy(&raw[..header_end]);
     let mut lines = header_text.split("\r\n");
     let status_line = lines.next().unwrap_or_default();

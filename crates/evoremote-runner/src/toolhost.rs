@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use evoremote_protocol::OperationId;
 use evoremote_protocol::e2::RunnerEventBody;
@@ -9,10 +9,66 @@ use serde_json::{Value, json};
 
 use crate::client::ControllerClient;
 use crate::effects::{ApplyError, EffectGate};
+use crate::error::RunnerError;
 use crate::fsutil::{resolve_workspace_path, sha256_prefixed};
 use crate::runtime::RuntimeState;
-use crate::state::{AttemptContext, RunnerStore};
+use crate::state::{AttemptContext, EffectState, RunnerStore};
 use crate::terminal::{TerminalExit, TerminalHandle, TerminalManager, TerminalSpec};
+
+pub const MAX_FS_READ_BYTES: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct HostLifecycle {
+    boundary: bool,
+    active: usize,
+}
+
+type LifecycleHandle = Arc<(Mutex<HostLifecycle>, Condvar)>;
+
+struct ActiveRequestGuard {
+    lifecycle: LifecycleHandle,
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        let (lock, condvar) = &*self.lifecycle;
+        let mut guard = lock.lock().expect("lifecycle mutex");
+        guard.active = guard.active.saturating_sub(1);
+        if guard.active == 0 {
+            condvar.notify_all();
+        }
+    }
+}
+
+fn with_lifecycle_gate<T>(lifecycle: &LifecycleHandle, f: impl FnOnce() -> T) -> Option<T> {
+    let (lock, _) = &**lifecycle;
+    let guard = lock.lock().expect("lifecycle mutex");
+    if guard.boundary { None } else { Some(f()) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcpPermissionOptionKind {
+    AllowOnce,
+    AllowAlways,
+    RejectOnce,
+    RejectAlways,
+}
+
+impl AcpPermissionOptionKind {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "allow_once" => Some(Self::AllowOnce),
+            "allow_always" => Some(Self::AllowAlways),
+            "reject_once" => Some(Self::RejectOnce),
+            "reject_always" => Some(Self::RejectAlways),
+            _ => None,
+        }
+    }
+
+    pub fn is_allow(self) -> bool {
+        matches!(self, Self::AllowOnce | Self::AllowAlways)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PermissionMode {
@@ -53,6 +109,7 @@ pub struct ToolHost {
     pub terminals: Arc<TerminalManager>,
     pub permission_mode: PermissionMode,
     terminal_effects: Arc<Mutex<BTreeMap<String, OperationId>>>,
+    lifecycle: LifecycleHandle,
 }
 
 impl ToolHost {
@@ -74,15 +131,76 @@ impl ToolHost {
             terminals,
             permission_mode,
             terminal_effects: Arc::new(Mutex::new(BTreeMap::new())),
+            lifecycle: Arc::new((Mutex::new(HostLifecycle::default()), Condvar::new())),
         }
     }
 
+    pub fn mark_stop_boundary(&self) {
+        let (lock, _) = &*self.lifecycle;
+        lock.lock().expect("lifecycle mutex").boundary = true;
+    }
+
+    pub fn is_stop_boundary(&self) -> bool {
+        let (lock, _) = &*self.lifecycle;
+        lock.lock().expect("lifecycle mutex").boundary
+    }
+
+    pub fn active_requests(&self) -> usize {
+        let (lock, _) = &*self.lifecycle;
+        lock.lock().expect("lifecycle mutex").active
+    }
+
+    pub fn wait_requests_quiescent(&self, timeout: Duration) -> bool {
+        let (lock, condvar) = &*self.lifecycle;
+        let deadline = Instant::now() + timeout;
+        let mut guard = lock.lock().expect("lifecycle mutex");
+        while guard.active > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, wait) = condvar
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .expect("lifecycle condvar");
+            guard = next;
+            if wait.timed_out() && guard.active > 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn begin_request(&self) -> Option<ActiveRequestGuard> {
+        let (lock, _) = &*self.lifecycle;
+        let mut guard = lock.lock().expect("lifecycle mutex");
+        if guard.boundary {
+            return None;
+        }
+        guard.active += 1;
+        Some(ActiveRequestGuard {
+            lifecycle: Arc::clone(&self.lifecycle),
+        })
+    }
+
     pub fn emit_event(&self, event_type: &str, payload: Value) {
-        let _ = self.store.record_event(
+        match self.store.record_event(
             Some(self.ctx.attempt_id.clone()),
             event_type,
             payload.clone(),
-        );
+        ) {
+            Ok(_) => {}
+            Err(RunnerError::Protocol(reason)) => {
+                let detail = format!("{event_type}: {reason}");
+                let _ = self.store.record_audit(
+                    Some(self.ctx.attempt_id.clone()),
+                    "event",
+                    "rejected:event_payload_limit",
+                    detail,
+                );
+                return;
+            }
+            Err(_) => {}
+        }
         let body = RunnerEventBody {
             task_id: self.ctx.task_id.clone(),
             execution_id: self.ctx.execution_id.clone(),
@@ -94,11 +212,10 @@ impl ToolHost {
         let _ = self.client.report_event(&body);
     }
 
-    pub fn handle_request(
-        &self,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, RpcError> {
+    pub fn handle_request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let _active = self
+            .begin_request()
+            .ok_or_else(|| RpcError::new(-32000, "runner_stop_boundary"))?;
         match method {
             "fs/read_text_file" => self.handle_fs_read(&params),
             "fs/write_text_file" => self.handle_fs_write(&params),
@@ -133,6 +250,17 @@ impl ToolHost {
         if !target.starts_with(&root) {
             return Err(RpcError::new(-32000, "path_escape_denied"));
         }
+        let metadata = std::fs::metadata(&target)
+            .map_err(|e| RpcError::new(-32000, format!("fs_read_failed: {e}")))?;
+        if metadata.len() > MAX_FS_READ_BYTES as u64 {
+            return Err(RpcError::new(
+                -32000,
+                format!(
+                    "fs_read_limit_exceeded: {} bytes (limit {MAX_FS_READ_BYTES})",
+                    metadata.len()
+                ),
+            ));
+        }
         let content = std::fs::read_to_string(&target)
             .map_err(|e| RpcError::new(-32000, format!("fs_read_failed: {e}")))?;
         let line = params
@@ -140,7 +268,10 @@ impl ToolHost {
             .and_then(Value::as_u64)
             .unwrap_or(1)
             .max(1) as usize;
-        let limit = params.get("limit").and_then(Value::as_u64).map(|v| v as usize);
+        let limit = params
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize);
         let sliced = if params.get("line").is_some() || params.get("limit").is_some() {
             let lines: Vec<&str> = content.split_inclusive('\n').collect();
             let start = line.saturating_sub(1).min(lines.len());
@@ -218,11 +349,11 @@ impl ToolHost {
                 } else {
                     let relative = self.resolve_for_agent(raw)?;
                     let candidate = self.workspace.join(&relative);
-                    let root = std::fs::canonicalize(&self.workspace)
-                        .map_err(|e| RpcError::new(-32000, format!("workspace_unavailable: {e}")))?;
-                    let canonical = std::fs::canonicalize(&candidate).map_err(|e| {
-                        RpcError::new(-32000, format!("terminal_cwd_invalid: {e}"))
+                    let root = std::fs::canonicalize(&self.workspace).map_err(|e| {
+                        RpcError::new(-32000, format!("workspace_unavailable: {e}"))
                     })?;
+                    let canonical = std::fs::canonicalize(&candidate)
+                        .map_err(|e| RpcError::new(-32000, format!("terminal_cwd_invalid: {e}")))?;
                     if !canonical.starts_with(&root) {
                         return Err(RpcError::new(-32000, "terminal_cwd_escape_denied"));
                     }
@@ -247,7 +378,9 @@ impl ToolHost {
                             }
                             env.push((name.to_string(), val.to_string()));
                         } else {
-                            return Err(RpcError::invalid_params("terminal env entries require name and value"));
+                            return Err(RpcError::invalid_params(
+                                "terminal env entries require name and value",
+                            ));
                         }
                     }
                 }
@@ -258,7 +391,11 @@ impl ToolHost {
                         }
                     }
                 }
-                _ => return Err(RpcError::invalid_params("terminal env must be array or object")),
+                _ => {
+                    return Err(RpcError::invalid_params(
+                        "terminal env must be array or object",
+                    ));
+                }
             }
         }
         let output_byte_limit = params
@@ -276,41 +413,48 @@ impl ToolHost {
         let mapping = Arc::clone(&self.terminal_effects);
         let terminals = Arc::clone(&self.terminals);
         let store = Arc::clone(&self.store);
+        let lifecycle = Arc::clone(&self.lifecycle);
         let ctx = self.ctx.clone();
-        let result = self.effects.terminal_execute(
-            &self.ctx,
-            &description,
-            move |record| {
-                let handle: TerminalHandle = terminals
-                    .spawn(spec)
-                    .map_err(|e| ApplyError::NotApplied(e.to_string()))?;
-                if let Err(err) = store.set_effect_process(
-                    &record.operation_id,
-                    handle.pid,
-                    handle.pgid,
-                    Some(handle.terminal_id.clone()),
-                ) {
-                    let _ = terminals.kill(&handle.terminal_id);
-                    return Err(ApplyError::MaybeApplied(format!(
-                        "terminal spawned but process binding failed to persist: {err}"
-                    )));
+        let result = self
+            .effects
+            .terminal_execute(&self.ctx, &description, move |record| {
+                let gated = with_lifecycle_gate(&lifecycle, || {
+                    let handle: TerminalHandle = terminals
+                        .spawn(spec)
+                        .map_err(|e| ApplyError::NotApplied(e.to_string()))?;
+                    mapping
+                        .lock()
+                        .expect("terminal mapping mutex")
+                        .insert(handle.terminal_id.clone(), record.operation_id.clone());
+                    if let Err(err) = store.set_effect_process(
+                        &record.operation_id,
+                        handle.pid,
+                        handle.pgid,
+                        Some(handle.terminal_id.clone()),
+                    ) {
+                        let _ = terminals.kill(&handle.terminal_id);
+                        return Err(ApplyError::MaybeApplied(format!(
+                            "terminal spawned but process binding failed to persist: {err}"
+                        )));
+                    }
+                    let _ = ctx;
+                    Ok((
+                        handle.clone(),
+                        json!({
+                            "terminal_id": handle.terminal_id,
+                            "pid": handle.pid,
+                            "pgid": handle.pgid,
+                            "spawned": true,
+                        }),
+                    ))
+                });
+                match gated {
+                    Some(result) => result,
+                    None => Err(ApplyError::NotApplied(
+                        "runner stop boundary rejected terminal spawn".to_string(),
+                    )),
                 }
-                mapping
-                    .lock()
-                    .expect("terminal mapping mutex")
-                    .insert(handle.terminal_id.clone(), record.operation_id.clone());
-                let _ = ctx;
-                Ok((
-                    handle.clone(),
-                    json!({
-                        "terminal_id": handle.terminal_id,
-                        "pid": handle.pid,
-                        "pgid": handle.pgid,
-                        "spawned": true,
-                    }),
-                ))
-            },
-        );
+            });
         match result {
             Ok((handle, record)) => {
                 self.emit_event(
@@ -332,7 +476,42 @@ impl ToolHost {
         }
     }
 
-    pub fn terminate_all_terminals(&self) -> Vec<crate::terminal::StopEvidence> {
+    fn record_terminal_effect_unknown(
+        &self,
+        operation_id: &OperationId,
+        reason: &str,
+        evidence_value: Value,
+    ) {
+        match self
+            .store
+            .mark_effect_unknown(operation_id, reason, Some(evidence_value.clone()))
+        {
+            Ok(_) => {}
+            Err(RunnerError::Protocol(message)) if message.contains("not applying") => {
+                if let Err(err) = self
+                    .store
+                    .attach_unknown_stop_evidence(operation_id, evidence_value)
+                {
+                    let _ = self.store.record_audit(
+                        Some(self.ctx.attempt_id.clone()),
+                        "effect_review",
+                        "rejected:stop_evidence_attach_failed",
+                        format!("{operation_id}: {err}"),
+                    );
+                }
+            }
+            Err(err) => {
+                let _ = self.store.record_audit(
+                    Some(self.ctx.attempt_id.clone()),
+                    "effect_review",
+                    "rejected:terminal_unknown_mark_failed",
+                    format!("{operation_id}: {err}"),
+                );
+            }
+        }
+    }
+
+    pub fn terminate_all_terminals(&self, reason: &str) -> Vec<crate::terminal::StopEvidence> {
         let mut ids: Vec<String> = self
             .terminal_effects
             .lock()
@@ -347,33 +526,50 @@ impl ToolHost {
         }
         let mut evidences = Vec::new();
         for terminal_id in ids {
+            let mapped_operation = self
+                .terminal_effects
+                .lock()
+                .expect("terminal mapping mutex")
+                .remove(&terminal_id);
             let evidence = match self.terminals.kill(&terminal_id) {
                 Ok(evidence) => evidence,
-                Err(_) => continue,
+                Err(_) => {
+                    if let Some(operation_id) = mapped_operation {
+                        let mut mapping = self
+                            .terminal_effects
+                            .lock()
+                            .expect("terminal mapping mutex");
+                        mapping.entry(terminal_id).or_insert(operation_id);
+                    }
+                    continue;
+                }
             };
+            let operation_id = mapped_operation.or_else(|| {
+                self.store
+                    .effects()
+                    .into_iter()
+                    .find(|record| {
+                        record.terminal_id.as_deref() == Some(terminal_id.as_str())
+                            && matches!(
+                                record.state,
+                                EffectState::Applying | EffectState::UnknownRequiresReview
+                            )
+                    })
+                    .map(|record| record.operation_id)
+            });
             if let Ok(evidence_value) = serde_json::to_value(&evidence) {
                 self.emit_event(
                     "terminal_stop_evidence",
                     json!({
                         "terminal_id": terminal_id,
-                        "reason": "runner_terminate_all",
+                        "reason": reason,
                         "evidence": evidence_value,
+                        "operation_id": operation_id,
                     }),
                 );
-                let operation_id = self
-                    .terminal_effects
-                    .lock()
-                    .expect("terminal mapping mutex")
-                    .remove(&terminal_id);
                 if let Some(op) = operation_id.as_ref() {
-                    let outcome = json!({
-                        "terminal_id": terminal_id,
-                        "killed": true,
-                        "stop_evidence": evidence_value,
-                    });
-                    let _ = self
-                        .effects
-                        .complete_effect(op, outcome, Some(evidence_value));
+                    let detail = format!("terminated by runner ({reason})");
+                    self.record_terminal_effect_unknown(op, &detail, evidence_value);
                 }
             }
             evidences.push(evidence);
@@ -477,22 +673,11 @@ impl ToolHost {
             .expect("terminal mapping mutex")
             .remove(&terminal_id);
         if let Some(op) = operation_id.as_ref() {
-            let outcome = json!({
-                "terminal_id": terminal_id,
-                "killed": true,
-                "stop_evidence": evidence_value,
-            });
-            if let Err(err) = self
-                .effects
-                .complete_effect(op, outcome, Some(evidence_value))
-            {
-                let _ = self.store.record_audit(
-                    Some(self.ctx.attempt_id.clone()),
-                    "effect",
-                    "rejected:terminal_kill_completion_failed",
-                    format!("{op}: {err}"),
-                );
-            }
+            self.record_terminal_effect_unknown(
+                op,
+                "terminal killed by agent; outcome requires review",
+                evidence_value,
+            );
         }
         Ok(Value::Null)
     }
@@ -524,14 +709,11 @@ impl ToolHost {
                 .expect("terminal mapping mutex")
                 .remove(&terminal_id);
             if let Some(op) = operation_id.as_ref() {
-                let outcome = json!({
-                    "terminal_id": terminal_id,
-                    "killed": true,
-                    "stop_evidence": evidence_value,
-                });
-                let _ = self
-                    .effects
-                    .complete_effect(op, outcome, Some(evidence_value));
+                self.record_terminal_effect_unknown(
+                    op,
+                    "terminal killed by release; outcome requires review",
+                    evidence_value,
+                );
             }
         }
         Ok(Value::Null)
@@ -561,27 +743,53 @@ impl ToolHost {
                 "policy_mode": format!("{:?}", self.permission_mode),
             }),
         );
-        let selected_option = match self.permission_mode {
-            PermissionMode::AutoApprove => options.iter().find_map(|option| {
-                let kind = option.get("kind").and_then(Value::as_str).unwrap_or("");
-                let name = option.get("name").and_then(Value::as_str).unwrap_or("");
-                let allowed = kind.to_ascii_lowercase().contains("allow")
-                    || name.to_ascii_lowercase().contains("allow");
-                if allowed {
-                    option
+        let mut unknown_kinds: Vec<String> = Vec::new();
+        let mut parsed_options: Vec<(AcpPermissionOptionKind, Option<String>)> = Vec::new();
+        for option in &options {
+            let raw_kind = option.get("kind").and_then(Value::as_str).unwrap_or("");
+            match AcpPermissionOptionKind::parse(raw_kind) {
+                Some(kind) => {
+                    let option_id = option
                         .get("optionId")
                         .and_then(Value::as_str)
-                        .map(str::to_string)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_string);
+                    parsed_options.push((kind, option_id));
+                }
+                None => unknown_kinds.push(raw_kind.to_string()),
+            }
+        }
+        let selected_option = match self.permission_mode {
+            PermissionMode::AutoApprove => {
+                if unknown_kinds.is_empty() {
+                    parsed_options
+                        .iter()
+                        .find(|(kind, option_id)| kind.is_allow() && option_id.is_some())
+                        .and_then(|(_, option_id)| option_id.clone())
                 } else {
                     None
                 }
-            }),
+            }
             PermissionMode::Deny | PermissionMode::FailClosed => None,
         };
         let resume = self
             .store
             .transition_attempt(&self.ctx.attempt_id, RuntimeState::Running);
         let resume_ok = resume.is_ok();
+        if !unknown_kinds.is_empty() {
+            for kind in &unknown_kinds {
+                let _ = self.store.record_audit(
+                    Some(self.ctx.attempt_id.clone()),
+                    "permission",
+                    "rejected:unknown_permission_kind",
+                    format!(
+                        "unknown ACP permission kind {}",
+                        if kind.is_empty() { "<missing>" } else { kind }
+                    ),
+                );
+            }
+        }
         let response = if resume_ok {
             if let Some(option_id) = selected_option {
                 self.emit_event(
@@ -590,10 +798,11 @@ impl ToolHost {
                 );
                 json!({"outcome": {"outcome": "selected", "optionId": option_id}})
             } else {
-                self.emit_event(
-                    "approval_resolved",
-                    json!({"decision": "cancelled", "tool_call": tool_call}),
-                );
+                let mut payload = json!({"decision": "cancelled", "tool_call": tool_call});
+                if !unknown_kinds.is_empty() {
+                    payload["reason"] = Value::String("unknown_permission_kind".to_string());
+                }
+                self.emit_event("approval_resolved", payload);
                 json!({"outcome": {"outcome": "cancelled"}})
             }
         } else {
@@ -611,11 +820,7 @@ fn acp_exit_json(exit: TerminalExit) -> Value {
     }
 }
 
-pub fn event_body(
-    ctx: &AttemptContext,
-    event_type: &str,
-    payload: Value,
-) -> RunnerEventBody {
+pub fn event_body(ctx: &AttemptContext, event_type: &str, payload: Value) -> RunnerEventBody {
     RunnerEventBody {
         task_id: ctx.task_id.clone(),
         execution_id: ctx.execution_id.clone(),

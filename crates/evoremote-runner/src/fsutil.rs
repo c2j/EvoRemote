@@ -4,6 +4,7 @@ use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 static RANDOM_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -21,6 +22,30 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 pub fn sha256_prefixed(bytes: &[u8]) -> String {
     format!("sha256:{}", sha256_hex(bytes))
+}
+
+pub(crate) fn json_depth(value: &Value) -> usize {
+    let mut max_depth = 0usize;
+    let mut stack: Vec<(&Value, usize)> = vec![(value, 1)];
+    while let Some((current, depth)) = stack.pop() {
+        if depth > max_depth {
+            max_depth = depth;
+        }
+        match current {
+            Value::Array(items) => {
+                for item in items {
+                    stack.push((item, depth + 1));
+                }
+            }
+            Value::Object(map) => {
+                for item in map.values() {
+                    stack.push((item, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    max_depth
 }
 
 pub fn now_unix_ms() -> u64 {
@@ -127,9 +152,7 @@ pub fn normalize_relative_path(raw: &str) -> Result<String, String> {
             }
             Component::CurDir => {}
             Component::ParentDir => return Err("path_traversal".to_string()),
-            Component::RootDir | Component::Prefix(_) => {
-                return Err("path_absolute".to_string())
-            }
+            Component::RootDir | Component::Prefix(_) => return Err("path_absolute".to_string()),
         }
     }
     if parts.is_empty() {
@@ -186,8 +209,10 @@ pub fn write_workspace_file(workspace: &Path, relative: &str, bytes: &[u8]) -> R
         }
         let tmp = target.with_file_name(format!(".tmp-{}", random_hex(8)));
         let mut file = File::create(&tmp).map_err(|e| format!("workspace_tmp_failed: {e}"))?;
-        file.write_all(bytes).map_err(|e| format!("workspace_write_failed: {e}"))?;
-        file.sync_all().map_err(|e| format!("workspace_sync_failed: {e}"))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("workspace_write_failed: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("workspace_sync_failed: {e}"))?;
         drop(file);
         fs::rename(&tmp, &target).map_err(|e| format!("workspace_rename_failed: {e}"))?;
         Ok(())
@@ -195,7 +220,11 @@ pub fn write_workspace_file(workspace: &Path, relative: &str, bytes: &[u8]) -> R
 }
 
 #[cfg(unix)]
-fn write_workspace_file_unix(workspace: &Path, normalized: &str, bytes: &[u8]) -> Result<(), String> {
+fn write_workspace_file_unix(
+    workspace: &Path,
+    normalized: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::FromRawFd;
@@ -304,14 +333,8 @@ fn write_workspace_file_unix(workspace: &Path, normalized: &str, bytes: &[u8]) -
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        let rename = unsafe {
-            libc::renameat(
-                current_fd,
-                tmp_c.as_ptr(),
-                current_fd,
-                final_c.as_ptr(),
-            )
-        };
+        let rename =
+            unsafe { libc::renameat(current_fd, tmp_c.as_ptr(), current_fd, final_c.as_ptr()) };
         if rename < 0 {
             return Err(io::Error::last_os_error());
         }

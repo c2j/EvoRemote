@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
+use std::path::Path;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -25,8 +27,8 @@ impl AgentState {
 }
 
 fn write_message(out: &mut impl Write, message: &Value) -> io::Result<()> {
-    let mut bytes = serde_json::to_vec(message)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut bytes =
+        serde_json::to_vec(message).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     bytes.push(b'\n');
     out.write_all(&bytes)?;
     out.flush()
@@ -51,18 +53,10 @@ fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Value>> {
 }
 
 fn respond_ok(out: &mut impl Write, id: &Value, result: Value) -> io::Result<()> {
-    write_message(
-        out,
-        &json!({"jsonrpc": "2.0", "id": id, "result": result}),
-    )
+    write_message(out, &json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
 
-fn respond_error(
-    out: &mut impl Write,
-    id: &Value,
-    code: i64,
-    message: &str,
-) -> io::Result<()> {
+fn respond_error(out: &mut impl Write, id: &Value, code: i64, message: &str) -> io::Result<()> {
     write_message(
         out,
         &json!({
@@ -114,6 +108,50 @@ fn agent_request(
     }
 }
 
+fn wait_for_file(path: &Path) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if path.exists() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Err(format!("timed out waiting for {}", path.display()))
+}
+
+fn spawn_long_terminal(
+    reader: &mut impl BufRead,
+    out: &mut impl Write,
+    state: &mut AgentState,
+    cwd: &str,
+) -> Result<String, String> {
+    let terminal = agent_request(
+        reader,
+        out,
+        state,
+        "terminal/create",
+        json!({
+            "command": "sh",
+            "args": ["-c", "echo $$ > terminal.pid; exec sleep 30"],
+            "cwd": cwd
+        }),
+    )?;
+    let terminal_id = terminal
+        .get("terminalId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "terminal/create missing terminalId".to_string())?
+        .to_string();
+    wait_for_file(&Path::new(cwd).join("terminal.pid"))?;
+    Ok(terminal_id)
+}
+
+fn raw_stdout_line(out: &mut impl Write, line: &str) {
+    let _ = out.write_all(line.as_bytes());
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
+    std::process::exit(0);
+}
+
 fn run_prompt(
     reader: &mut impl BufRead,
     out: &mut impl Write,
@@ -122,9 +160,151 @@ fn run_prompt(
     cwd: &str,
     prompt_text: &str,
 ) -> Result<(), String> {
+    if prompt_text.contains("OVERSIZED_LINE") {
+        let mut line = String::from(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"reason\":\"",
+        );
+        line.push_str(&"a".repeat(1_200_000));
+        line.push_str("\"}}");
+        raw_stdout_line(out, &line);
+    }
+    if prompt_text.contains("DEEP_MESSAGE") {
+        let nested = format!("{}0{}", "[".repeat(70), "]".repeat(70));
+        let line =
+            format!("{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{nested}}}");
+        raw_stdout_line(out, &line);
+    }
+    if prompt_text.contains("OVERSIZED_UPDATE") {
+        let payload = "b".repeat(200_000);
+        let line = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"{session_id}\",\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":\"{payload}\"}}}}}}}}"
+        );
+        raw_stdout_line(out, &line);
+    }
+    if prompt_text.contains("FLOOD_UPDATES") {
+        for index in 0..400 {
+            notify(
+                out,
+                "session/update",
+                json!({
+                    "sessionId": session_id,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": format!("u{index}")}}
+                }),
+            )
+            .map_err(|e| format!("flood update failed: {e}"))?;
+        }
+        return Ok(());
+    }
+    if prompt_text.contains("FLOOD_NOTIFICATIONS") {
+        for index in 0..400 {
+            notify(
+                out,
+                "session/noise",
+                json!({"sessionId": session_id, "index": index, "kind": "noise"}),
+            )
+            .map_err(|e| format!("flood notification failed: {e}"))?;
+        }
+        return Ok(());
+    }
+    if prompt_text.contains("LONG_TERMINAL_WAIT") {
+        let terminal_id = spawn_long_terminal(reader, out, state, cwd)?;
+        let wait = agent_request(
+            reader,
+            out,
+            state,
+            "terminal/wait_for_exit",
+            json!({"terminalId": terminal_id, "timeoutMs": 30000}),
+        )?;
+        let _ = wait;
+        return Ok(());
+    }
+    if prompt_text.contains("LONG_TERMINAL_NO_WAIT") {
+        let _terminal_id = spawn_long_terminal(reader, out, state, cwd)?;
+        notify(
+            out,
+            "session/update",
+            json!({
+                "sessionId": session_id,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "long-terminal-started"}}
+            }),
+        )
+        .map_err(|e| format!("notify failed: {e}"))?;
+        return Ok(());
+    }
+    if prompt_text.contains("LOST_STDOUT") {
+        let _terminal_id = spawn_long_terminal(reader, out, state, cwd)?;
+        let _ = out.flush();
+        std::process::exit(0);
+    }
+    if prompt_text.contains("PROMPT_ERROR") {
+        let _terminal_id = spawn_long_terminal(reader, out, state, cwd)?;
+        return Err("injected prompt failure".to_string());
+    }
+    if prompt_text.contains("KILL_LONG_TERMINAL") {
+        let terminal_id = spawn_long_terminal(reader, out, state, cwd)?;
+        let _ = agent_request(
+            reader,
+            out,
+            state,
+            "terminal/kill",
+            json!({"terminalId": terminal_id}),
+        )?;
+        notify(
+            out,
+            "session/update",
+            json!({
+                "sessionId": session_id,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "long-terminal-killed"}}
+            }),
+        )
+        .map_err(|e| format!("notify failed: {e}"))?;
+        return Ok(());
+    }
+    if prompt_text.contains("RELEASE_LONG_TERMINAL") {
+        let terminal_id = spawn_long_terminal(reader, out, state, cwd)?;
+        let _ = agent_request(
+            reader,
+            out,
+            state,
+            "terminal/release",
+            json!({"terminalId": terminal_id}),
+        )?;
+        notify(
+            out,
+            "session/update",
+            json!({
+                "sessionId": session_id,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "long-terminal-released"}}
+            }),
+        )
+        .map_err(|e| format!("notify failed: {e}"))?;
+        return Ok(());
+    }
+    if prompt_text.contains("CREATE_SYMLINK") {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("notes.txt", Path::new(cwd).join("evil-link"))
+                .map_err(|e| format!("symlink failed: {e}"))?;
+        }
+        return Ok(());
+    }
     let ask_permission = prompt_text.contains("ASK_PERMISSION");
     let mut proceed = true;
     if ask_permission {
+        let options = if prompt_text.contains("SPOOF_NAME") {
+            json!([
+                {"optionId": "allow_once", "name": "Allow once", "kind": "reject_once"}
+            ])
+        } else if prompt_text.contains("UNKNOWN_KIND") {
+            json!([
+                {"optionId": "allow_once", "name": "Allow once", "kind": "allow_everything"}
+            ])
+        } else {
+            json!([
+                {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"}
+            ])
+        };
         let result = agent_request(
             reader,
             out,
@@ -137,15 +317,11 @@ fn run_prompt(
                     "title": "write result.txt",
                     "kind": "edit"
                 },
-                "options": [
-                    {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
-                    {"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"}
-                ]
+                "options": options
             }),
         )?;
         proceed = result.pointer("/outcome/outcome").and_then(Value::as_str) == Some("selected")
-            && result.pointer("/outcome/optionId").and_then(Value::as_str)
-                == Some("allow_once");
+            && result.pointer("/outcome/optionId").and_then(Value::as_str) == Some("allow_once");
     }
     let mut terminal_output = String::new();
     if proceed {
@@ -235,7 +411,10 @@ fn main() -> ExitCode {
             Ok(None) => return ExitCode::SUCCESS,
             Err(_) => return ExitCode::SUCCESS,
         };
-        let method = message.get("method").and_then(Value::as_str).map(str::to_string);
+        let method = message
+            .get("method")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let id = message.get("id").cloned();
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let (Some(method), Some(id)) = (method, id) else {
@@ -298,8 +477,7 @@ fn main() -> ExitCode {
                         "update": {"sessionUpdate": "session_replayed", "replayed": true}
                     }),
                 );
-                respond_ok(&mut out, &id, json!({}))
-                    .map_err(|e| (-32000, e.to_string()))
+                respond_ok(&mut out, &id, json!({})).map_err(|e| (-32000, e.to_string()))
             }
             "session/prompt" => {
                 let session_id = params

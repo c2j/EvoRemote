@@ -54,7 +54,10 @@ impl EffectError {
         match self {
             EffectError::LocalFrozen { .. } => "effect rejected locally: runner frozen".to_string(),
             EffectError::Rejected { code, message, .. } => format!("{code}: {message}"),
-            EffectError::SimulatedCrash { operation_id, class } => {
+            EffectError::SimulatedCrash {
+                operation_id,
+                class,
+            } => {
                 format!("simulated crash after {class} apply for {operation_id}")
             }
             EffectError::ApplyFailed { code, message, .. } => format!("{code}: {message}"),
@@ -87,6 +90,7 @@ pub enum RunnerError {
     },
     AttemptNotFound(String),
     AttemptConflict(String),
+    BlockedForReview(String),
     NoActiveAttempt,
     Controller(ClientError),
     Restore {
@@ -121,6 +125,7 @@ impl RunnerError {
             RunnerError::IllegalTransition { .. } => "runtime_transition_denied".to_string(),
             RunnerError::AttemptNotFound(_) => "attempt_not_found".to_string(),
             RunnerError::AttemptConflict(_) => "attempt_conflict".to_string(),
+            RunnerError::BlockedForReview(_) => "blocked_for_review".to_string(),
             RunnerError::NoActiveAttempt => "no_active_attempt".to_string(),
             RunnerError::Controller(err) => err.code(),
             RunnerError::Restore { code, .. } => code.clone(),
@@ -141,7 +146,10 @@ impl std::fmt::Display for RunnerError {
             RunnerError::Io(msg) => write!(f, "io_error: {msg}"),
             RunnerError::Persistence(msg) => write!(f, "persistence_failed: {msg}"),
             RunnerError::PersistenceBlocked => {
-                write!(f, "persistence_blocked: runner state store is latched blocked")
+                write!(
+                    f,
+                    "persistence_blocked: runner state store is latched blocked"
+                )
             }
             RunnerError::OwnerConflict { dir } => {
                 write!(f, "owner_conflict: another runner instance owns {dir}")
@@ -153,9 +161,12 @@ impl std::fmt::Display for RunnerError {
             }
             RunnerError::AttemptNotFound(id) => write!(f, "attempt_not_found: {id}"),
             RunnerError::AttemptConflict(msg) => write!(f, "attempt_conflict: {msg}"),
+            RunnerError::BlockedForReview(msg) => write!(f, "blocked_for_review: {msg}"),
             RunnerError::NoActiveAttempt => write!(f, "no_active_attempt"),
             RunnerError::Controller(err) => write!(f, "controller_error: {err}"),
-            RunnerError::Restore { code, message } => write!(f, "restore_rejected: {code}: {message}"),
+            RunnerError::Restore { code, message } => {
+                write!(f, "restore_rejected: {code}: {message}")
+            }
             RunnerError::PackageRejected { code, message } => {
                 write!(f, "package_rejected: {code}: {message}")
             }

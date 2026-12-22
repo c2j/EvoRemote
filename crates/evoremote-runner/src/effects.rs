@@ -1,7 +1,9 @@
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(feature = "fault-injection")]
+use std::sync::Mutex;
 use std::time::Duration;
 
 use evoremote_protocol::OperationId;
@@ -21,6 +23,7 @@ pub enum FaultTarget {
     TerminalCommand,
 }
 
+#[cfg(feature = "fault-injection")]
 #[derive(Default)]
 struct FaultInjection {
     crash_after_apply: Option<FaultTarget>,
@@ -50,6 +53,7 @@ pub enum ApplyError {
 pub struct EffectGate {
     store: Arc<RunnerStore>,
     client: Arc<ControllerClient>,
+    #[cfg(feature = "fault-injection")]
     fault: Mutex<FaultInjection>,
 }
 
@@ -58,6 +62,7 @@ impl EffectGate {
         Self {
             store,
             client,
+            #[cfg(feature = "fault-injection")]
             fault: Mutex::new(FaultInjection::default()),
         }
     }
@@ -66,14 +71,17 @@ impl EffectGate {
         &self.store
     }
 
+    #[cfg(feature = "fault-injection")]
     pub fn arm_crash_after_apply(&self, target: FaultTarget) {
         self.fault.lock().expect("fault mutex").crash_after_apply = Some(target);
     }
 
+    #[cfg(feature = "fault-injection")]
     pub fn clear_fault(&self) {
         self.fault.lock().expect("fault mutex").crash_after_apply = None;
     }
 
+    #[cfg(feature = "fault-injection")]
     fn take_fault(&self, target: FaultTarget) -> bool {
         let mut guard = self.fault.lock().expect("fault mutex");
         if guard.crash_after_apply == Some(target) {
@@ -82,6 +90,11 @@ impl EffectGate {
         } else {
             false
         }
+    }
+
+    #[cfg(not(feature = "fault-injection"))]
+    fn take_fault(&self, _target: FaultTarget) -> bool {
+        false
     }
 
     fn prepare_and_dispatch(
@@ -98,9 +111,21 @@ impl EffectGate {
             Err(crate::error::RunnerError::EffectRejected {
                 code,
                 operation_id,
-                ..
+                message,
             }) if code == "runner_locally_frozen" => {
+                let _ = message;
                 return Err(EffectError::LocalFrozen { operation_id });
+            }
+            Err(crate::error::RunnerError::EffectRejected {
+                code,
+                operation_id,
+                message,
+            }) => {
+                return Err(EffectError::Rejected {
+                    operation_id,
+                    code,
+                    message,
+                });
             }
             Err(err) => {
                 return Err(EffectError::Persistence {
@@ -138,9 +163,7 @@ impl EffectGate {
                     .store
                     .reject_effect(&record.operation_id, &code, &message);
                 if err.is_frozen_response() {
-                    let _ = self
-                        .store
-                        .freeze_locally(&format!("controller_{code}"));
+                    let _ = self.store.freeze_locally(&format!("controller_{code}"));
                 }
                 return Err(EffectError::Rejected {
                     operation_id: record.operation_id.to_string(),
@@ -151,6 +174,16 @@ impl EffectGate {
         }
         match self.store.set_effect_accepted(&record.operation_id) {
             Ok(applying) => Ok(applying),
+            Err(crate::error::RunnerError::Protocol(message))
+                if message.contains("stop boundary")
+                    || message.contains("not dispatch_pending") =>
+            {
+                Err(EffectError::Rejected {
+                    operation_id: record.operation_id.to_string(),
+                    code: "attempt_stop_boundary".to_string(),
+                    message,
+                })
+            }
             Err(err) => Err(EffectError::Persistence {
                 message: err.to_string(),
             }),
@@ -180,12 +213,27 @@ impl EffectGate {
                         class: side_effect_class_str(class).to_string(),
                     });
                 }
-                let completed = self
-                    .store
-                    .complete_effect(&applying.operation_id, outcome, None)
-                    .map_err(|err| EffectError::Persistence {
-                        message: err.to_string(),
-                    })?;
+                let completed =
+                    match self
+                        .store
+                        .complete_effect(&applying.operation_id, outcome, None)
+                    {
+                        Ok(completed) => completed,
+                        Err(crate::error::RunnerError::Protocol(message))
+                            if message.contains("not applying") =>
+                        {
+                            return Err(EffectError::Rejected {
+                                operation_id: applying.operation_id.to_string(),
+                                code: "attempt_stop_boundary".to_string(),
+                                message,
+                            });
+                        }
+                        Err(err) => {
+                            return Err(EffectError::Persistence {
+                                message: err.to_string(),
+                            });
+                        }
+                    };
                 Ok((value, completed))
             }
             Err(ApplyError::NotApplied(message)) => {
@@ -269,8 +317,8 @@ impl EffectGate {
         path: &str,
         content: &[u8],
     ) -> Result<(FsWriteOutcome, EffectRecord), EffectError> {
-        let normalized = normalize_relative_path(path)
-            .map_err(|code| EffectError::ApplyFailed {
+        let normalized =
+            normalize_relative_path(path).map_err(|code| EffectError::ApplyFailed {
                 operation_id: String::new(),
                 code: "path_invalid".to_string(),
                 message: code,

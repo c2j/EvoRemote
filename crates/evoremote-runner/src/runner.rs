@@ -16,19 +16,15 @@ use evoremote_protocol::{
 use serde_json::{Value, json};
 
 use crate::acp::AcpSession;
-use crate::client::{
-    AckStartView, ControllerClient, HeartbeatView, ReconcileView, StartClaimView,
-};
+use crate::client::{AckStartView, ControllerClient, HeartbeatView, ReconcileView, StartClaimView};
 use crate::effects::{EffectGate, FsWriteOutcome, NetworkOutcome};
 use crate::error::{EffectError, RunnerError};
 use crate::fsutil::{now_unix_ms, sha256_prefixed};
-use crate::restore::{
-    HandoffPayloadV1, RestoreReport, prepare_attempt_workspace, restore_handoff,
-};
+use crate::restore::{HandoffPayloadV1, RestoreReport, prepare_attempt_workspace, restore_handoff};
 use crate::runtime::RuntimeState;
 use crate::state::{
-    AttemptContext, AttemptRecord, Clock, ExecutionResult, EffectReview, EffectState,
-    RecoveryResult, RunnerStore, side_effect_class_str,
+    AttemptContext, AttemptRecord, Clock, EffectReview, EffectState, ExecutionResult,
+    RecoveryResult, RunnerStore, StopBoundaryKind, side_effect_class_str,
 };
 use crate::terminal::{StopEvidence, TerminalManager};
 use crate::toolhost::{PermissionMode, ToolHost, event_body};
@@ -50,6 +46,7 @@ pub struct RunnerConfig {
     pub acp_timeout_ms: u64,
     pub permission_mode: PermissionMode,
     pub auto_heartbeat: bool,
+    pub allow_non_loopback: bool,
     pub clock: Clock,
 }
 
@@ -73,6 +70,7 @@ impl RunnerConfig {
             acp_timeout_ms: 10_000,
             permission_mode: PermissionMode::FailClosed,
             auto_heartbeat: false,
+            allow_non_loopback: false,
             clock: system_clock(),
         }
     }
@@ -235,6 +233,34 @@ impl RunnerShared {
         };
         match self.client.reconcile(&body) {
             Ok(view) => {
+                let mismatch = if !view.reconciled {
+                    Some("reconcile response reconciled=false".to_string())
+                } else if view.frozen {
+                    Some("reconcile response still frozen=true".to_string())
+                } else if view.authoritative_epoch != requested_epoch
+                    || view.authoritative_epoch != ctx.execution_epoch
+                {
+                    Some(format!(
+                        "reconcile response authoritative_epoch {} does not match requested/attempt epoch {} (attempt {})",
+                        view.authoritative_epoch, requested_epoch, ctx.execution_epoch
+                    ))
+                } else if view.attempt_id != ctx.attempt_id {
+                    Some(format!(
+                        "reconcile response attempt_id {} does not match local attempt {}",
+                        view.attempt_id, ctx.attempt_id
+                    ))
+                } else {
+                    None
+                };
+                if let Some(detail) = mismatch {
+                    let _ = self.store.record_audit(
+                        Some(ctx.attempt_id.clone()),
+                        "reconcile",
+                        "rejected:reconcile_response_mismatch",
+                        detail.clone(),
+                    );
+                    return Err(RunnerError::Protocol(detail));
+                }
                 self.store.clear_frozen("reconciled")?;
                 let mut heartbeat = self.heartbeat.lock().expect("heartbeat mutex");
                 heartbeat.last_ok_unix_ms = Some((self.clock)());
@@ -340,6 +366,7 @@ pub struct Runner {
     config: RunnerConfig,
     session: Option<AcpSession>,
     heartbeat: Option<HeartbeatHandle>,
+    session_quiescence_unconfirmed: bool,
 }
 
 struct HeartbeatHandle {
@@ -358,16 +385,23 @@ impl HeartbeatHandle {
 
 impl Runner {
     pub fn open(config: RunnerConfig) -> Result<Self, RunnerError> {
+        if !config.controller_addr.ip().is_loopback() && !config.allow_non_loopback {
+            return Err(RunnerError::InvalidConfig(format!(
+                "controller_addr {} is not loopback; v1 requires loopback unless allow_non_loopback is enabled",
+                config.controller_addr
+            )));
+        }
         let store = RunnerStore::open_with_clock(
             &config.state_dir,
             config.runner_id.clone(),
             Arc::clone(&config.clock),
         )?;
-        let client = Arc::new(ControllerClient::new(
+        let client = Arc::new(ControllerClient::new_with_loopback_opt_in(
             config.controller_addr,
             config.runner_id.clone(),
             config.runner_token.clone(),
             config.http_timeout_ms,
+            config.allow_non_loopback,
         ));
         let effects = Arc::new(EffectGate::new(Arc::clone(&store), Arc::clone(&client)));
         let terminals = Arc::new(TerminalManager::new());
@@ -391,6 +425,7 @@ impl Runner {
             config,
             session: None,
             heartbeat: None,
+            session_quiescence_unconfirmed: false,
         })
     }
 
@@ -415,7 +450,9 @@ impl Runner {
     }
 
     pub fn session_id(&self) -> Option<String> {
-        self.session.as_ref().and_then(|session| session.session_id())
+        self.session
+            .as_ref()
+            .and_then(|session| session.session_id())
     }
 
     pub fn session_updates(&self) -> Vec<Value> {
@@ -450,7 +487,8 @@ impl Runner {
             .store
             .attempt()
             .ok_or(RunnerError::NoActiveAttempt)?;
-        self.shared.reconcile_for(&attempt.context(), attempt.execution_epoch)
+        self.shared
+            .reconcile_for(&attempt.context(), attempt.execution_epoch)
     }
 
     pub fn reconcile_epoch(&self, requested_epoch: u64) -> Result<ReconcileView, RunnerError> {
@@ -459,22 +497,29 @@ impl Runner {
             .store
             .attempt()
             .ok_or(RunnerError::NoActiveAttempt)?;
-        self.shared.reconcile_for(&attempt.context(), requested_epoch)
+        self.shared
+            .reconcile_for(&attempt.context(), requested_epoch)
     }
 
     fn require_active_host(&self) -> Result<Arc<ToolHost>, EffectError> {
-        self.shared.active_host().ok_or_else(|| EffectError::Rejected {
-            operation_id: String::new(),
-            code: "no_active_attempt".to_string(),
-            message: "runner has no active running attempt".to_string(),
-        })
+        self.shared
+            .active_host()
+            .ok_or_else(|| EffectError::Rejected {
+                operation_id: String::new(),
+                code: "no_active_attempt".to_string(),
+                message: "runner has no active running attempt".to_string(),
+            })
     }
 
-    pub fn fs_write_effect(&self, path: &str, content: &str) -> Result<FsWriteOutcome, EffectError> {
+    pub fn fs_write_effect(
+        &self,
+        path: &str,
+        content: &str,
+    ) -> Result<FsWriteOutcome, EffectError> {
         let host = self.require_active_host()?;
-        let (outcome, record) = host
-            .effects
-            .fs_write(&host.ctx, &host.workspace, path, content.as_bytes())?;
+        let (outcome, record) =
+            host.effects
+                .fs_write(&host.ctx, &host.workspace, path, content.as_bytes())?;
         host.emit_event(
             "fs_write",
             json!({
@@ -494,9 +539,7 @@ impl Runner {
         payload: &[u8],
     ) -> Result<NetworkOutcome, EffectError> {
         let host = self.require_active_host()?;
-        let (outcome, record) = host
-            .effects
-            .network_request(&host.ctx, endpoint, payload)?;
+        let (outcome, record) = host.effects.network_request(&host.ctx, endpoint, payload)?;
         host.emit_event(
             "network_effect",
             json!({
@@ -518,20 +561,22 @@ impl Runner {
         let stop_clone = Arc::clone(&stop);
         let shared = Arc::clone(&self.shared);
         let interval = Duration::from_millis(self.config.heartbeat_interval_ms.max(10));
-        let join = thread::spawn(move || loop {
-            let (lock, cv) = &*stop_clone;
-            let guard = lock.lock().expect("heartbeat stop mutex");
-            if *guard {
-                break;
+        let join = thread::spawn(move || {
+            loop {
+                let (lock, cv) = &*stop_clone;
+                let guard = lock.lock().expect("heartbeat stop mutex");
+                if *guard {
+                    break;
+                }
+                let (guard, _) = cv
+                    .wait_timeout_while(guard, interval, |stop| !*stop)
+                    .expect("heartbeat stop mutex");
+                if *guard {
+                    break;
+                }
+                drop(guard);
+                let _ = shared.heartbeat_tick();
             }
-            let (guard, _) = cv
-                .wait_timeout_while(guard, interval, |stop| !*stop)
-                .expect("heartbeat stop mutex");
-            if *guard {
-                break;
-            }
-            drop(guard);
-            let _ = shared.heartbeat_tick();
         });
         self.heartbeat = Some(HeartbeatHandle { stop, join });
     }
@@ -553,11 +598,7 @@ impl Runner {
             "rejected:start_failed",
             reason.to_string(),
         );
-        let state = self
-            .shared
-            .store
-            .attempt()
-            .map(|attempt| attempt.state);
+        let state = self.shared.store.attempt().map(|attempt| attempt.state);
         if state == Some(RuntimeState::Running) {
             let _ = self
                 .shared
@@ -781,9 +822,8 @@ impl Runner {
                 return Err(err);
             }
         };
-        let report_summary = serde_json::to_value(&report).map_err(|e| {
-            RunnerError::Protocol(format!("serialize restore report failed: {e}"))
-        })?;
+        let report_summary = serde_json::to_value(&report)
+            .map_err(|e| RunnerError::Protocol(format!("serialize restore report failed: {e}")))?;
         self.shared.store.complete_restore(
             &assignment.attempt_id,
             &report.session_id,
@@ -819,7 +859,10 @@ impl Runner {
         {
             session.shutdown();
             self.report_not_resumed(&assignment, &intent_id);
-            self.fail_attempt_before_running(&assignment.attempt_id, &err.to_string());
+            self.block_before_running(
+                &assignment.attempt_id,
+                &format!("acp initialization failed: {err}"),
+            );
             return Err(err);
         }
         if let Err(err) = self.ack_resumed(&assignment, &intent_id) {
@@ -828,10 +871,7 @@ impl Runner {
             return Err(err);
         }
         if self.shared.store.is_frozen() {
-            if let Err(err) = self
-                .shared
-                .reconcile_for(&ctx, ctx.execution_epoch)
-            {
+            if let Err(err) = self.shared.reconcile_for(&ctx, ctx.execution_epoch) {
                 session.shutdown();
                 self.fail_attempt_before_running(&assignment.attempt_id, &err.to_string());
                 return Err(err);
@@ -1030,7 +1070,10 @@ impl Runner {
             .and_then(|_| session.session_load(&session_id))
         {
             session.shutdown();
-            self.fail_attempt_before_running(&assignment.attempt_id, &err.to_string());
+            self.block_before_running(
+                &assignment.attempt_id,
+                &format!("acp initialization failed: {err}"),
+            );
             return Err(err);
         }
         if let Err(err) = self.ack_resumed(&assignment, &intent_id) {
@@ -1088,6 +1131,81 @@ impl Runner {
         }))
     }
 
+    fn block_before_running(&self, attempt_id: &AttemptId, reason: &str) {
+        if let Some(attempt) = self.shared.store.attempt() {
+            let _ =
+                self.shared
+                    .store
+                    .enter_stop_boundary(attempt_id, StopBoundaryKind::Fault, reason);
+            emit_event_for_attempt(
+                &self.shared.client,
+                &self.shared.store,
+                &attempt,
+                "attempt_blocked",
+                json!({
+                    "reason": reason,
+                    "reviews": self.shared.store.pending_reviews().len(),
+                    "zero_increment_claim": false,
+                    "replayed": false,
+                }),
+            );
+        }
+    }
+
+    fn block_active_attempt(
+        &mut self,
+        host: &Arc<ToolHost>,
+        reason: &str,
+    ) -> Result<(), RunnerError> {
+        let attempt_id = host.ctx.attempt_id.clone();
+        let boundary =
+            self.shared
+                .store
+                .enter_stop_boundary(&attempt_id, StopBoundaryKind::Fault, reason)?;
+        host.mark_stop_boundary();
+        let stop_evidences = host.terminate_all_terminals(reason);
+        let requests_quiescent = host.wait_requests_quiescent(Duration::from_millis(5_000));
+        if let Some(session) = self.session.as_ref() {
+            let _ = session.session_cancel();
+        }
+        let mut session_shutdown_confirmed = true;
+        if let Some(mut session) = self.session.take() {
+            session_shutdown_confirmed = session.shutdown();
+            if !session_shutdown_confirmed || !session.is_quiescent() {
+                session_shutdown_confirmed = false;
+                self.session_quiescence_unconfirmed = true;
+            }
+        }
+        let pending_reviews = self.shared.store.pending_reviews();
+        if !requests_quiescent || !session_shutdown_confirmed {
+            let _ = self.shared.store.record_audit(
+                Some(attempt_id.clone()),
+                "runtime_fault",
+                "warning:quiescence_unconfirmed",
+                format!(
+                    "reason={reason} requests_quiescent={requests_quiescent} session_shutdown_confirmed={session_shutdown_confirmed} terminal_evidence={}",
+                    stop_evidences.len()
+                ),
+            );
+        }
+        host.emit_event(
+            "attempt_blocked",
+            json!({
+                "reason": reason,
+                "reviews": pending_reviews.len(),
+                "zero_increment_claim": false,
+                "stop_evidences": stop_evidences,
+                "requests_quiescent": requests_quiescent,
+                "session_shutdown_confirmed": session_shutdown_confirmed,
+                "unknown_effects": boundary.unknown_effects.len(),
+                "runtime_state": "blocked",
+            }),
+        );
+        *self.shared.active.lock().expect("active attempt mutex") = None;
+        self.stop_heartbeat();
+        Ok(())
+    }
+
     pub fn run_prompt(&mut self) -> Result<PromptOutcome, RunnerError> {
         let attempt = self
             .shared
@@ -1100,15 +1218,45 @@ impl Runner {
                 attempt.state
             )));
         }
+        if !self.shared.store.pending_reviews().is_empty() {
+            return Err(RunnerError::BlockedForReview(
+                "attempt has pending unknown effects requiring review".to_string(),
+            ));
+        }
         let host = self
             .shared
             .active_host()
             .ok_or(RunnerError::NoActiveAttempt)?;
-        let session = self
-            .session
-            .as_ref()
-            .ok_or_else(|| RunnerError::Acp("no active acp session".to_string()))?;
-        let reply = session.session_prompt(&attempt.goal)?;
+        let reply_result = {
+            let session = self
+                .session
+                .as_ref()
+                .ok_or_else(|| RunnerError::Acp("no active acp session".to_string()))?;
+            session.session_prompt(&attempt.goal)
+        };
+        let reply = match reply_result {
+            Ok(reply) => reply,
+            Err(err) => {
+                let reason = format!("acp runtime fault: {err}");
+                self.block_active_attempt(&host, &reason)?;
+                return Err(RunnerError::BlockedForReview(reason));
+            }
+        };
+        let pending_reviews = self.shared.store.pending_reviews();
+        let state = self
+            .shared
+            .store
+            .attempt()
+            .map(|record| record.state)
+            .unwrap_or(RuntimeState::Blocked);
+        if !pending_reviews.is_empty() || state == RuntimeState::Blocked {
+            let reason = format!(
+                "agent completed prompt with {} effect(s) requiring review",
+                pending_reviews.len()
+            );
+            self.block_active_attempt(&host, &reason)?;
+            return Err(RunnerError::BlockedForReview(reason));
+        }
         host.emit_event(
             "session_prompt_completed",
             json!({
@@ -1134,30 +1282,206 @@ impl Runner {
         self.run_prompt()
     }
 
+    fn shutdown_agent_session(&mut self) -> bool {
+        let mut confirmed = true;
+        if let Some(mut session) = self.session.take() {
+            confirmed = session.shutdown();
+            if !confirmed || !session.is_quiescent() {
+                confirmed = false;
+                self.session_quiescence_unconfirmed = true;
+            }
+        }
+        confirmed
+    }
+
     pub fn finish_attempt(&mut self) -> Result<ExecutionResult, RunnerError> {
         let attempt = self
             .shared
             .store
             .attempt()
             .ok_or(RunnerError::NoActiveAttempt)?;
+        let pending = self.shared.store.pending_reviews();
+        if attempt.state == RuntimeState::Blocked || !pending.is_empty() {
+            return Err(RunnerError::BlockedForReview(format!(
+                "attempt {} is {} with {} pending review(s); finish forbidden until operator review",
+                attempt.attempt_id,
+                attempt.state,
+                pending.len()
+            )));
+        }
+        if attempt.state == RuntimeState::Stopped {
+            if let Some(result) = attempt.execution_result.clone() {
+                return Ok(result);
+            }
+        }
+        if self.session_quiescence_unconfirmed {
+            return Err(RunnerError::Protocol(
+                "acp_session_quiescence_unconfirmed: refusing to snapshot workspace".to_string(),
+            ));
+        }
         let host = self
             .shared
             .active_host()
             .ok_or(RunnerError::NoActiveAttempt)?;
-        let stop_evidences = host.terminate_all_terminals();
+        let boundary = self.shared.store.enter_stop_boundary(
+            &attempt.attempt_id,
+            StopBoundaryKind::Finish,
+            "finish_requested",
+        )?;
+        host.mark_stop_boundary();
+        let stop_evidences = host.terminate_all_terminals("finish_attempt");
+        if boundary.attempt.state == RuntimeState::Blocked {
+            let requests_quiescent = host.wait_requests_quiescent(Duration::from_millis(5_000));
+            let session_shutdown_confirmed = self.shutdown_agent_session();
+            let pending_reviews = self.shared.store.pending_reviews();
+            if !requests_quiescent || !session_shutdown_confirmed {
+                let _ = self.shared.store.record_audit(
+                    Some(attempt.attempt_id.clone()),
+                    "runtime_fault",
+                    "warning:quiescence_unconfirmed",
+                    format!(
+                        "finish blocked requests_quiescent={requests_quiescent} session_shutdown_confirmed={session_shutdown_confirmed}"
+                    ),
+                );
+            }
+            host.emit_event(
+                "attempt_blocked",
+                json!({
+                    "reason": "finish_boundary_unknown_effect_review",
+                    "reviews": pending_reviews.len(),
+                    "zero_increment_claim": false,
+                    "stop_evidences": stop_evidences,
+                    "requests_quiescent": requests_quiescent,
+                    "session_shutdown_confirmed": session_shutdown_confirmed,
+                    "unknown_effects": boundary.unknown_effects.len(),
+                    "runtime_state": "blocked",
+                }),
+            );
+            *self.shared.active.lock().expect("active attempt mutex") = None;
+            self.stop_heartbeat();
+            return Err(RunnerError::BlockedForReview(format!(
+                "finish blocked: {} in-flight effect(s) now require operator review",
+                boundary.unknown_effects.len()
+            )));
+        }
+        let requests_quiescent = host.wait_requests_quiescent(Duration::from_millis(5_000));
+        if !requests_quiescent {
+            let _ = self.shared.store.record_audit(
+                Some(attempt.attempt_id.clone()),
+                "stop_boundary",
+                "rejected:agent_requests_not_quiescent",
+                format!("active_requests={} during finish", host.active_requests()),
+            );
+            return Err(RunnerError::Protocol(
+                "agent_requests_not_quiescent: active tool request did not drain".to_string(),
+            ));
+        }
+        let active_terminals = self.shared.terminals.active_terminals();
+        if !active_terminals.is_empty() {
+            let detail = format!(
+                "terminals_not_quiescent: {} active terminal(s)",
+                active_terminals.len()
+            );
+            let _ = self.shared.store.record_audit(
+                Some(attempt.attempt_id.clone()),
+                "stop_boundary",
+                "rejected:terminals_not_quiescent",
+                detail.clone(),
+            );
+            return Err(RunnerError::Protocol(detail));
+        }
+        let session_shutdown_confirmed = self.shutdown_agent_session();
+        if !session_shutdown_confirmed {
+            let _ = self.shared.store.record_audit(
+                Some(attempt.attempt_id.clone()),
+                "stop_boundary",
+                "rejected:agent_session_not_quiescent",
+                "agent process/readers did not confirm shutdown before snapshot".to_string(),
+            );
+            return Err(RunnerError::Protocol(
+                "agent_session_not_quiescent: refused to snapshot workspace".to_string(),
+            ));
+        }
         let workspace = attempt.workspace_path();
-        let snapshot = read_workspace_snapshot(&workspace)?;
+        if let Err(err) = validate_workspace_no_symlinks(&workspace) {
+            let _ = self.shared.store.record_audit(
+                Some(attempt.attempt_id.clone()),
+                "stop_boundary",
+                "rejected:workspace_symlink_denied",
+                err.to_string(),
+            );
+            return Err(err);
+        }
+        if let Err(err) = validate_workspace_no_writers(&workspace) {
+            let _ = self.shared.store.record_audit(
+                Some(attempt.attempt_id.clone()),
+                "stop_boundary",
+                "rejected:workspace_writer_denied",
+                err.to_string(),
+            );
+            return Err(err);
+        }
+        let snapshot = match read_workspace_snapshot(&workspace) {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                let _ = self.shared.store.record_audit(
+                    Some(attempt.attempt_id.clone()),
+                    "stop_boundary",
+                    "rejected:workspace_snapshot_failed",
+                    err.to_string(),
+                );
+                return Err(err);
+            }
+        };
+        if let Err(err) = validate_workspace_no_symlinks(&workspace) {
+            let _ = self.shared.store.record_audit(
+                Some(attempt.attempt_id.clone()),
+                "stop_boundary",
+                "rejected:workspace_symlink_denied",
+                err.to_string(),
+            );
+            return Err(err);
+        }
+        if let Err(err) = validate_workspace_no_writers(&workspace) {
+            let _ = self.shared.store.record_audit(
+                Some(attempt.attempt_id.clone()),
+                "stop_boundary",
+                "rejected:workspace_writer_denied",
+                err.to_string(),
+            );
+            return Err(err);
+        }
+        let snapshot_again = match read_workspace_snapshot(&workspace) {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                let _ = self.shared.store.record_audit(
+                    Some(attempt.attempt_id.clone()),
+                    "stop_boundary",
+                    "rejected:workspace_snapshot_failed",
+                    err.to_string(),
+                );
+                return Err(err);
+            }
+        };
+        if snapshot != snapshot_again {
+            let _ = self.shared.store.record_audit(
+                Some(attempt.attempt_id.clone()),
+                "stop_boundary",
+                "rejected:workspace_changed_during_snapshot",
+                "workspace snapshot changed between consecutive stable reads".to_string(),
+            );
+            return Err(RunnerError::Protocol(
+                "workspace_changed_during_snapshot".to_string(),
+            ));
+        }
         let artifacts = snapshot_artifacts(&snapshot);
         let workspace_digest = artifacts_digest(&artifacts);
-        if let Some(mut session) = self.session.take() {
-            session.shutdown();
-        }
         let current = self
             .shared
             .store
             .attempt()
             .map(|record| record.state)
-            .unwrap_or(RuntimeState::Running);
+            .unwrap_or(RuntimeState::Stopping);
         if current != RuntimeState::Stopped {
             if current != RuntimeState::Stopping {
                 self.shared
@@ -1205,14 +1529,36 @@ impl Runner {
             .attempt()
             .ok_or(RunnerError::NoActiveAttempt)?;
         let host = self.shared.active_host();
-        if let Some(mut session) = self.session.take() {
-            let _ = session.session_cancel();
-            session.shutdown();
-        }
+        let boundary = self.shared.store.enter_stop_boundary(
+            &attempt.attempt_id,
+            StopBoundaryKind::Cancel,
+            &format!("runner_cancel_attempt: {reason}"),
+        )?;
         let stop_evidences = match host.as_ref() {
-            Some(host) => host.terminate_all_terminals(),
+            Some(host) => {
+                host.mark_stop_boundary();
+                host.terminate_all_terminals(&format!("runner_cancel_attempt: {reason}"))
+            }
             None => self.shared.terminals.kill_all(),
         };
+        let requests_quiescent = match host.as_ref() {
+            Some(host) => host.wait_requests_quiescent(Duration::from_millis(5_000)),
+            None => true,
+        };
+        if let Some(session) = self.session.as_ref() {
+            let _ = session.session_cancel();
+        }
+        let session_shutdown_confirmed = self.shutdown_agent_session();
+        if !requests_quiescent || !session_shutdown_confirmed {
+            let _ = self.shared.store.record_audit(
+                Some(attempt.attempt_id.clone()),
+                "stop_boundary",
+                "warning:cancel_quiescence_unconfirmed",
+                format!(
+                    "requests_quiescent={requests_quiescent} session_shutdown_confirmed={session_shutdown_confirmed}"
+                ),
+            );
+        }
         let mut report_error: Option<crate::client::ClientError> = None;
         if report_to_controller {
             let body = CancelStatusBody {
@@ -1231,31 +1577,14 @@ impl Runner {
                 report_error = Some(err);
             }
         }
-        let current = self
-            .shared
-            .store
-            .attempt()
-            .map(|record| record.state)
-            .unwrap_or(RuntimeState::Stopping);
-        if current != RuntimeState::Stopping && current != RuntimeState::Stopped {
-            self.shared
-                .store
-                .transition_attempt(&attempt.attempt_id, RuntimeState::Stopping)?;
-        }
-        let applying = self
-            .shared
-            .store
-            .effects_with_state(EffectState::Applying);
-        for record in applying {
-            let reason_text = format!("runner_cancel_attempt: {reason}");
-            let _ = self.shared.store.mark_effect_unknown(
-                &record.operation_id,
-                &reason_text,
-                record.stop_evidence.clone(),
-            );
-        }
         let pending_reviews = self.shared.store.pending_reviews();
-        let all_stopped = stop_evidences.iter().all(|evidence| evidence.stop_confirmed);
+        let active_terminals = self.shared.terminals.active_terminals().len();
+        let all_stopped = stop_evidences
+            .iter()
+            .all(|evidence| evidence.stop_confirmed)
+            && requests_quiescent
+            && session_shutdown_confirmed
+            && active_terminals == 0;
         let status = if all_stopped && pending_reviews.is_empty() {
             CancelStatusReport::ExitConfirmed
         } else {
@@ -1286,9 +1615,18 @@ impl Runner {
                     "status": status,
                     "stop_evidences": stop_evidences,
                     "pending_reviews": pending_reviews.len(),
+                    "unknown_effects": boundary.unknown_effects.len(),
+                    "requests_quiescent": requests_quiescent,
+                    "session_shutdown_confirmed": session_shutdown_confirmed,
                 }),
             );
         }
+        let current = self
+            .shared
+            .store
+            .attempt()
+            .map(|record| record.state)
+            .unwrap_or(RuntimeState::Stopping);
         if current != RuntimeState::Stopped {
             self.shared
                 .store
@@ -1302,7 +1640,11 @@ impl Runner {
         Ok(CancelOutcome {
             attempt_id: attempt.attempt_id,
             stop_evidences,
-            exit_status: if report_to_controller { Some(status) } else { None },
+            exit_status: if report_to_controller {
+                Some(status)
+            } else {
+                None
+            },
             pending_reviews,
         })
     }
@@ -1321,7 +1663,37 @@ impl Runner {
             .execution_result
             .clone()
             .ok_or_else(|| RunnerError::Protocol("attempt has no result to export".to_string()))?;
-        let snapshot = read_workspace_snapshot(Path::new(&result.workspace))?;
+        let workspace = Path::new(&result.workspace);
+        if let Err(err) = validate_workspace_no_symlinks(workspace) {
+            let _ = self.shared.store.record_audit(
+                Some(attempt.attempt_id.clone()),
+                "export",
+                "rejected:workspace_symlink_denied",
+                err.to_string(),
+            );
+            return Err(err);
+        }
+        if let Err(err) = validate_workspace_no_writers(workspace) {
+            let _ = self.shared.store.record_audit(
+                Some(attempt.attempt_id.clone()),
+                "export",
+                "rejected:workspace_writer_denied",
+                err.to_string(),
+            );
+            return Err(err);
+        }
+        let snapshot = match read_workspace_snapshot(workspace) {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                let _ = self.shared.store.record_audit(
+                    Some(attempt.attempt_id.clone()),
+                    "export",
+                    "rejected:workspace_snapshot_failed",
+                    err.to_string(),
+                );
+                return Err(err);
+            }
+        };
         let mut files = serde_json::Map::new();
         for (path, bytes) in snapshot {
             let text = String::from_utf8(bytes).map_err(|_| {
@@ -1355,13 +1727,173 @@ impl Drop for Runner {
     }
 }
 
-pub fn read_workspace_snapshot(
-    workspace: &Path,
-) -> Result<BTreeMap<String, Vec<u8>>, RunnerError> {
+pub fn read_workspace_snapshot(workspace: &Path) -> Result<BTreeMap<String, Vec<u8>>, RunnerError> {
+    validate_workspace_no_symlinks(workspace)?;
     let mut out = BTreeMap::new();
     let root = workspace.to_path_buf();
     walk_workspace(&root, workspace, &mut out)?;
     Ok(out)
+}
+
+pub fn validate_workspace_no_symlinks(workspace: &Path) -> Result<(), RunnerError> {
+    let root_meta = std::fs::symlink_metadata(workspace)
+        .map_err(|e| RunnerError::Io(format!("stat {}: {e}", workspace.display())))?;
+    if root_meta.file_type().is_symlink() {
+        return Err(RunnerError::Io(format!(
+            "workspace_symlink_denied: {}",
+            workspace.display()
+        )));
+    }
+    fn recurse(current: &Path) -> Result<(), RunnerError> {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(current)
+            .map_err(|e| RunnerError::Io(format!("read_dir {}: {e}", current.display())))?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .collect();
+        entries.sort();
+        for path in entries {
+            let metadata = std::fs::symlink_metadata(&path)
+                .map_err(|e| RunnerError::Io(format!("stat {}: {e}", path.display())))?;
+            if metadata.file_type().is_symlink() {
+                return Err(RunnerError::Io(format!(
+                    "workspace_symlink_denied: {}",
+                    path.display()
+                )));
+            }
+            if metadata.is_dir() {
+                recurse(&path)?;
+            }
+        }
+        Ok(())
+    }
+    recurse(workspace)
+}
+
+pub fn validate_workspace_no_writers(workspace: &Path) -> Result<(), RunnerError> {
+    let root = std::fs::canonicalize(workspace)
+        .map_err(|e| RunnerError::Io(format!("canonicalize {}: {e}", workspace.display())))?;
+    let pids = workspace_writer_pids(&root)?;
+    if !pids.is_empty() {
+        return Err(RunnerError::Protocol(format!(
+            "workspace_writer_denied: pids={pids:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn path_within_root(target: &Path, root: &Path) -> bool {
+    target == root || target.starts_with(root)
+}
+
+#[cfg(target_os = "linux")]
+fn workspace_writer_pids(root: &Path) -> Result<Vec<u32>, RunnerError> {
+    let self_pid = std::process::id();
+    let mut pids = Vec::new();
+    let proc_dir = std::fs::read_dir("/proc")
+        .map_err(|e| RunnerError::Protocol(format!("workspace_quiescence_check_failed: {e}")))?;
+    for entry in proc_dir.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        // Skip zombies and kernel threads which cannot hold workspace writers.
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(state) = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.trim().chars().next())
+            {
+                if state == 'Z' {
+                    continue;
+                }
+            }
+        }
+        let mut matched = false;
+        if let Ok(cwd) = std::fs::read_link(format!("/proc/{pid}/cwd")) {
+            if path_within_root(&cwd, root) {
+                matched = true;
+            }
+        }
+        if !matched {
+            if let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
+                for fd in fds.flatten() {
+                    if let Ok(target) = std::fs::read_link(fd.path()) {
+                        if path_within_root(&target, root) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if matched {
+            pids.push(pid);
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    Ok(pids)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn workspace_writer_pids(root: &Path) -> Result<Vec<u32>, RunnerError> {
+    let self_pid = std::process::id();
+    let output = std::process::Command::new("/usr/sbin/lsof")
+        .arg("-nP")
+        .arg("-F")
+        .arg("pcn")
+        .arg("+D")
+        .arg(root)
+        .output()
+        .or_else(|_| {
+            std::process::Command::new("lsof")
+                .arg("-nP")
+                .arg("-F")
+                .arg("pcn")
+                .arg("+D")
+                .arg(root)
+                .output()
+        })
+        .map_err(|e| {
+            RunnerError::Protocol(format!(
+                "workspace_quiescence_check_failed: lsof unavailable: {e}"
+            ))
+        })?;
+    let status_one_ok = output.status.code() == Some(1) && output.stderr.is_empty();
+    if !output.status.success() && !status_one_ok {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(RunnerError::Protocol(format!(
+            "workspace_quiescence_check_failed: lsof status {} {stderr}",
+            output.status
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut current_pid: Option<u32> = None;
+    let mut pids = Vec::new();
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix('p') {
+            current_pid = rest.parse::<u32>().ok();
+        } else if let Some(path) = line.strip_prefix('n') {
+            if let Some(pid) = current_pid {
+                if pid != self_pid && path_within_root(Path::new(path), root) {
+                    pids.push(pid);
+                }
+            }
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    Ok(pids)
+}
+
+#[cfg(not(unix))]
+fn workspace_writer_pids(_root: &Path) -> Result<Vec<u32>, RunnerError> {
+    Err(RunnerError::Protocol(
+        "workspace_quiescence_check_failed: unsupported platform".to_string(),
+    ))
 }
 
 fn walk_workspace(

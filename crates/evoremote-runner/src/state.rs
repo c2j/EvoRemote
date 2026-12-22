@@ -3,21 +3,56 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use evoremote_protocol::e2::SideEffectClass;
 use evoremote_protocol::{
-    AttemptId, ExecutionId, IntentId, MigrationId, OperationId, PlatformInstanceId, RunnerId, TaskId,
+    AttemptId, ExecutionId, IntentId, MigrationId, OperationId, PlatformInstanceId, RunnerId,
+    TaskId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::RunnerError;
-use crate::fsutil::{ensure_private_dir, now_unix_ms, random_hex, write_private_atomic};
+use crate::fsutil::{
+    ensure_private_dir, json_depth, now_unix_ms, random_hex, write_private_atomic,
+};
 use crate::runtime::{RuntimeState, check_transition};
 
 pub const RUNNER_STATE_SCHEMA_VERSION: u32 = 1;
 pub const STATE_FILE: &str = "state.json";
 pub const LOCK_FILE: &str = "owner.lock";
+pub const MAX_STATE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_STATE_JSON_DEPTH: usize = 48;
+pub const MAX_EVENT_PAYLOAD_BYTES: usize = 256 * 1024;
+pub const MAX_EVENT_PAYLOAD_DEPTH: usize = 32;
+pub const MAX_AUDIT_DETAIL_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopBoundaryKind {
+    Finish,
+    Cancel,
+    Fault,
+}
+
+impl StopBoundaryKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StopBoundaryKind::Finish => "finish",
+            StopBoundaryKind::Cancel => "cancel",
+            StopBoundaryKind::Fault => "fault",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StopBoundaryOutcome {
+    pub attempt: AttemptRecord,
+    pub transition: Option<(RuntimeState, RuntimeState)>,
+    pub unknown_effects: Vec<EffectRecord>,
+    pub rejected_dispatch_pending: Vec<OperationId>,
+    pub reviews: Vec<EffectReview>,
+}
 
 pub fn side_effect_class_str(class: SideEffectClass) -> &'static str {
     match class {
@@ -44,7 +79,6 @@ pub struct ExecutionResult {
     pub workspace_digest: String,
     pub completed_at_unix_ms: u64,
 }
-
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -254,6 +288,18 @@ pub struct RecoveryResult {
     pub frozen: bool,
 }
 
+fn truncate_utf8(mut text: String, limit: usize) -> String {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut boundary = limit;
+    while boundary > 0 && !text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    text.truncate(boundary);
+    text
+}
+
 fn push_audit(
     candidate: &mut RunnerState,
     attempt_id: Option<AttemptId>,
@@ -269,9 +315,40 @@ fn push_audit(
         attempt_id,
         operation: operation.to_string(),
         outcome: outcome.to_string(),
-        detail,
+        detail: truncate_utf8(detail, MAX_AUDIT_DETAIL_BYTES),
         occurred_at_unix_ms: now,
     });
+}
+
+fn validate_event_payload(payload: &Value) -> Result<(), String> {
+    if json_depth(payload) > MAX_EVENT_PAYLOAD_DEPTH {
+        return Err(format!(
+            "event payload depth limit exceeded ({MAX_EVENT_PAYLOAD_DEPTH})"
+        ));
+    }
+    let size = serde_json::to_vec(payload)
+        .map(|bytes| bytes.len())
+        .map_err(|e| format!("event payload serialization failed: {e}"))?;
+    if size > MAX_EVENT_PAYLOAD_BYTES {
+        return Err(format!(
+            "event payload size limit exceeded ({MAX_EVENT_PAYLOAD_BYTES})"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_state_limits(state: &RunnerState) -> Result<(), String> {
+    for event in &state.events {
+        validate_event_payload(&event.payload)?;
+    }
+    for audit in &state.audits {
+        if audit.detail.len() > MAX_AUDIT_DETAIL_BYTES {
+            return Err(format!(
+                "audit detail limit exceeded ({MAX_AUDIT_DETAIL_BYTES})"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn push_event_record(
@@ -343,12 +420,34 @@ impl RunnerStore {
         let lock = acquire_owner_lock(dir)?;
         let state_path = dir.join(STATE_FILE);
         let state = if state_path.exists() {
+            let metadata = fs::metadata(&state_path).map_err(|e| {
+                RunnerError::StateCorrupt(format!("cannot stat {}: {e}", state_path.display()))
+            })?;
+            if metadata.len() > MAX_STATE_BYTES as u64 {
+                return Err(RunnerError::StateCorrupt(format!(
+                    "state file size {} exceeds limit {MAX_STATE_BYTES}",
+                    metadata.len()
+                )));
+            }
             let bytes = fs::read(&state_path).map_err(|e| {
                 RunnerError::StateCorrupt(format!("cannot read {}: {e}", state_path.display()))
             })?;
-            let parsed: RunnerState = serde_json::from_slice(&bytes).map_err(|e| {
-                RunnerError::StateCorrupt(format!("invalid state json: {e}"))
-            })?;
+            if bytes.len() > MAX_STATE_BYTES {
+                return Err(RunnerError::StateCorrupt(format!(
+                    "state file size {} exceeds limit {MAX_STATE_BYTES}",
+                    bytes.len()
+                )));
+            }
+            let value: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| RunnerError::StateCorrupt(format!("invalid state json: {e}")))?;
+            if json_depth(&value) > MAX_STATE_JSON_DEPTH {
+                return Err(RunnerError::StateCorrupt(format!(
+                    "state json depth limit exceeded ({MAX_STATE_JSON_DEPTH})"
+                )));
+            }
+            let parsed: RunnerState = serde_json::from_value(value)
+                .map_err(|e| RunnerError::StateCorrupt(format!("invalid state structure: {e}")))?;
+            validate_state_limits(&parsed).map_err(|reason| RunnerError::StateCorrupt(reason))?;
             if parsed.schema_version != RUNNER_STATE_SCHEMA_VERSION {
                 return Err(RunnerError::StateCorrupt(format!(
                     "unsupported schema_version {}",
@@ -364,8 +463,8 @@ impl RunnerStore {
             parsed
         } else {
             let state = RunnerState::new(runner_id, random_hex(16));
-            let bytes = serde_json::to_vec(&state)
-                .map_err(|e| RunnerError::Persistence(e.to_string()))?;
+            let bytes =
+                serde_json::to_vec(&state).map_err(|e| RunnerError::Persistence(e.to_string()))?;
             write_private_atomic(dir, STATE_FILE, &bytes)
                 .map_err(|e| RunnerError::Persistence(e.to_string()))?;
             state
@@ -422,21 +521,11 @@ impl RunnerStore {
     }
 
     pub fn audits(&self) -> Vec<RunnerAudit> {
-        self.inner
-            .lock()
-            .expect("store mutex")
-            .state
-            .audits
-            .clone()
+        self.inner.lock().expect("store mutex").state.audits.clone()
     }
 
     pub fn events(&self) -> Vec<LocalEvent> {
-        self.inner
-            .lock()
-            .expect("store mutex")
-            .state
-            .events
-            .clone()
+        self.inner.lock().expect("store mutex").state.events.clone()
     }
 
     pub fn is_frozen(&self) -> bool {
@@ -464,8 +553,15 @@ impl RunnerStore {
         if guard.blocked {
             return Err(RunnerError::PersistenceBlocked);
         }
-        let bytes = serde_json::to_vec(&candidate)
-            .map_err(|e| RunnerError::Persistence(e.to_string()))?;
+        validate_state_limits(&candidate).map_err(|reason| RunnerError::Protocol(reason))?;
+        let bytes =
+            serde_json::to_vec(&candidate).map_err(|e| RunnerError::Persistence(e.to_string()))?;
+        if bytes.len() > MAX_STATE_BYTES {
+            return Err(RunnerError::Persistence(format!(
+                "state size {} exceeds limit {MAX_STATE_BYTES}",
+                bytes.len()
+            )));
+        }
         match write_private_atomic(&guard.dir, STATE_FILE, &bytes) {
             Ok(()) => {
                 guard.state = candidate;
@@ -520,7 +616,10 @@ impl RunnerStore {
             Some(attempt_id.clone()),
             "attempt",
             "applied",
-            format!("created attempt {} epoch {}", record.attempt_id, record.execution_epoch),
+            format!(
+                "created attempt {} epoch {}",
+                record.attempt_id, record.execution_epoch
+            ),
             now,
         );
         push_event_record(
@@ -667,7 +766,11 @@ impl RunnerStore {
         }
         attempt.restore_summary = Some(summary);
         attempt.updated_at_unix_ms = now;
-        if !candidate.imported_sessions.iter().any(|id| id == session_id) {
+        if !candidate
+            .imported_sessions
+            .iter()
+            .any(|id| id == session_id)
+        {
             candidate.imported_sessions.push(session_id.to_string());
         }
         let updated = attempt.clone();
@@ -795,12 +898,241 @@ impl RunnerStore {
         Ok(true)
     }
 
+    pub fn attach_unknown_stop_evidence(
+        &self,
+        operation_id: &OperationId,
+        stop_evidence: Value,
+    ) -> Result<EffectRecord, RunnerError> {
+        validate_event_payload(&stop_evidence).map_err(RunnerError::Protocol)?;
+        let now = self.now();
+        let mut guard = self.inner.lock().expect("store mutex");
+        let mut candidate = guard.state.clone();
+        let record = Self::locate_effect(&mut candidate, operation_id)?;
+        if record.state != EffectState::UnknownRequiresReview {
+            return Err(RunnerError::Protocol(format!(
+                "effect {operation_id} not unknown_requires_review (is {})",
+                record.state.as_str()
+            )));
+        }
+        record.stop_evidence = Some(stop_evidence);
+        record.updated_at_unix_ms = now;
+        let attempt_id = record.attempt_id.clone();
+        let updated = record.clone();
+        push_audit(
+            &mut candidate,
+            Some(attempt_id),
+            "effect_review",
+            "applied",
+            format!("{operation_id} stop_evidence_attached"),
+            now,
+        );
+        self.persist_candidate(&mut guard, candidate)?;
+        Ok(updated)
+    }
+
+    pub fn enter_stop_boundary(
+        &self,
+        attempt_id: &AttemptId,
+        kind: StopBoundaryKind,
+        reason: &str,
+    ) -> Result<StopBoundaryOutcome, RunnerError> {
+        let now = self.now();
+        let mut guard = self.inner.lock().expect("store mutex");
+        let mut candidate = guard.state.clone();
+        let Some(attempt) = candidate.attempt.as_ref() else {
+            return Err(RunnerError::NoActiveAttempt);
+        };
+        if &attempt.attempt_id != attempt_id {
+            return Err(RunnerError::AttemptNotFound(attempt_id.to_string()));
+        }
+        let from = attempt.state;
+        let has_applying = candidate.effects.iter().any(|record| {
+            &record.attempt_id == attempt_id && record.state == EffectState::Applying
+        });
+        let has_unknown = candidate.effects.iter().any(|record| {
+            &record.attempt_id == attempt_id && record.state == EffectState::UnknownRequiresReview
+        });
+        let next = match kind {
+            StopBoundaryKind::Finish => match from {
+                RuntimeState::Running | RuntimeState::WaitingApproval => {
+                    if has_applying || has_unknown {
+                        RuntimeState::Blocked
+                    } else {
+                        RuntimeState::Stopping
+                    }
+                }
+                RuntimeState::Blocked => RuntimeState::Blocked,
+                RuntimeState::Stopping => RuntimeState::Stopping,
+                RuntimeState::Stopped => {
+                    return Err(RunnerError::Protocol(format!(
+                        "attempt {attempt_id} already stopped"
+                    )));
+                }
+            },
+            StopBoundaryKind::Cancel => match from {
+                RuntimeState::Running | RuntimeState::WaitingApproval | RuntimeState::Blocked => {
+                    RuntimeState::Stopping
+                }
+                RuntimeState::Stopping => RuntimeState::Stopping,
+                RuntimeState::Stopped => {
+                    return Err(RunnerError::Protocol(format!(
+                        "attempt {attempt_id} already stopped"
+                    )));
+                }
+            },
+            StopBoundaryKind::Fault => match from {
+                RuntimeState::Running | RuntimeState::WaitingApproval => RuntimeState::Blocked,
+                RuntimeState::Blocked => RuntimeState::Blocked,
+                RuntimeState::Stopping => RuntimeState::Stopping,
+                RuntimeState::Stopped => {
+                    return Err(RunnerError::Protocol(format!(
+                        "attempt {attempt_id} already stopped"
+                    )));
+                }
+            },
+        };
+        let mut transition = None;
+        if next != from {
+            if check_transition(from, next).is_err() {
+                push_audit(
+                    &mut candidate,
+                    Some(attempt_id.clone()),
+                    "runtime_transition",
+                    "rejected:runtime_transition_denied",
+                    format!("{from} -> {next} (stop_boundary:{})", kind.as_str()),
+                    now,
+                );
+                self.persist_candidate(&mut guard, candidate)?;
+                return Err(RunnerError::IllegalTransition { from, to: next });
+            }
+            if let Some(attempt) = candidate.attempt.as_mut() {
+                attempt.state = next;
+                attempt.updated_at_unix_ms = now;
+            }
+            transition = Some((from, next));
+            push_audit(
+                &mut candidate,
+                Some(attempt_id.clone()),
+                "runtime_transition",
+                "applied",
+                format!("{from} -> {next} (stop_boundary:{})", kind.as_str()),
+                now,
+            );
+            push_event_record(
+                &mut candidate,
+                Some(attempt_id.clone()),
+                "runtime_state_changed",
+                serde_json::json!({
+                    "from": from,
+                    "to": next,
+                    "reason": format!("stop_boundary:{}", kind.as_str()),
+                }),
+                now,
+            );
+        }
+        if matches!(kind, StopBoundaryKind::Fault) || next == RuntimeState::Blocked {
+            if let Some(attempt) = candidate.attempt.as_mut() {
+                attempt.last_error = Some(reason.to_string());
+                attempt.updated_at_unix_ms = now;
+            }
+        }
+        let mut unknown_effects = Vec::new();
+        let mut rejected_dispatch_pending = Vec::new();
+        for index in 0..candidate.effects.len() {
+            if &candidate.effects[index].attempt_id != attempt_id {
+                continue;
+            }
+            let state = candidate.effects[index].state;
+            let operation_id = candidate.effects[index].operation_id.clone();
+            match state {
+                EffectState::Applying => {
+                    let class = candidate.effects[index].class;
+                    candidate.effects[index].state = EffectState::UnknownRequiresReview;
+                    candidate.effects[index].effect_status = "unknown_requires_review".to_string();
+                    candidate.effects[index].review_decision =
+                        Some("pending_operator_review".to_string());
+                    candidate.effects[index].zero_increment_claim = false;
+                    candidate.effects[index].error_code =
+                        Some("unknown_effect_requires_review".to_string());
+                    candidate.effects[index].error_message = Some(reason.to_string());
+                    candidate.effects[index].updated_at_unix_ms = now;
+                    push_audit(
+                        &mut candidate,
+                        Some(attempt_id.clone()),
+                        "effect_review",
+                        "rejected:unknown_requires_review",
+                        format!(
+                            "{operation_id} {} stopped at {} boundary: {reason}",
+                            side_effect_class_str(class),
+                            kind.as_str()
+                        ),
+                        now,
+                    );
+                    unknown_effects.push(candidate.effects[index].clone());
+                }
+                EffectState::DispatchPending => {
+                    let class = candidate.effects[index].class;
+                    candidate.effects[index].state = EffectState::Rejected;
+                    candidate.effects[index].effect_status = "rejected_stop_boundary".to_string();
+                    candidate.effects[index].error_code = Some("attempt_stop_boundary".to_string());
+                    candidate.effects[index].error_message = Some(format!(
+                        "rejected at {} boundary before apply: {reason}",
+                        kind.as_str()
+                    ));
+                    candidate.effects[index].updated_at_unix_ms = now;
+                    push_audit(
+                        &mut candidate,
+                        Some(attempt_id.clone()),
+                        "effect",
+                        "rejected:attempt_stop_boundary",
+                        format!(
+                            "{operation_id} {} {}: {reason}",
+                            side_effect_class_str(class),
+                            kind.as_str()
+                        ),
+                        now,
+                    );
+                    rejected_dispatch_pending.push(operation_id);
+                }
+                _ => {}
+            }
+        }
+        push_audit(
+            &mut candidate,
+            Some(attempt_id.clone()),
+            "stop_boundary",
+            "applied",
+            format!("{}: {reason}", kind.as_str()),
+            now,
+        );
+        self.persist_candidate(&mut guard, candidate)?;
+        let state = guard.state.clone();
+        let attempt = state
+            .attempt
+            .clone()
+            .ok_or_else(|| RunnerError::NoActiveAttempt)?;
+        let reviews = state
+            .effects
+            .iter()
+            .filter(|record| record.pending_review())
+            .map(effect_to_review)
+            .collect();
+        Ok(StopBoundaryOutcome {
+            attempt,
+            transition,
+            unknown_effects,
+            rejected_dispatch_pending,
+            reviews,
+        })
+    }
+
     pub fn record_event(
         &self,
         attempt_id: Option<AttemptId>,
         event_type: &str,
         payload: Value,
     ) -> Result<LocalEvent, RunnerError> {
+        validate_event_payload(&payload).map_err(RunnerError::Protocol)?;
         let now = self.now();
         let mut guard = self.inner.lock().expect("store mutex");
         let mut candidate = guard.state.clone();
@@ -822,14 +1154,57 @@ impl RunnerStore {
         candidate.next_effect_sequence = sequence;
         let operation_id = OperationId::new(format!("op-{}-{}", attempt.execution_epoch, sequence))
             .map_err(|e| RunnerError::Protocol(e.to_string()))?;
-        let frozen = candidate.frozen;
+        let rejection = if candidate.frozen {
+            Some((
+                "runner_locally_frozen",
+                format!(
+                    "runner frozen ({}) before dispatch; no side effect was started",
+                    candidate.freeze_reason.clone().unwrap_or_default()
+                ),
+                "rejected_local_freeze",
+                "rejected:runner_locally_frozen",
+            ))
+        } else if let Some(active) = candidate.attempt.as_ref() {
+            if active.attempt_id != attempt.attempt_id || active.state != RuntimeState::Running {
+                Some((
+                    "attempt_not_running",
+                    format!(
+                        "attempt {} is {} (not running); new side-effect dispatch rejected",
+                        active.attempt_id, active.state
+                    ),
+                    "rejected_attempt_not_running",
+                    "rejected:attempt_not_running",
+                ))
+            } else if candidate
+                .effects
+                .iter()
+                .any(|record| record.state == EffectState::UnknownRequiresReview)
+            {
+                Some((
+                    "unknown_effect_requires_review",
+                    "an earlier side effect is unknown and requires operator review; new side-effect dispatch rejected"
+                        .to_string(),
+                    "rejected_unknown_requires_review",
+                    "rejected:unknown_effect_requires_review",
+                ))
+            } else {
+                None
+            }
+        } else {
+            Some((
+                "no_active_attempt",
+                "runner has no active attempt; new side-effect dispatch rejected".to_string(),
+                "rejected_no_active_attempt",
+                "rejected:no_active_attempt",
+            ))
+        };
         let mut record = EffectRecord {
             operation_id: operation_id.clone(),
             attempt_id: attempt.attempt_id.clone(),
             execution_epoch: attempt.execution_epoch,
             class,
             description: description.clone(),
-            state: if frozen {
+            state: if rejection.is_some() {
                 EffectState::Rejected
             } else {
                 EffectState::DispatchPending
@@ -838,46 +1213,41 @@ impl RunnerStore {
             created_at_unix_ms: now,
             updated_at_unix_ms: now,
             outcome: Value::Null,
-            error_code: if frozen {
-                Some("runner_locally_frozen".to_string())
-            } else {
-                None
-            },
-            error_message: if frozen {
-                Some(format!(
-                    "runner frozen ({}) before dispatch; no side effect was started",
-                    candidate.freeze_reason.clone().unwrap_or_default()
-                ))
-            } else {
-                None
-            },
+            error_code: rejection
+                .as_ref()
+                .map(|(code, _, _, _)| (*code).to_string()),
+            error_message: rejection.as_ref().map(|(_, message, _, _)| message.clone()),
             zero_increment_claim: false,
-            effect_status: if frozen {
-                "rejected_local_freeze".to_string()
-            } else {
-                "dispatch_pending".to_string()
-            },
+            effect_status: rejection
+                .as_ref()
+                .map(|(_, _, status, _)| (*status).to_string())
+                .unwrap_or_else(|| "dispatch_pending".to_string()),
             review_decision: None,
             stop_evidence: None,
             root_pid: None,
             pgid: None,
             terminal_id: None,
         };
-        if frozen {
+        if let Some((code, message, _, audit_outcome)) = rejection {
             candidate.effects.push(record.clone());
             push_audit(
                 &mut candidate,
                 Some(attempt.attempt_id.clone()),
                 "effect",
-                "rejected:runner_locally_frozen",
-                format!("{} {} {}", operation_id, side_effect_class_str(class), description),
+                audit_outcome,
+                format!(
+                    "{} {} {}",
+                    operation_id,
+                    side_effect_class_str(class),
+                    description
+                ),
                 now,
             );
             self.persist_candidate(&mut guard, candidate)?;
             return Err(RunnerError::EffectRejected {
-                code: "runner_locally_frozen".to_string(),
+                code: code.to_string(),
                 operation_id: operation_id.to_string(),
-                message: "runner frozen; new side-effect dispatch rejected".to_string(),
+                message,
             });
         }
         record.state = EffectState::DispatchPending;
@@ -887,7 +1257,12 @@ impl RunnerStore {
             Some(attempt.attempt_id.clone()),
             "effect_prepare",
             "applied",
-            format!("{} {} {}", operation_id, side_effect_class_str(class), description),
+            format!(
+                "{} {} {}",
+                operation_id,
+                side_effect_class_str(class),
+                description
+            ),
             now,
         );
         self.persist_candidate(&mut guard, candidate)?;
@@ -914,6 +1289,14 @@ impl RunnerStore {
         let now = self.now();
         let mut guard = self.inner.lock().expect("store mutex");
         let mut candidate = guard.state.clone();
+        if let Some(attempt) = candidate.attempt.as_ref() {
+            if attempt.state != RuntimeState::Running {
+                return Err(RunnerError::Protocol(format!(
+                    "effect {operation_id} cannot enter applying: attempt is {} (stop boundary)",
+                    attempt.state
+                )));
+            }
+        }
         let record = Self::locate_effect(&mut candidate, operation_id)?;
         if record.state != EffectState::DispatchPending {
             return Err(RunnerError::Protocol(format!(
@@ -932,7 +1315,11 @@ impl RunnerStore {
             Some(updated.attempt_id.clone()),
             "effect_dispatch",
             "applied",
-            format!("{} {} accepted_in_flight", operation_id, side_effect_class_str(class)),
+            format!(
+                "{} {} accepted_in_flight",
+                operation_id,
+                side_effect_class_str(class)
+            ),
             now,
         );
         self.persist_candidate(&mut guard, candidate)?;
@@ -1178,7 +1565,11 @@ impl RunnerStore {
             .any(|record| record.state == EffectState::UnknownRequiresReview);
         let mut attempts_blocked = Vec::new();
         if let Some(attempt) = candidate.attempt.clone() {
-            if has_unknown && matches!(attempt.state, RuntimeState::Running | RuntimeState::WaitingApproval)
+            if has_unknown
+                && matches!(
+                    attempt.state,
+                    RuntimeState::Running | RuntimeState::WaitingApproval
+                )
             {
                 if let Ok(()) = check_transition(attempt.state, RuntimeState::Blocked) {
                     let from = attempt.state;
@@ -1256,15 +1647,26 @@ fn acquire_owner_lock(dir: &Path) -> Result<File, RunnerError> {
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
+        // A forked but not yet execed child (e.g. an agent spawn on another
+        // thread) inherits the locked open file description until exec despite
+        // FD_CLOEXEC. Wait out that brief window; a real live owner keeps the
+        // lock past the deadline.
+        let deadline = Instant::now() + Duration::from_millis(50);
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                break;
+            }
             let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
+                return Err(RunnerError::Io(format!("owner lock failed: {err}")));
+            }
+            if Instant::now() >= deadline {
                 return Err(RunnerError::OwnerConflict {
                     dir: dir.display().to_string(),
                 });
             }
-            return Err(RunnerError::Io(format!("owner lock failed: {err}")));
+            std::thread::sleep(Duration::from_micros(100));
         }
     }
     Ok(file)

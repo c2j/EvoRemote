@@ -413,3 +413,48 @@ fn flock_is_released_by_kernel_on_owner_death_and_lock_file_is_retained() {
     drop(store);
     assert!(lock_path.exists(), "holder must not unlink lock file on drop");
 }
+
+#[cfg(unix)]
+#[test]
+fn transient_inherited_lock_from_forked_child_is_waited_out() {
+    let env = common::TestEnv::new("runtime-fork-lock");
+    std::fs::create_dir_all(&env.dir).unwrap();
+    let dir = env.dir.join("runner-state");
+    let store = RunnerStore::open(&dir, common::id("runner-fork-lock")).expect("seed store");
+    let incarnation = store.incarnation();
+
+    // Fork while the lock is held: the child inherits the locked open file
+    // description. FD_CLOEXEC only closes it at exec, which this child never
+    // does, mirroring a forked-but-not-yet-execed agent spawn.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed");
+    if pid == 0 {
+        unsafe {
+            libc::usleep(10_000);
+            libc::_exit(0);
+        }
+    }
+    drop(store);
+
+    let started = std::time::Instant::now();
+    let reopened = RunnerStore::open(&dir, common::id("runner-fork-lock"))
+        .expect("transient inherited lock must be waited out, not reported as live owner");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(5),
+        "open must have waited for the inherited lock to clear"
+    );
+    assert_eq!(reopened.incarnation(), incarnation);
+    drop(reopened);
+    assert!(
+        dir.join("owner.lock").exists(),
+        "lock file must remain after transient owner exits"
+    );
+
+    let mut status = 0;
+    let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+    assert_eq!(waited, pid, "forked child must be reaped");
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "child exit status={status}"
+    );
+}

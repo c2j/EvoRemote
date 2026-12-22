@@ -4,28 +4,29 @@
 - 分支：`c2j/e3-runner`（基线 `f80c70a`；工作树本地提交，不 push）。
 - 范围：`docs/14-production-plan.md` §2 缺口 3——服务器端 Runner：Controller 交接后按持久状态恢复并真正继续执行（启动 ACP session、跑工具、产出结果），对齐 E2 执行权事务/fence/启动意图与 E4 spike 结论（文件/网络在途 unknown-effect、终端可等待/可终止与进程树停止证据）。
 - 边界：Controller 侧只消费不修改；唯一 Controller 改动是 15-r2 明确允许的 recovery credential 不可达路径清理（`execution.rs`）及对应测试/文档；EvoPlugin-Spec 只读；无人值守审批语义（policy 随包/预授予/排队）不在本任务范围；EvoBuddy 未修改。
-- 容器基线测试：`cargo test --workspace`（Docker `evoremote-rust:bookworm`，Linux）**111 passed / 0 failed / 1 ignored**（controller lib 55 passed + 1 ignored、`e2_controller` 23 passed、protocol 10 passed、runner 集成测试 21 passed、doc-tests 2 passed）。
-- 本机宿主事实：见 §7.2（全量宿主复跑命中两个 Controller 侧既有竞态缺陷；已确认根因并报 Coordinator，未越界修改）。
+- 容器基线测试（17-r1 修复后）：`cargo test --workspace`（Docker `evoremote-rust:bookworm`，Linux）**128 passed / 0 failed / 1 ignored**（controller lib 55 passed + 1 ignored、`e2_controller` 23 passed、protocol 10 passed、runner 集成测试 38 passed、doc-tests 2 passed）。
+- 本机宿主事实：见 §6.2（全量宿主复跑命中两个 Controller 侧既有竞态缺陷；17-r1 期间宿主 lifecycle 压力复跑另命中同一 macOS daemon `O_NONBLOCK` 缺陷；均已确认根因并报 Coordinator，未越界修改）。
+- 17-r1 复审（PR #17 RequestChanges）修复：P1-1/P1-2、P2 四项、P3 两项与锁瞬态继承修复见 §3.6/§3.7/§8.1/§11；本轮只改 Runner 侧，Controller/protocol 相对 `2f02d26` 无改动。
 
 ## 1. 代码交付与职责
 
 | 文件 | 内容 |
 |---|---|
-| `Cargo.toml` / `Cargo.lock` | workspace 加入 `crates/evoremote-runner`。 |
-| `crates/evoremote-runner/src/runner.rs` | `Runner` 生命周期核心：`RunnerConfig`/`RunnerShared`、`StartAssignment`、`begin_attempt`（新建/恢复）、`begin_new`/`resume_existing`、`run_prompt`/`run_prompt_text`、`finish_attempt`、`cancel_attempt`、`export_reverse_bundle`、心跳/冻结租约/对账、权限模式配置、`AttemptStart::{Running,BlockedForReview,AlreadyCompleted}`。 |
-| `crates/evoremote-runner/src/client.rs` | `ControllerClient`：Runner 控制通道 HTTP/1.1 环回客户端，Bearer runner credential；`register` 以 pairing token 换取 runner credential；heartbeat/reconcile/start claim+ack/dispatch/event/cancel-status/freeze-report/source-unfreeze；`ClientError` 暴露 HTTP status/code/transport 与冻结判定。 |
-| `crates/evoremote-runner/src/state.rs` | `RunnerStore`：`flock(LOCK_EX \| LOCK_NB)` 单 writer owner lock（持锁不 unlink）、persist-first 候选克隆 + 0700 私有随机目录原子写/fsync/rename、attempt/effects/events/audits 持久化、全部运行期转换经 `transition_attempt` 并持久化拒绝审计、`UnknownRequiresReview`/`UnappliedAfterRestart` 恢复、本地冻结、恢复时进程树清理证据注入。 |
+| `Cargo.toml` / `Cargo.lock` | workspace 加入 `crates/evoremote-runner`；17-r1 为 Runner 增加 `fault-injection` feature 与自引用 dev-dependency（仅测试启用故障注入，生产 lib 无 `arm_crash_after_apply`/`clear_fault` API）。 |
+| `crates/evoremote-runner/src/runner.rs` | `Runner` 生命周期核心：`RunnerConfig`/`RunnerShared`、`StartAssignment`、`begin_attempt`（新建/恢复）、`begin_new`/`resume_existing`、`run_prompt`/`run_prompt_text`（17-r1：ACP 故障统一 Blocked + 在途 effect 未知）、`finish_attempt`（17-r1：停止边界→终止在途终端→确认请求/终端/agent 静止→no-symlink/no-writer/双快照校验）、`cancel_attempt`（17-r1：先边界后关停，有未知效果报 `ExitUnconfirmed`）、`export_reverse_bundle`、心跳/冻结租约/对账（17-r1：响应绑定校验）、权限模式与 loopback 强制配置、`AttemptStart::{Running,BlockedForReview,AlreadyCompleted}`。 |
+| `crates/evoremote-runner/src/client.rs` | `ControllerClient`：Runner 控制通道 HTTP/1.1 环回客户端，Bearer runner credential；`register` 以 pairing token 换取 runner credential；heartbeat/reconcile/start claim+ack/dispatch/event/cancel-status/freeze-report/source-unfreeze；17-r1：所有网络入口强制 loopback，非环回需显式 `allow_non_loopback` opt-in；`ClientError` 暴露 HTTP status/code/transport 与冻结判定。 |
+| `crates/evoremote-runner/src/state.rs` | `RunnerStore`：`flock(LOCK_EX \| LOCK_NB)` 单 writer owner lock（持锁不 unlink；17-r1：fork 后未 exec 子进程瞬态继承锁的 50ms 有界重试）、persist-first 候选克隆 + 0700 私有随机目录原子写/fsync/rename、attempt/effects/events/audits 持久化、全部运行期转换经 `transition_attempt` 并持久化拒绝审计、`UnknownRequiresReview`/`UnappliedAfterRestart` 恢复、本地冻结、恢复时进程树清理证据注入；17-r1：`enter_stop_boundary`（在途 Applying→UnknownRequiresReview、DispatchPending→Rejected、Finish 有未知/在途→Blocked）、事件/审计/状态 JSON 总量与深度上限。 |
 | `crates/evoremote-runner/src/runtime.rs` | 独立于 `MigrationPhase` 的运行期状态集 `Running/WaitingApproval/Blocked/Stopping/Stopped` 与严格转换表 `check_transition`/`allows`/`allowed_next`。 |
 | `crates/evoremote-runner/src/restore.rs` | 交接包恢复链：`validate_package_bytes` 校验、`needs_review` 拒绝、provider/workspace digest 绑定、artifact manifest 解析与重建、路径结构化改写、session 导入安全与 id 冲突拒绝、迁移后 session pack 持久化、`RestoreReport`。 |
-| `crates/evoremote-runner/src/acp.rs` | ACP JSON-RPC 2.0 NDJSON 客户端（子进程 stdin/stdout）：`initialize`、`session/new`、`session/load`、`session/prompt`、`session/cancel`、`session/update`、`session/request_permission`，以及宿主方法 `fs/read_text_file`、`fs/write_text_file`、`terminal/create`/`output`/`wait_for_exit`/`kill`/`release`。 |
-| `crates/evoremote-runner/src/toolhost.rs` | `ToolHost`：ACP 工具请求处理与副作用闸门衔接、`PermissionMode::{FailClosed,AutoApprove,Deny}` 审批处置、审批等待/解决状态转换与审计、`emit_event` 本地+Controller 回传、取消时终止全部终端并附停止证据、完成对应终端 effect。 |
-| `crates/evoremote-runner/src/effects.rs` | `EffectGate`：本地冻结检查 → 持久化 dispatch intent → Controller dispatch accept → 持久化 Applying → 执行 → 持久化完成；fs 写入/网络请求；`FaultTarget` 崩溃注入（apply 后、回包前）；控制器冻结响应锁存本地冻结。 |
+| `crates/evoremote-runner/src/acp.rs` | ACP JSON-RPC 2.0 NDJSON 客户端（子进程 stdin/stdout）：`initialize`、`session/new`、`session/load`、`session/prompt`、`session/cancel`、`session/update`、`session/request_permission`，以及宿主方法 `fs/read_text_file`、`fs/write_text_file`、`terminal/create`/`output`/`wait_for_exit`/`kill`/`release`；17-r1：输入/输出单行、消息、JSON 深度、updates/notifications 总量与字节、stderr 上限。 |
+| `crates/evoremote-runner/src/toolhost.rs` | `ToolHost`：ACP 工具请求处理与副作用闸门衔接、`PermissionMode::{FailClosed,AutoApprove,Deny}` 审批处置（17-r1：显式 `AcpPermissionOptionKind` 枚举，未知 kind 拒绝并审计，不用名称/子串匹配）、审批等待/解决状态转换与审计、`emit_event` 本地+Controller 回传、停止边界后拒绝新请求/新 terminal、终止全部终端并附停止证据、对应终端 effect 记 `UnknownRequiresReview`（agent kill/release 也记未知而非 Completed）。 |
+| `crates/evoremote-runner/src/effects.rs` | `EffectGate`：本地冻结检查 → 持久化 dispatch intent → Controller dispatch accept → 持久化 Applying → 执行 → 持久化完成；fs 写入/网络请求；17-r1：`FaultTarget`/`FaultInjection`/`arm_crash_after_apply`/`clear_fault` 由 `fault-injection` feature gate（生产 lib 不导出）；控制器冻结响应锁存本地冻结。 |
 | `crates/evoremote-runner/src/terminal.rs` | `TerminalManager`：`pre_exec` 中 `setpgid(0,0)`、输出上限、可等待退出/超时/`kill`、`killpg(SIGKILL)` + 进程表发现后代（含 `setsid` 逃逸）+ 逐 pid 兜底、`process_alive`（Linux zombie 处理）、`terminate_orphaned_tree`、`StopEvidence`。 |
 | `crates/evoremote-runner/src/fsutil.rs` / `error.rs` / `lib.rs` | 时间/hash/私有文件辅助；错误分类；公开 API 与不变式文档。 |
-| `crates/evoremote-runner/src/bin/fake_acp_agent.rs` | 测试用 ACP agent：支持 session/load、prompt、工具调用、权限请求、终端/文件工具与 session updates。 |
+| `crates/evoremote-runner/src/bin/fake_acp_agent.rs` | 测试用 ACP agent：支持 session/load、prompt、工具调用、权限请求、终端/文件工具与 session updates；17-r1 增加长时 terminal wait、丢失 stdout、prompt 错误、agent kill/release 终端、workspace symlink、权限 spoof/unknown kind、超长行/深层消息/update/notification flood 等探针场景。 |
 | `crates/evoremote-runner/src/bin/process_tree_fixture.rs` | 进程树探针 fixture：派生同组子进程与 `setsid` 逃逸后代。 |
 | `crates/evoremote-runner/src/bin/lock_probe.rs` | owner lock 并发/持有者死亡释放探针辅助。 |
-| `crates/evoremote-runner/tests/*.rs` | 21 个 Runner 集成测试：`e2e.rs`(1)、`epoch_fence.rs`(1)、`freeze_reconcile.rs`(2)、`lifecycle.rs`(6)、`runtime_and_lock.rs`(5)、`terminal_tree.rs`(3)、`unknown_effect.rs`(3)。 |
+| `crates/evoremote-runner/tests/*.rs` | 38 个 Runner 集成测试：`e2e.rs`(1)、`epoch_fence.rs`(1)、`freeze_reconcile.rs`(2)、`lifecycle.rs`(6)、`runtime_and_lock.rs`(6)、`runtime_faults.rs`(5)、`security_and_bounds.rs`(7)、`stop_boundary.rs`(4)、`terminal_tree.rs`(3)、`unknown_effect.rs`(3)。 |
 | `crates/evoremote-controller/src/execution.rs` | 仅 15-r2 允许的 recovery credential 不可达路径清理（§5）；无其他 Controller 逻辑改动。 |
 | `crates/evoremote-controller/tests/e2_controller.rs` | 追加 2 个 15-r2 回归测试（共 23 个 E2 集成测试）。 |
 | `docs/15-e2-controller-implementation.md` | “既有测试未删改”措辞修正 + §11 记录 15-r2 清理。 |
@@ -75,7 +76,7 @@
 ### 3.2 锁与并发
 
 - `owner.lock` 使用 `flock(LOCK_EX | LOCK_NB)`；持有者不 unlink，内核在进程死亡时释放；lock 文件保留。
-- 回归：`flock_is_released_by_kernel_on_owner_death_and_lock_file_is_retained`、`owner_lock_allows_at_most_one_writer_under_high_concurrency`（16 线程 × 1200 轮，断言无同时双 owner）、`lifecycle.rs::second_live_runner_on_same_state_dir_is_owner_conflict_and_lock_survives`（第二 `Runner::open` 返回 `OwnerConflict`，首次 drop 后锁文件保留且可重开）。
+- 回归：`flock_is_released_by_kernel_on_owner_death_and_lock_file_is_retained`、`owner_lock_allows_at_most_one_writer_under_high_concurrency`（16 线程 × 1200 轮，断言无同时双 owner）、`transient_inherited_lock_from_forked_child_is_waited_out`（17-r1：fork 未 exec 子进程瞬态继承锁的 50ms 有界等待，见 §3.7）、`lifecycle.rs::second_live_runner_on_same_state_dir_is_owner_conflict_and_lock_survives`（第二 `Runner::open` 返回 `OwnerConflict`，首次 drop 后锁文件保留且可重开）。
 
 ### 3.3 在途效果边界与 unknown-effect（fs / 网络 / terminal）
 
@@ -107,6 +108,28 @@
 - 错误身份拒绝：`wrong_identity_manifest_or_policy_is_rejected_and_audited` —— 重开 Runner 后以错误 attempt/platform/manifest digest/policy version 调用 `begin_attempt`，四次均 `AttemptConflict` 并落 4 条 `start rejected:attempt_conflict` 本地审计；无 session/events/effects 变化，attempt 保持 Running/原 workspace；随后正确 assignment 仍可恢复。
 - Runner 注册与鉴权：`controller_client_register_issues_credential_and_rejects_bad_pairing` —— pairing token 注册返回 tenant/runner_id/incarnation/`rt...` credential，heartbeat 成功；错误 pairing token 返回 status 401、code `unauthenticated`、非 transport 错误。
 
+### 3.6 停止边界、中断工具未知语义与快照静止校验（17-r1 P1-1/P1-2）
+
+- **统一故障映射（P1-1）**：`run_prompt` 的 ACP 超时/中断/失去 stdout/prompt 错误统一走 `block_active_attempt`：`enter_stop_boundary(Fault)` 将运行态经转换表置 `Blocked`，在途 `Applying` effect 置 `UnknownRequiresReview`（`pending_operator_review`、`zero_increment_claim=false`），拒绝后续请求/终端/副作用与 finish/继续执行；关闭终端树与 agent session，发出 `attempt_blocked`，清 active 并停心跳。若 prompt 返回后已有 pending review 或状态已 Blocked，也走同一路径并返回 `BlockedForReview`。
+- **停止边界先于关停（P1-2）**：`enter_stop_boundary` 在关停 agent/终端前持久化边界：
+  - `Finish`：存在 `Applying`/`UnknownRequiresReview` 时转 `Blocked` 并标记未知；仅无在途/未知时转 `Stopping`；
+  - `Cancel`：转 `Stopping`，在途 `Applying` 同样置未知，待复核；有未知/pending review 或静止未确认时取消报告 `ExitUnconfirmed` 而非 `ExitConfirmed`；
+  - `Fault`：转 `Blocked`；所有边界统一拒绝 `DispatchPending`（`Rejected`）并落审计。
+- `terminate_all_terminals` 先取出 terminal→operation 映射再 kill（失败回填，另按 terminal_id 从 `Applying`/`UnknownRequiresReview` effect 兜底），每个被终止终端记 `UnknownRequiresReview` 并附 `StopEvidence`（`stop_confirmed=true`、`alive_after=[]`）；agent 主动 `terminal/kill` 或 `terminal/release` 同样记未知，永不记 `Completed`。
+- **快照前提**：`finish_attempt` 在边界后等待 host 请求静止、确认无 active terminal、确认 agent session/reader 已退出，然后对 workspace 做递归 no-symlink（含 root）、no-writer（Linux `/proc/*/cwd` 与 `/proc/*/fd/*`；mac/Unix `lsof -nP -F pcn +D`）、两次快照一致校验；失败落审计并拒绝 `attempt_completed`。`export_reverse_bundle` 复用同样 no-symlink/no-writer/快照校验并审计拒绝。
+- 回归：`runtime_faults.rs` 5 项（10s ACP 超时 vs 30s terminal wait 长时探针、丢失 stdout、prompt 错误、agent kill 终端、agent release 终端；均断言 Blocked/unknown 记录与停止证据、worker 死亡/静止、无 `attempt_completed`、finish/继续/新 effect 被拒）；`stop_boundary.rs` 4 项（finish 在途终端→未知→Blocked 不完成；cancel 在途终端→未知→`ExitUnconfirmed`；workspace symlink 拒绝并移除后成功；外部 workspace writer 拒绝并停止后成功）。
+- 变异红：§8.1 M7–M11（去掉故障映射、去掉 Finish 边界阻断、强杀终端记 Completed、禁用 symlink 校验、禁用 writer 校验）全部使对应回归测试失败。
+
+### 3.7 安全与资源上限（17-r1 P2/P3）
+
+- **Loopback 强制（P2-1）**：`Runner::open` 拒绝非 loopback `controller_addr` 且不创建/锁定 state dir；`ControllerClient` 所有网络入口（含 `register`）先经 `ensure_loopback`，默认拒绝 `non_loopback_controller_denied`（非 transport 错误），仅显式 `allow_non_loopback=true`/`new_with_loopback_opt_in` opt-in 放行；回归 `security_and_bounds.rs::controller_client_and_runner_require_loopback_unless_explicit_opt_in`，变异 M12 红。
+- **Reconcile 响应绑定（P2-2）**：`reconcile_for` 在清本地冻结前校验 `reconciled=true`、`frozen=false`、`authoritative_epoch` 同时等于请求 epoch 与本地 attempt execution_epoch、`attempt_id` 等于本地 attempt；任何不匹配审计 `rejected:reconcile_response_mismatch`、返回 `Protocol` 且保持本地冻结。回归 `reconcile_validates_response_binding_before_clearing_local_freeze`（伪造服务 4 类坏响应 + 1 个匹配响应），变异 M13 红。
+- **Fault API feature gate（P2-3）**：`evoremote-runner` 新增 `fault-injection` feature，`FaultInjection`/`arm_crash_after_apply`/`clear_fault`/`take_fault` 注入逻辑用 `#[cfg(feature = "fault-injection")]` 隔离；Cargo 仅以自引用 dev-dependency 在测试启用该 feature。独立临时 crate 仅依赖 path 版本时引用 `EffectGate::arm_crash_after_apply` 编译失败 `E0599`（API 不存在）；`cargo check -p evoremote-runner --lib --no-default-features --offline` 无 warning 通过。
+- **ACP/状态总量与深度上限（P2-4）**：`acp.rs` 强制 `MAX_ACP_LINE_BYTES=1MiB`、`MAX_ACP_MESSAGE_BYTES=1MiB`、`MAX_ACP_JSON_DEPTH=48`、`MAX_ACP_UPDATES=256`、`MAX_ACP_UPDATE_BYTES=128KiB`、`MAX_ACP_NOTIFICATIONS=256`、`MAX_ACP_NOTIFICATION_BYTES=128KiB`、stderr 64KiB；`state.rs` 强制 `MAX_STATE_BYTES=8MiB`、`MAX_STATE_JSON_DEPTH=48`、`MAX_EVENT_PAYLOAD_BYTES=256KiB`、`MAX_EVENT_PAYLOAD_DEPTH=32`、`MAX_AUDIT_DETAIL_BYTES=16KiB`（审计 detail 截断）；持久化候选在写盘/应用内存前检查状态总量，拒绝时不改内存/磁盘。回归 `acp_bounds_reject_oversized_line_deep_message_and_oversized_update`、`acp_bounds_reject_update_and_notification_floods`、`state_and_event_limits_reject_oversized_or_deep_payloads_without_mutation`、`state_total_size_limit_rejects_growth_before_disk_or_memory_mutation`；变异 M14–M16 红。
+- **显式权限 kind 枚举（P3-1）**：`AcpPermissionOptionKind` 仅接受 `allow_once`/`allow_always`/`reject_once`/`reject_always`；`AutoApprove` 仅在存在非空 `optionId`、无未知 kind、且 kind 为 allow 时选取；未知 kind 落 `rejected:unknown_permission_kind` 审计、取消并带 `reason=unknown_permission_kind`，不按 name/子串匹配。回归 `auto_approve_uses_explicit_permission_kind_and_rejects_spoof_or_unknown_kinds`（`Allow once` 文本 + `reject_once` kind 不被批准、`allow_everything` 未知 kind 拒绝、正常 `allow_once` 批准），变异 M17 红。
+- **macOS daemon `O_NONBLOCK` 单独立项（P3-2）**：为既有 Controller 缺陷（`daemon.rs` macOS accept 非阻塞继承）在 PR #17 评论建议单独建 issue（不与 #16 混）；本任务不修改 Controller、不自行开 issue，由 Coordinator 立项。
+- **Flock 瞬态继承修复（17-r1 加固）**：`acquire_owner_lock` 对 `LOCK_EX|LOCK_NB` 的 `EWOULDBLOCK` 做 50ms 有界重试（100µs 间隔）；根因是其他线程 fork 但尚未 exec 的子进程在 exec 前持有继承的已锁 open file description（`FD_CLOEXEC` 只在 exec 生效），立即重开可短暂看到锁被占；真实存活 owner 仍返回 `OwnerConflict`。回归 `runtime_and_lock.rs::transient_inherited_lock_from_forked_child_is_waited_out`（父进程持锁 fork，子进程 10ms 后退出，父 drop 后立即重开成功且锁文件保留），变异 M18 红；宿主 30 次 lifecycle 压力复跑中 `OwnerConflict` 为 0（另 4 次来自既有 Controller macOS `O_NONBLOCK` EAGAIN）。
+
 ## 4. 测试与验收映射
 
 | 验收要求 | 证据 |
@@ -118,8 +141,14 @@
 | 运行期状态转换表（含 WaitingApproval 进入/退出） | `runtime_and_lock.rs` 2 项 + `lifecycle.rs` 权限测试（§3.1/§3.5） |
 | kill Runner 后按 attempt 语义重启不产生双 writer | `runtime_and_lock.rs` flock 并发 16×1200、`lifecycle.rs` owner conflict/identity conflict、`unknown_effect.rs` 重启恢复、`epoch_fence.rs` 重启重放被拒 |
 | 15-r2 两项非阻塞清理 | 本文件 §5 + `e2_controller.rs` 2 项新回归 + `docs/15` §11 |
-| `cargo test --workspace` 全绿（只增不减） | 容器：111 passed / 1 ignored；新增 Runner 21 集成测试 + Controller 2 回归测试，既有测试未删除弱化（§6/§7） |
-| 变异 ≥3 | 固定 `/tmp` 副本 6 项变异全部红（§8） |
+| 17-r1 P1-1 中断/超时工具映射未知 | `runtime_faults.rs` 5 项（含 10s ACP 超时 vs 30s terminal wait 长时探针）+ 变异 M7 红（§3.6/§8.1） |
+| 17-r1 P1-2 停止边界/快照静止/强杀终端未知 | `stop_boundary.rs` 4 项 + `runtime_faults.rs` kill/release 2 项 + 变异 M8–M11 红（§3.6/§8.1） |
+| 17-r1 P2-1/2/3/4 安全与上限 | `security_and_bounds.rs` 7 项（loopback、reconcile 绑定、权限枚举、4 项 bounds 探针）+ 无 feature 编译失败 `E0599` + 变异 M12–M16 红（§3.7/§8.1） |
+| 17-r1 P3-1 显式权限 kind | `security_and_bounds.rs::auto_approve_uses_explicit_permission_kind_and_rejects_spoof_or_unknown_kinds` + 变异 M17 红（§3.7/§8.1） |
+| 17-r1 P3-2 macOS daemon `O_NONBLOCK` 单独立项 | PR #17 评论建议（不混 #16、不自行开 issue、Controller 未改）（§3.7/§7.1） |
+| 17-r1 锁瞬态继承回归 | `runtime_and_lock.rs::transient_inherited_lock_from_forked_child_is_waited_out` + 变异 M18 红（§3.2/§3.7/§8.1） |
+| `cargo test --workspace` 全绿（只增不减） | 容器：128 passed / 0 failed / 1 ignored；Runner 38 集成测试（新增 17 项 + 既有 21 项，既有测试未删除弱化）（§6/§7） |
+| 变异 ≥3 | 17-r1 新增固定副本 12 项变异全部红（§8.1）；§8 既有 6 项记录保留 |
 | Mars 离线、容器替代与等价范围表 | 容器端到端通过；Mars 显式 BLOCKED，等价边界见 §7.2/§7.3 |
 | `git status` 干净；不 push | 本地提交后核对，详见 §10 |
 
@@ -146,12 +175,13 @@ docker run --rm -v "$PWD":/work:ro -w /work \
   evoremote-rust:bookworm cargo test --workspace
 ```
 
-- 结果：退出码 0；**111 passed / 0 failed / 1 ignored**：
+- 结果（17-r1 最终复跑）：退出码 0；**128 passed / 0 failed / 1 ignored**：
   - `evoremote-controller` lib：55 passed, 1 ignored（既有 ignored 测试保留）；
   - `tests/e2_controller.rs`：23 passed；
   - `evoremote-protocol` lib：10 passed；
-  - `evoremote-runner` 集成测试：21 passed（e2e 1、epoch_fence 1、freeze_reconcile 2、lifecycle 6、runtime_and_lock 5、terminal_tree 3、unknown_effect 3）；
+  - `evoremote-runner` 集成测试：38 passed（e2e 1、epoch_fence 1、freeze_reconcile 2、lifecycle 6、runtime_and_lock 6、runtime_faults 5、security_and_bounds 7、stop_boundary 4、terminal_tree 3、unknown_effect 3）；
   - doc-tests：2 passed。
+- 17-r1 保留既有主链路证据并复跑通过：E2E、epoch/fence/start intent、Docker 全量、flock 16×1200、unknown-effect fs/网络/terminal 恢复；新增 17 项 Runner 回归/探针测试全部在容器 Linux 通过。
 
 ### 6.2 宿主（macOS）事实与已发现 Controller 缺陷
 
@@ -162,11 +192,14 @@ docker run --rm -v "$PWD":/work:ro -w /work \
 
 另：第一次宿主全量运行在 `e2_controller` 失败前已完成 controller lib（55 passed / 1 ignored）；单独运行 `cargo test -p evoremote-controller --test e2_controller` 为 23 passed；Runner 各集成测试在容器 Linux 全量通过，宿主此前各套件单独运行亦通过（本次未以 flake 重跑掩盖失败，按上述根因如实记录）。
 
+17-r1 宿主补充事实：修复前宿主并行 lifecycle 压力可偶发 `Runner::open` 的 `OwnerConflict`（约 1/19），根因与修复见 §3.7 的 flock 瞬态继承；修复后 30 次 lifecycle 压力复跑 `ok=26 other=4 lock=0`，4 次失败全部是上述既有 Controller macOS daemon `O_NONBLOCK`（`acp stdout read failed: Resource temporarily unavailable (os error 35)`），与 Runner 锁修复无关；容器 Linux 下该缺陷不出现且全量 128/0/1 通过。
+
 ## 7. 变更/环境边界、Mars 阻塞与等价范围
 
-### 7.1 15-r2 清理边界
+### 7.1 15-r2 清理边界与 17-r1 改动边界
 
 - Controller 只改 `execution.rs` 的 15-r2 允许路径与对应测试/文档；`daemon.rs`、`session_portability.rs` 等未修改。发现的 daemon/session_portability 缺陷仅报告，不擅改。
+- 17-r1 相对 `2f02d26` 只修改 `crates/evoremote-runner`（含 Cargo feature）与 `Cargo.lock`、`docs/16`；Controller/protocol 无 diff；macOS daemon `O_NONBLOCK` 仅按 P3-2 在 PR #17 评论建议单独立 issue，不自行开 issue、不混入 #16。
 
 ### 7.2 Mars 阻塞标注
 
@@ -200,24 +233,62 @@ docker run --rm -v "$PWD":/work:ro -w /work \
 
 变异 6/6 均被测试捕获（≥3 要求满足）。所有变异只在 `/tmp` 副本注入并已还原，工作树未受影响。
 
+### 8.1 17-r1 新增变异（12/12 红）与 feature gate 编译验证
+
+固定脚本：`/tmp/evoremote-e3-mutation-run.sh`（11 项）与 `/tmp/evoremote-e3-mutation-lock.sh`（锁重试 1 项）；在 Docker 容器内从只读挂载工作树复制到 `/tmp/mut-repo`（排除 `.git`/`target`），仅在容器副本注入并逐项还原，不修改宿主工作树；日志 `/tmp/evoremote-e3-mutation-red-17r1.log`、`/tmp/evoremote-e3-mutation-lock-17r1.log`。
+
+| 编号 | 变异（注入缺陷） | 目标测试 | 结果 |
+|---|---|---|---|
+| M7 | `runner.rs::run_prompt` 故障分支跳过 `block_active_attempt`（不置 Blocked/未知） | `runtime_faults.rs::prompt_error_with_inflight_terminal_blocks_and_marks_unknown` | FAILED：期望 `Blocked` 实际非 Blocked（`runtime_faults.rs:54`） |
+| M8 | `state.rs::enter_stop_boundary` Finish 有在途/未知时转为 `Stopping` 而非 `Blocked` | `stop_boundary.rs::finish_with_inflight_terminal_marks_unknown_blocks_and_never_completes` | FAILED：`finish_attempt` 未返回 `BlockedForReview`（`stop_boundary.rs:79`） |
+| M9 | `toolhost.rs::handle_terminal_kill` 把被 agent 强杀终端记 `Completed` 而非 `UnknownRequiresReview` | `runtime_faults.rs::agent_killed_terminal_requires_review_and_is_never_completed` | FAILED：prompt 未返回 `BlockedForReview`（`runtime_faults.rs:302`） |
+| M10 | 禁用 `validate_workspace_no_symlinks` 与 `walk_workspace` 的 symlink 拒绝 | `stop_boundary.rs::finish_rejects_symlink_in_workspace_and_succeeds_after_removal` | FAILED：finish 未拒绝 symlink（`stop_boundary.rs:309`） |
+| M11 | `validate_workspace_no_writers` 恒返回 `Ok` | `stop_boundary.rs::finish_rejects_external_workspace_writer_and_succeeds_after_writer_stops` | FAILED：finish 未拒绝外部 writer（`stop_boundary.rs:378`） |
+| M12 | `client.rs::ensure_loopback` 恒返回 `Ok` | `security_and_bounds.rs::controller_client_and_runner_require_loopback_unless_explicit_opt_in` | FAILED：`non_loopback_controller_denied` 断言失败（`security_and_bounds.rs:110`） |
+| M13 | `runner.rs::reconcile_for` 不校验响应（`mismatch=None`） | `security_and_bounds.rs::reconcile_validates_response_binding_before_clearing_local_freeze` | FAILED：坏响应未被拒绝（`security_and_bounds.rs:240`） |
+| M14 | `acp.rs::read_bounded_line` 关闭行长度上限判断 | `security_and_bounds.rs::acp_bounds_reject_oversized_line_deep_message_and_oversized_update` | FAILED：未产生预期超长行错误（`security_and_bounds.rs:385`） |
+| M15 | `state.rs::validate_event_payload` 关闭事件 payload 大小上限 | `security_and_bounds.rs::state_and_event_limits_reject_oversized_or_deep_payloads_without_mutation` | FAILED：超限事件未被拒绝（`security_and_bounds.rs:503`） |
+| M16 | `state.rs::persist_candidate` 关闭状态总大小上限检查 | `security_and_bounds.rs::state_total_size_limit_rejects_growth_before_disk_or_memory_mutation` | FAILED：超限增长未被拒绝（`security_and_bounds.rs:629`） |
+| M17 | `toolhost.rs` AutoApprove 选项选择忽略 kind，仅看 `optionId` | `security_and_bounds.rs::auto_approve_uses_explicit_permission_kind_and_rejects_spoof_or_unknown_kinds` | FAILED：`Allow once` 文本 + `reject_once` 被误批准并写盘（`security_and_bounds.rs:304`） |
+| M18 | `state.rs::acquire_owner_lock` 重试窗口降为 0ms | `runtime_and_lock.rs::transient_inherited_lock_from_forked_child_is_waited_out` | FAILED：立即重开返回 `OwnerConflict`（`runtime_and_lock.rs:441`） |
+
+Feature gate 验证：独立临时 crate `/tmp/evoremote-e3-feature-gate-check` 仅以 path 依赖 `evoremote-runner`（未启用 `fault-injection`），引用 `evoremote_runner::EffectGate::arm_crash_after_apply` 编译失败 `E0599`（`no associated function or constant named arm_crash_after_apply`）；`cargo check -p evoremote-runner --lib --no-default-features --offline` 通过且无 warning（日志 `/tmp/evoremote-e3-feature-gate.log`）。
+
 ## 9. 诚实边界与未覆盖项
 
 - **未实现无人值守审批语义**：policy 随包、预授予迁移前 grant+commit 绑 attempt、审批持久队列/次日批量作答属于软缺口另一专章（docs/01 §5.2 设计），本任务未实现；Runner 仅实现运行期 `WaitingApproval` 转换/审计/事件与 `FailClosed`/`AutoApprove`/`Deny` 三种本地权限模式。
 - **L4 边界**：导入恢复的是消息、session/checkpoint、workspace 文件与产物（`session/load`），运行期新写文件在目标工作区产生；不宣称进程现场迁移或 PID/句柄/socket 迁移。
 - **真实 ACP agent 未验证**：测试用 `evoremote-fake-acp-agent` 驱动 ACP JSON-RPC 流程；未与真实 OpenCode 或 EvoBuddy `eb-plugin-acp-agent` 联调。E4 spike 选型建议 `eb-plugin-acp-agent` 会话层；本仓 Runner 为独立 ACP 客户端/工具宿主实现（对齐其协议、工具宿主与进程树证据语义），未直接依赖 EvoBuddy crate，也未修改 EvoBuddy。
 - **未新做 eb-kernel 逐行对照**：本任务没有修改或对照 EvoBuddy `eb-kernel` 源码，不声称 kernel 路径匹配；如需对照义务，应另行按 AGENTS.md 第 17/18 条执行。
-- **宿主双缺口**：macOS 宿主上 Controller `daemon.rs` 非阻塞继承与 `session_portability.rs` 测试临时目录碰撞为既有缺陷（§6.2），未修改；以容器 Linux 全量全绿 + 根因复现记录作为当前验证证据，并已报 Coordinator。
+- **宿主双缺口**：macOS 宿主上 Controller `daemon.rs` 非阻塞继承与 `session_portability.rs` 测试临时目录碰撞为既有缺陷（§6.2），未修改；以容器 Linux 全量全绿 + 根因复现记录作为当前验证证据，并已报 Coordinator。17-r1 期间宿主压力复跑再次命中 `daemon.rs` 同一 `O_NONBLOCK` EAGAIN，按 P3-2 建议单独开 issue（不混 #16），由 Coordinator 立项。
+- **17-r1 平台边界**：workspace no-writer 探针在容器 Linux 走 `/proc/*/cwd` 与 `/proc/*/fd/*` 路径通过；macOS 使用 `lsof -nP -F pcn +D` 的实现存在，但本轮验收证据以容器 Linux 为准，未将 macOS lsof 分支或宿主全量作为验收通过依据。
 - **Mars**：显式 BLOCKED（§7.2），不以容器结果替代 Mars 声明。
 
 ## 10. 交付核对清单
 
-- Runner 核心可恢复执行、工具宿主、事件回传、审批处置、取消、产物导出与反向包导出：已实现并有 21 个集成测试（§1/§2/§3）。
+- Runner 核心可恢复执行、工具宿主、事件回传、审批处置、取消、产物导出与反向包导出：已实现并有 38 个集成测试（§1/§2/§3）。
+- 17-r1 P1-1/P1-2：故障映射 Blocked + 未知 effect、停止边界先于关停、强杀终端记未知、快照静止与 workspace no-symlink/no-writer 校验，新增 9 项回归/探针 + 变异 M7–M11 红（§3.6/§8.1）。
+- 17-r1 P2/P3：loopback 强制、reconcile 绑定校验、fault API feature gate、ACP/事件/审计/状态上限、显式权限 kind 枚举、macOS daemon 缺陷单独 issue 建议，新增 7 项回归/探针 + 变异 M12–M17 红 + 无 feature 编译 `E0599`（§3.7/§8.1）。
+- 17-r1 锁瞬态继承：50ms 有界重试 + 确定性 fork 回归 + 变异 M18 红（§3.7/§8.1）。
 - 容器端到端链路（Controller 交接包 → Runner 恢复执行 → 结果产物 → 模拟回迁数据）：`container_e2e_controller_handoff_runner_resume_execute_reverse_bundle` 通过（§2.1）。
 - E2 epoch/fence/启动意图逐条对接测试：`start_intent_epoch_fence_checks_are_enforced_directly_and_by_runner`（§2.2）。
 - unknown-effect fs/网络各一 + terminal 恢复：`unknown_effect.rs` 3 项通过（§3.3）。
 - 运行期状态转换表回归（含 WaitingApproval 进入/退出）、flock 并发 16×1200、persist-first 回滚/blocked、重启恢复、幂等重放、owner 冲突、权限模式、取消 exit_confirmed：通过（§3）。
 - 15-r2：docs/15 措辞修正 + recovery credential 不可达路径清理 + 旧状态兼容 + 2 回归测试（§5）。
-- 容器 `cargo test --workspace`：111 passed / 0 failed / 1 ignored（§6.1）；宿主复跑发现的两个既有 Controller 缺陷已复现根因并如实报 Coordinator（§6.2）。
-- 变异测试 6/6 捕获（§8）。
+- 容器 `cargo test --workspace`：128 passed / 0 failed / 1 ignored（§6.1）；宿主复跑发现的既有 Controller 缺陷已复现根因并如实报 Coordinator（§6.2）。
+- 变异测试 17-r1 新增 12/12 捕获（§8.1）；§8 既有 6 项记录保留。
 - Mars 离线已标注 BLOCKED + 等价范围表（§7）。
 - 本地提交、不 push；提交前核对 `git status` 无本地工具配置（`.qoder/`、`.workmux*` 等）。
+
+## 11. 17-r1 复审条目与修复对照
+
+| 复审条目 | 修复位置/行为 | 回归与变异证据 |
+|---|---|---|
+| P1-1 ACP 超时/中断/失去 stdout/完成前异常 → Blocked + Applying 未知，禁止 finish/继续 | `runner.rs::run_prompt` → `block_active_attempt`；`enter_stop_boundary(Fault)` | `runtime_faults.rs` 5 项（长时 10s vs 30s）；M7 红 |
+| P1-2 finish/cancel 先建立停止边界，置在途/超时 tool effect 未知，再关停；快照在 agent/终端静止后 + no-symlink/no-writer；强杀终端记未知 | `state.rs::enter_stop_boundary`、`runner.rs::finish_attempt`/`cancel_attempt`、`toolhost.rs::terminate_all_terminals`/`handle_terminal_kill`/`handle_terminal_release` | `stop_boundary.rs` 4 项 + `runtime_faults.rs` 2 项；M8–M11 红 |
+| P2-1 ControllerClient/Runner 环回强制或显式 opt-in | `client.rs::ensure_loopback`、`runner.rs::Runner::open` | `security_and_bounds.rs` loopback 测试；M12 红 |
+| P2-2 reconcile 响应绑定校验 | `runner.rs::reconcile_for` | `security_and_bounds.rs` reconcile 测试；M13 红 |
+| P2-3 `arm_crash_after_apply` feature gate 隔离 | `Cargo.toml` feature + `effects.rs` `#[cfg(feature = "fault-injection")]` | 无 feature 临时 crate 编译 `E0599` + `--no-default-features` check 通过 |
+| P2-4 ACP 输入/output/event/audit/state 总量与深度上限 | `acp.rs` bounds、`state.rs` bounds/候选写前检查 | `security_and_bounds.rs` 4 项 bounds 测试；M14–M16 红 |
+| P3-1 AutoApprove 显式 kind 枚举、拒绝未知 kind | `toolhost.rs::AcpPermissionOptionKind` 与 `handle_permission` | `security_and_bounds.rs` 权限 kind 测试；M17 红 |
+| P3-2 macOS daemon `O_NONBLOCK` 单独立 issue（不混 #16） | 仅在 PR #17 评论建议；未修改 Controller | 评论记录；§6.2/§9 |

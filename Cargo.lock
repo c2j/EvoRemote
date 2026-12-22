@@ -71,6 +71,7 @@ version = "0.1.0"
 dependencies = [
  "evoremote-controller",
  "evoremote-protocol",
+ "evoremote-runner",
  "libc",
  "serde",
  "serde_json",
