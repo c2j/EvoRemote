@@ -1,15 +1,16 @@
-# EvoRemote M1 出口白名单实测方案（首 profile：`opencode-v1-m1-isolated`，rev 6 + 20-r6 修订）
+# EvoRemote M1 出口白名单实测方案（首 profile：`opencode-v1-m1-isolated`，rev 7 文档补正 + 20-r7 修订；脚本/config 保持 rev 6）
 
-- 日期：2026-12-22（**rev 6：20-r6（Owner 亲审）RequestChanges 修订；含 20-r1/20-r2/20-r3/20-r3-recheck/20-r4/20-r5 修订**）
-- 状态：**纯方案 + 可执行脚本草案，供 Owner 审阅**；不接入产品、不修改 Runner/Controller/profile、不实施网络强制。Owner 过目后于 M1 实跑前接入部署。
-- 基线：`origin/main` `1eef50d`（docs/14 rev 3.2 `fb392f5`）；rev 6 基于本分支 rev 5 增量修订；PR#20 保持 OPEN 待 Owner 追认（不合并）。**本分支/PR 的推送状态与远端引用不在文档写死，动态查询**：`git ls-remote origin refs/heads/c2j/m1-gates`、`gh pr view 20 --json headRefOid,state`。
-- 锚点：`docs/14-production-plan.md` §4 M1 安全门禁（**固定选项 b：隔离实验声明**）与 rev 3「出口白名单在首次实跑前实测」要求；docs/14 §2 缺口 5（环境契约/profile）；docs/10（Mars 网络与 provider 实测：`open.bigmodel.cn` / `zai-coding` / `glm-5.3-flash`）；docs/12（Mars 环境与 Secret Service）；docs/15/16（E2/E3 边界）；docs/17 rev 6（审批语义；待 Owner 追认清单见其 §10，本文证据/豁免口径对应 P3-3）。
+- 日期：2026-12-24（**rev 7：20-r7（Owner 亲审）RequestChanges 文档补正；含 20-r1/20-r2/20-r3/20-r3-recheck/20-r4/20-r5/20-r6 修订**）
+- 状态：**纯方案 + 可执行脚本草案，供 Owner 审阅**；不接入产品、不修改 Runner/Controller/profile、不实施网络强制。Owner 过目后于 M1 实跑前接入部署。rev 7 仅文档补正，不改 `probe_egress.py` / `whitelist.m1-isolated.json`。
+- 基线：`origin/main` `1eef50d`（docs/14 rev 3.2 `fb392f5`）；rev 7 基于 rev 6 文档补正；PR#20 保持 OPEN 待 Owner 追认（不合并）。**本分支/PR 的推送状态与远端引用不在文档写死，动态查询**：`git ls-remote origin refs/heads/c2j/m1-gates`、`gh pr view 20 --json headRefOid,state`。
+- 锚点：`docs/14-production-plan.md` §4 M1 安全门禁（**固定选项 b：隔离实验声明**）与 rev 3「出口白名单在首次实跑前实测」要求；docs/14 §2 缺口 5（环境契约/profile）；docs/10（Mars 网络与 provider 实测：`open.bigmodel.cn` / `zai-coding` / `glm-5.3-flash`）；docs/12（Mars 环境与 Secret Service）；docs/15/16（E2/E3 边界）；docs/17 rev 7（审批语义；待 Owner 追认清单见其 §10，本文证据/豁免口径对应 P3-3）。
 - 20-r1 复核全文：`https://github.com/c2j/EvoRemote/pull/20#issuecomment-7940575111`。rev 2 覆盖其中 Blocking #2/#3、Major #4/#5、Minor #7/#8 以及 docs/17 对应的其余项（逐项对照见 docs/17 §11）。
 - 20-r2 复核全文：`https://github.com/c2j/EvoRemote/pull/20#issuecomment-7941828990`。20-r2 覆盖其 Blocking #2（提供 `--evidence-file` 时强制 `--raw-evidence-file` 并校验哈希、缺失原始归档 fail-closed 并退出 64），以及非阻塞项（`--print-digest` 结构校验、attestation 时间界、逐事件摘录哈希无法自动匹配原始归档切片的如实披露）；逐项对照见 docs/17 §12。其中 20-r2 的 7 天相对延迟上限在本 rev 3 已按 20-r3 Blocking #1 删除并替换为真实时钟界。
 - 20-r3 复核全文：`https://github.com/c2j/EvoRemote/pull/20#issuecomment-7943962500`（verdict RequestChanges：3 Blocking + 3 Major + 3 Minor，Owner 全盘采纳）。rev 3 覆盖：证据绑定配置摘要与真实时钟、deny 探针拒绝原因分类与诚实披露、DNS 内部 resolver 限制与基线 kind/钉死旗标、collector_host 规范化与非自证机制评估、summary_denied_count_delta 必需、docs/17 术语统一（删除 `begun_fence_token`）、`_is_safe_token` 形状校验、脚本哈希读失败 fail-closed、刷新 PR#20 描述；逐项对照见 docs/17 §13。
 - 20-r3-recheck 复核全文：`https://github.com/c2j/EvoRemote/pull/20#issuecomment-7945566389`（verdict RequestChanges，残留 Blocking-3、pin 贯穿、PR 描述、证据工作流时序与两个 minor）。本 rev 4 覆盖：硬编码不可裁剪基线（E3 DNS allowlist 协议计数 + A1a/A1b/A2/A3、D1–D19 逐 ID/目标规格）、所有带 pin 语义命令（含 `--self-test`/`--print-script-hash`）失配/格式错误退出 64、两阶段实测工作流（probe 后 attest，window 绑定 probe 起止）、方括号仅允许 IPv6 字面量、`deny_udp_dns` socket 创建错误归 inconclusive、刷新 PR#20 描述；逐项对照见 docs/17 §14。
 - 20-r4 复核全文：`https://github.com/c2j/EvoRemote/pull/20#issuecomment-7946009070`（verdict RequestChanges：2 Blocking + 1 Minor：B1 `--evaluate-report` 接受伪造/陈旧 probe-phase 报告；B2 allowlist 可被扩增 E4 `evil.example:443`；M1 PR 描述/docs 陈旧）。rev 5 覆盖：证据 schema v3 + `delivery.probe_phase_report_sha256` 与阶段 2 保存报告原始字节哈希交叉绑定、phase 报告窗口新鲜度（最小纪元/非未来/最大年龄 1 小时/最长时长 1 小时）与 `generated_at_utc` 窗口约束、case 结果字段与配置用例集合精确校验；allowlist 精确三条目基线 `REQUIRED_ALLOWLIST_SPECS`（E1/E2/E3 精确 ID/host/port/protocol/direction/TLS minimum，拒额外条目）；刷新 PR#20 描述与 docs 现状；逐项对照见 docs/17 §15。
-- 20-r6 复核（Owner 亲审，RequestChanges；F1 Blocking + F2/F3 Major + F5 Minor）：本 rev 6 覆盖：①F1 选择方案 **(b) 阶段 2 活体环境重观测绑定**（阶段 2 重新读取 `/etc/resolv.conf`、代理环境变量、hostname、platform/python，与保存的 probe-phase 报告 `environment` 严格比对；不匹配或 live 代理环境变量非空退出 64；live nameservers/hostname 进入 resolver/collector_host 审计）；②F2 修正 `whitelist.m1-isolated.json` E3 `purpose` 使其与代码精确基线 `127.0.0.11` 一致，并重新计算 `policy_digest`/`config_sha256`（后续若 Mars 实际 resolver 不同，须改代码基线/摘要/pin/脚本哈希并重审，不能仅照旧 purpose 改配置）；③F3 删除 docs/17、docs/18 中写死的 PR 引用/推送状态等易变表述，改为动态查询；④F5 在脚本与 `--self-test` docstring/help 明示其使用合成全绿对，仅作内部一致性/回归校验，不是真实性检查或真探针执行证据；逐项见 docs/17 §16。
+- 20-r6 复核（Owner 亲审，RequestChanges；五项 F1–F5：F1 Blocking + F2/F3/F4 Major + F5 Minor）：本 rev 6 覆盖：①F1 选择方案 **(b) 阶段 2 活体环境重观测绑定**（阶段 2 重新读取 `/etc/resolv.conf`、代理环境变量、hostname、platform/python，与保存的 probe-phase 报告 `environment` 严格比对；不匹配或 live 代理环境变量非空退出 64；live nameservers/hostname 进入 resolver/collector_host 审计）；②F2 修正 `whitelist.m1-isolated.json` E3 `purpose` 使其与代码精确基线 `127.0.0.11` 一致，并重新计算 `policy_digest`/`config_sha256`（后续若 Mars 实际 resolver 不同，须改代码基线/摘要/pin/脚本哈希并重审，不能仅照旧 purpose 改配置）；③F3 删除 docs/17、docs/18 中写死的 PR 引用/推送状态等易变表述，改为动态查询；④F4（`PROBE_PHASE_MAX_AGE_MS=3600000`，1 小时评估窗口过期即阶段 2 退出 64）在 rev 6 对账漏记，rev 7 按 20-r7 仅以文档补正在 §4.3 明确须在 Owner 授权窗口内重跑阶段 1 + 阶段 2；⑤F5 在脚本与 `--self-test` docstring/help 明示其使用合成全绿对，仅作内部一致性/回归校验，不是真实性检查或真探针执行证据；逐项见 docs/17 §16 与本文件 §4.3。
+- 20-r7 复核（Owner 亲审，RequestChanges；0 Blocking / 2 Major / 2 Minor）：本 rev 7 仅文档补正，**不改 `probe_egress.py` / `whitelist.m1-isolated.json`**（脚本哈希与 `--self-test checks=163 failures=0` 保持）：M1 补记 20-r6 F4 并在 §4.3 明确 1 小时过期须在授权窗口内重跑阶段 1 + 阶段 2；M2 在 §3.4/§5.3 明确阶段 2 必须位于同一任务容器或复用固定 `--hostname` 的一次性容器并只读挂入容器外 `deny_evidence.json`/`deny_raw.log`；N1 删除 §2.3 表格空行；N2 同步更新 PR 描述行数与五项口径。
 - 配套脚本草案：
   - `experiments/m1/egress-whitelist/probe_egress.py`（rev 6 + 20-r6 修订，当前 5364 行，脚本哈希 `sha256:65740899503693d5f78d7adba023a97c8b9724822271ebc6473696ef4000aae5`）
   - `experiments/m1/egress-whitelist/whitelist.m1-isolated.json`（4 allow + 24 deny 用例；E3 purpose 与代码基线对齐后 `policy_digest=sha256:02f1905d3d225b4a0e9548bc21ffcd71cc560d3d02746f5a0fe810a3a51f5871`、`config_sha256=453647db116029c1b35bd7563fccc7f879d9ca8e6b4b215a39db02e202d6691d`）
@@ -153,7 +154,6 @@
 | 浮点/时间窗/本地时钟漂移 | 证据窗口绑定实时 probe run：覆盖 `[probe_start, probe_end]` 且 `window_start >= probe_start - 300000 ms`、`window_end <= probe_end + 300000 ms`、`window_end <= now + 300000 ms`；`attested_at_unix_ms` 限制在 `[window_end, now + 300000 ms]`；已删除 7 天相对自证窗口 | 依赖 Mars/操作者时钟同步；时钟不一致或窗口过宽/未来时间导致校验失败即 fail-closed，不绕过；过期证据须重采/重证 |
 | 逐事件摘录哈希 ↔ 原始归档切片的机器匹配 | 脚本仅校验哈希格式与原始归档整体哈希；不自动切片匹配 | **残余风险（需 Owner attestation + 原始归档审查）**：Owner 必须 attest 逐事件摘录与原始归档一致；不得宣称脚本已验证切片内容（20-r2 非阻塞项） |
 | 收集者身份/非自证（`collector_host` 规范化仍不能密码学证明容器外收集） | `collector_host` 与 `environment.hostname` 规范化比较（大小写/尾点/短名-FQDN）；`collected_outside_container=true`、`attestation_kind ∈ {owner_attestation, external_signature}` 仅结构与声明校验；脚本无密钥，**不验证外部签名密码学有效性** | **残余风险（需 Owner 追认）**：真正非自证依赖容器外强制点日志/独立采集路径与 Owner 人工 attestation 或后续钉死公钥的签名核验；`external_signature` 当前只是 schema 标签，不得表述为脚本已机器验证独立签名（20-r3 Major #4） |
-
 | 阶段 2 活体环境绑定边界（rev 6 F1） | 阶段 2 重新读取 live `hostname`/`platform`/`python`/`/etc/resolv.conf` nameservers/代理环境变量，要求与保存的 probe-phase 报告 `environment` 匹配且 live 代理变量为空；匹配后使用 live nameservers/hostname 做 resolver/collector_host 审计 | **已覆盖环境不匹配/离线伪造报告/跨主机伪造/带代理环境评估（退出 64）**；**残余风险**：脚本无法密码学证明探针确实在匹配环境内执行过，容器外强制点日志 + Owner attestation 仍是真实执行与证据信任根（§1.2、§3.2） |
 | `--self-test` 合成全绿对 | `_self_test` docstring/脚本头与 CLI help 明示：使用合成 allow/deny 配对与合成证据，仅校验内部逻辑一致性/fail-closed；`--self-test` 不访问外网 | **不是真实性检查，也不是真实探针运行或真实拒绝证据的证明**；不得把 `--self-test` 通过当作 M1 出口白名单生效证据（rev 6 F5） |
 
@@ -347,6 +347,11 @@ python3 probe_egress.py --config whitelist.m1-isolated.json \
   --expect-config-sha256 453647db116029c1b35bd7563fccc7f879d9ca8e6b4b215a39db02e202d6691d \
   --probe-only --json-out probe_phase.json --timeout 5
 
+#    阶段 2 运行位置（rev 7，20-r7 M2）：必须在阶段 1 的同一任务容器内执行，或复用阶段 1 启动时
+#    固定 --hostname 的同一一次性探针容器；不得在 Mars 宿主或新建随机 hostname 的第二个容器
+#    执行（live hostname/resolv.conf 不匹配会退出 64）。阶段 2 容器不得重新生成证据：容器外采集的
+#    deny_evidence.json 与 deny_raw.log 必须以只读方式挂入（例如 docker run -v /outside/deny_evidence.json:/work/deny_evidence.json:ro -v /outside/deny_raw.log:/work/deny_raw.log:ro ...），
+#    评估命令只读取这两个挂载文件。
 #    阶段 2：探针结束并退出后，在容器外采集强制点拒绝日志/计数器与原始归档；
 #    Owner 对证据窗口 [probe_window_start, probe_window_end] 做 post-probe attestation
 #    （窗口须覆盖 probe_phase.json 的 probe 起止且前后不超过 300000 ms；attestation >= window_end）；
@@ -373,6 +378,8 @@ python3 probe_egress.py --config whitelist.m1-isolated.json \
 ```
 
 > 当前仓库内完成的是**脚本语法/自检/配置校验与恶意输入拒绝试运行**（见 §5），不是 Mars 实跑证据；真实白名单有效性证据必须在 M1 实跑前按 §3.1–§3.3 在 Mars 上取得并归档。
+
+> **阶段 2 运行位置（rev 7，20-r7 M2；不改变校验代码，不重开 F1 残余边界）**：阶段 2 **必须在阶段 1 的同一任务容器内执行**，或在阶段 1 与阶段 2 复用**同一个启动时固定 `--hostname` 的一次性探针容器**（保持相同 hostname 与 `/etc/resolv.conf`）。不得在 Mars 宿主执行阶段 2，也不得新建随机 hostname 的第二个一次性容器（live hostname/nameserver 不一致会退出 64）。容器外采集的 `deny_evidence.json` 与 `deny_raw.log` 必须以只读方式挂入阶段 2 容器（如 `-v /outside/deny_evidence.json:/work/deny_evidence.json:ro -v /outside/deny_raw.log:/work/deny_raw.log:ro`），阶段 2 只读取这两个挂载文件；证据采集与 Owner attestation 仍在容器外完成。该要求不改变 F1 已披露的残余边界（容器内作者仍可构造自洽报告/证据得到 rc=0，真实执行/外部证据信任依赖容器外采集与 Owner attestation）。
 
 ---
 
@@ -403,8 +410,9 @@ docs/14 §4 已把 M1 安全门禁**写死为选项 b：隔离实验声明**（�
 2. **已开跑立即收口**：停止派发/冻结（复用 E3/Runner 既有停止边界与未知效果复核，不宣称撤回已发请求），保留现场与证据；
 3. **证据保全**：保存 FAIL 的 `probe_report.json`、配置摘要、脚本副本/哈希、原始拒绝证据与 `deny_evidence.json`、强制点日志、环境与时间窗口；禁止删除/篡改拒绝记录；
 4. **凭据处置**：如存在疑似外泄（provider key/git token），按实验低权限凭据立即吊销/轮换（不写入日志/文档）；
-5. **修复与复测**：修复强制点/配置/镜像/证据交付流程，按流程更新摘要与 Owner 审批；**重新跑完整 §3 探针**（不能用局部重测或修改用例/放宽 schema 把 FAIL 变 PASS）；通过前保持 `isolated_offline`；
-6. **如实记录**：在 M1 实跑记录中写明触发条件、降级时间、影响范围、复测结果；未达成真实白名单门禁的实跑不得宣称 M1 完成。
+5. **阶段报告 1 小时过期不可续期（20-r6 F4，rev 7 补记）**：`PROBE_PHASE_MAX_AGE_MS=3600000`（1 小时）是阶段 1 报告在阶段 2 可评估的硬上限；若容器外强制点日志采集、原始归档导出或 Owner attestation 耗时越过 probe 结束后的 1 小时，阶段 2 `--evaluate-report` 会以新鲜度错误退出 64，不能仅重跑阶段 2、续期旧报告或复用旧 `probe_phase.json`。必须在 **Owner 授权时间窗口内重新执行阶段 1（`--probe-only`）+ 阶段 2（重新采集证据、重新 attest 与评估）**；若剩余授权窗口不足以完成整轮重跑，不得继续/拆窗绕过，按本流程降级并记录；
+6. **修复与复测**：修复强制点/配置/镜像/证据交付流程，按流程更新摘要与 Owner 审批；**重新跑完整 §3 探针**（不能用局部重测或修改用例/放宽 schema 把 FAIL 变 PASS）；通过前保持 `isolated_offline`；
+7. **如实记录**：在 M1 实跑记录中写明触发条件、降级时间、影响范围、复测结果；未达成真实白名单门禁的实跑不得宣称 M1 完成。
 
 ---
 
@@ -486,6 +494,6 @@ docs/14 §4 已把 M1 安全门禁**写死为选项 b：隔离实验声明**（�
 
 1. Owner 审阅 §2 白名单（确认 provider 仍为 `open.bigmodel.cn`、测试 git 仓库、DNS resolver 精确基线 E3=`127.0.0.11`、E1/E2 `tls_min_version=TLSv1.2`），生成/确认 `policy_digest` 并写入 profile 与包 policy；后续所有校验/实测命令用 `--expect-policy-digest sha256:02f1905d3d225b4a0e9548bc21ffcd71cc560d3d02746f5a0fe810a3a51f5871` 与 `--expect-config-sha256 453647db116029c1b35bd7563fccc7f879d9ca8e6b4b215a39db02e202d6691d` 钉死受审基线；若 Mars 实际 resolver 或 TLS 版本与精确代码基线不同，**不能只改配置文件**：E3 `purpose` 已说明须同步修改代码 `REQUIRED_ALLOWLIST_SPECS`、配置 `policy_digest`/两枚 pin、脚本哈希并重新审阅（只改配置会因精确基线校验退出 64）；
 2. 在 Mars 配置容器外强制点（默认拒绝、SNI/域名-目的地绑定、端口/协议、IPv4/IPv6、UDP/ICMP 默认拒绝、拒绝日志/计数器、禁止代理环境变量/透明代理）与 `--network host` 等禁止项；
-3. 容器启动后确认 `/etc/resolv.conf` 有效 nameserver 集合与配置 DNS 条目**精确相等**且为内部地址，无代理环境变量；按 §3.4 执行两阶段实测：先 `--probe-only --json-out probe_phase.json` 保存探针报告与 probe 起止窗口，探针结束后在容器外采集拒绝证据、原始证据文件并做 Owner post-probe attestation（证据窗口覆盖 probe 起止且前后 ≤300000 ms；在 probe 结束 1 小时内完成阶段 2 评估），再以 `--evaluate-report probe_phase.json --evidence-file deny_evidence.json --raw-evidence-file deny_raw.log --json-out probe_report.json` 评估（阶段 2 会重观测 live hostname/platform/python/resolvers/代理环境变量并与报告 `environment` 匹配，live 代理变量非空退出 64；评估应与 probe 同一容器/网络环境，且无代理变量）；归档两阶段报告、脚本副本/哈希、配置副本与原始证据；阶段 2 必须同时传 `--evidence-file` 与 `--raw-evidence-file`（缺一退出 64/FAIL），原始文件哈希必须匹配；证据 `delivery.probe_phase_report_sha256` 必须等于 `probe_phase.json` 原始字节 SHA-256；拒绝事件证据须绑定当前 `policy_digest`/`config_sha256` 与真实 probe 时钟窗口；若使用 `external_signature`，Owner 须在脚本外独立核验签名并归档（脚本不验证密码学签名）；
+3. 容器启动后确认 `/etc/resolv.conf` 有效 nameserver 集合与配置 DNS 条目**精确相等**且为内部地址，无代理环境变量；按 §3.4 执行两阶段实测：先 `--probe-only --json-out probe_phase.json` 保存探针报告与 probe 起止窗口，探针结束后在容器外采集拒绝证据、原始证据文件并做 Owner post-probe attestation（证据窗口覆盖 probe 起止且前后 ≤300000 ms；在 probe 结束 1 小时内完成阶段 2 评估；若越过 1 小时导致阶段 2 退出 64，按 §4.3 第 5 条在授权窗口内重跑阶段 1 + 阶段 2，不能仅续期/重跑阶段 2）。**阶段 2 运行位置（20-r7 M2）**：必须在阶段 1 的同一任务容器内执行，或复用启动时已固定 `--hostname` 的同一一次性探针容器（hostname 与 `/etc/resolv.conf` 保持一致）；不得在 Mars 宿主或新建随机 hostname 的第二个一次性容器执行，否则 live hostname/nameserver 不匹配会退出 64。容器外的 `deny_evidence.json` 与 `deny_raw.log` 必须以只读方式挂入阶段 2 容器（如 `-v /outside/deny_evidence.json:/work/deny_evidence.json:ro -v /outside/deny_raw.log:/work/deny_raw.log:ro`），阶段 2 只读取挂载文件。再以 `--evaluate-report probe_phase.json --evidence-file deny_evidence.json --raw-evidence-file deny_raw.log --json-out probe_report.json` 评估（阶段 2 会重观测 live hostname/platform/python/resolvers/代理环境变量并与报告 `environment` 匹配，live 代理变量非空退出 64）；归档两阶段报告、脚本副本/哈希、配置副本与原始证据；阶段 2 必须同时传 `--evidence-file` 与 `--raw-evidence-file`（缺一退出 64/FAIL），原始文件哈希必须匹配；证据 `delivery.probe_phase_report_sha256` 必须等于 `probe_phase.json` 原始字节 SHA-256；拒绝事件证据须绑定当前 `policy_digest`/`config_sha256` 与真实 probe 时钟窗口；若使用 `external_signature`，Owner 须在脚本外独立核验签名并归档（脚本不验证密码学签名）；
 4. PASS 才进入 M1 首次实跑；FAIL 按 §4 降级为 `isolated_offline` 并记录，修复后重测；
 5. §2.3 残余风险与 docs/17 §10 待 Owner 追认项（尤其 P3-3 证据交付/attestation、非自证机制、`deny_proxy_env` 豁免与 rev 6 F1 活体环境绑定的剩余信任边界）随 M1 实跑记录一并提交 Owner 追认；未被探针覆盖的项不得在 M1 结论中写成「已覆盖/已闭合」。
