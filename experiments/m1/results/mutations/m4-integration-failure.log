@@ -1,0 +1,57 @@
+   Compiling evoremote-controller v0.1.0 (/Users/c2j/orca/workspaces/EvoRemote/m1-run/crates/evoremote-controller)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.50s
+     Running tests/e2_controller.rs (target/debug/build/evoremote-controller/fa292d66daa2883f/out/e2_controller-fa292d66daa2883f)
+
+running 2 tests
+test grant_business_rejections_replay_original_status_code_body_across_restart ... FAILED
+test lease_begin_and_settle_rejections_replay_original_errors_across_restart ... FAILED
+
+failures:
+
+---- grant_business_rejections_replay_original_status_code_body_across_restart stdout ----
+
+thread 'grant_business_rejections_replay_original_status_code_body_across_restart' (9320809) panicked at crates/evoremote-controller/tests/e2_controller.rs:7062:28:
+missing idempotency record operation=grant_issue key=grj-reject-key
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- lease_begin_and_settle_rejections_replay_original_errors_across_restart stdout ----
+
+thread 'lease_begin_and_settle_rejections_replay_original_errors_across_restart' (9320810) panicked at crates/evoremote-controller/tests/e2_controller.rs:7062:28:
+missing idempotency record operation=lease_settle key=lrr-settle-bad
+
+
+failures:
+    grant_business_rejections_replay_original_status_code_body_across_restart
+    lease_begin_and_settle_rejections_replay_original_errors_across_restart
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.25s
+
+error: test failed, to rerun pass `-p evoremote-controller --test e2_controller`
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running tests/e2_controller.rs (target/debug/build/evoremote-controller/fa292d66daa2883f/out/e2_controller-fa292d66daa2883f)
+
+running 2 tests
+test approval_create_rejection_replays_original_error_across_restart ... FAILED
+test approval_answer_rejection_replays_original_error_across_restart ... FAILED
+
+failures:
+
+---- approval_create_rejection_replays_original_error_across_restart stdout ----
+
+thread 'approval_create_rejection_replays_original_error_across_restart' (9321239) panicked at crates/evoremote-controller/tests/e2_controller.rs:7062:28:
+missing idempotency record operation=approval_create key=acr-deny-key
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- approval_answer_rejection_replays_original_error_across_restart stdout ----
+
+thread 'approval_answer_rejection_replays_original_error_across_restart' (9321238) panicked at crates/evoremote-controller/tests/e2_controller.rs:7062:28:
+missing idempotency record operation=approval_answer key=aar-answer-bad
+
+
+failures:
+    approval_answer_rejection_replays_original_error_across_restart
+    approval_create_rejection_replays_original_error_across_restart
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.28s
+
+error: test failed, to rerun pass `-p evoremote-controller --test e2_controller`

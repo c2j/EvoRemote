@@ -1,5 +1,5 @@
    Compiling evoremote-controller v0.1.0 (/Users/c2j/orca/workspaces/EvoRemote/m1-run/crates/evoremote-controller)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.26s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.12s
      Running unittests src/lib.rs (target/debug/build/evoremote-controller/740c20799a5d38af/out/evoremote_controller-740c20799a5d38af)
 
 running 1 test
@@ -9,7 +9,7 @@ failures:
 
 ---- approval::tests::lease_begin_revoke_settle_exception_and_expiry_enforcement stdout ----
 
-thread 'approval::tests::lease_begin_revoke_settle_exception_and_expiry_enforcement' (9035507) panicked at crates/evoremote-controller/src/approval.rs:2896:10:
+thread 'approval::tests::lease_begin_revoke_settle_exception_and_expiry_enforcement' (9324429) panicked at crates/evoremote-controller/src/approval.rs:2912:10:
 called `Result::unwrap()` on an `Err` value: ApprovalError { code: "fence_mismatch", reason: "fence_mismatch", message: "MUTATION: settle requires current_fence (pre-exception implementation)" }
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 

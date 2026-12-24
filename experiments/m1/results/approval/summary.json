@@ -7,12 +7,12 @@
     "container_exitcode_file": "experiments/m1/results/approval/container/workspace-test.exitcode",
     "host_log": "experiments/m1/results/approval/host/workspace-test.log",
     "host_exitcode_file": "experiments/m1/results/approval/host/workspace-test.exitcode",
-    "passed": 160,
+    "passed": 164,
     "failed": 0,
     "ignored": 1,
     "baseline_passed": 140,
     "baseline_ignored": 1,
-    "added_passed_tests": 20
+    "added_passed_tests": 24
   },
   "approval_unit_tests": [
     "approval::tests::state_transition_tables_reject_illegal_edges_without_mutation",
@@ -31,7 +31,11 @@
     "runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout",
     "policy_tighten_widening_version_ordering_revocation_and_ready_abort",
     "human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding",
-    "explicit_policy_denial_structured_disabled_distinguished_from_generic_task_disabled"
+    "explicit_policy_denial_structured_disabled_distinguished_from_generic_task_disabled",
+    "grant_business_rejections_replay_original_status_code_body_across_restart",
+    "approval_create_rejection_replays_original_error_across_restart",
+    "approval_answer_rejection_replays_original_error_across_restart",
+    "lease_begin_and_settle_rejections_replay_original_errors_across_restart"
   ],
   "existing_related_regression_tests": [
     "approvals_reject_stale_expired_and_unknown_answers_and_are_audited",
@@ -79,7 +83,11 @@
       "grant_ttl_scope_idempotency_restart_and_commit_redemption_rules",
       "runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout",
       "human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding",
-      "approval::tests::idempotency_domain_scopes_fingerprint_retention_and_no_overwrite"
+      "approval::tests::idempotency_domain_scopes_fingerprint_retention_and_no_overwrite",
+      "grant_business_rejections_replay_original_status_code_body_across_restart",
+      "approval_create_rejection_replays_original_error_across_restart",
+      "approval_answer_rejection_replays_original_error_across_restart",
+      "lease_begin_and_settle_rejections_replay_original_errors_across_restart"
     ],
     "C1": [
       "runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout"
@@ -132,7 +140,8 @@
       "runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout",
       "approval::tests::lease_begin_revoke_settle_exception_and_expiry_enforcement",
       "approval::tests::state_transition_tables_reject_illegal_edges_without_mutation",
-      "experiments/m1/results/mutations/summary.json"
+      "experiments/m1/results/mutations/summary.json",
+      "lease_begin_and_settle_rejections_replay_original_errors_across_restart"
     ],
     "G3": [
       "runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout",
@@ -154,11 +163,20 @@
   },
   "mutation_verification": {
     "summary": "experiments/m1/results/mutations/summary.json",
-    "mutations": 3,
+    "mutations": 6,
     "all_caught": true,
+    "rejection_replay_sampling": {
+      "mutations": [
+        "m4",
+        "m5",
+        "m6"
+      ],
+      "all_caught": true,
+      "scope": "business rejection persistence, rejection replay status/error shape, rejection replay lookup-before-gate"
+    },
     "restored_source_hashes": {
-      "crates/evoremote-controller/src/approval.rs": "bcf7ec1115f8f1c8ef2c162bd4fe42a33962894962badd28c21bd7554ef82214",
-      "crates/evoremote-controller/src/execution.rs": "024db3302f984aa894814edd52969e5eb490fbbf674227b5a123c73f9f4e9968"
+      "crates/evoremote-controller/src/approval.rs": "d8dae2434802c5d95a535b9888bcc6ac7c256b425fe1f45c72ca3157086dca70",
+      "crates/evoremote-controller/src/execution.rs": "45aaf476411787183e1224f42b27282cec624b9c376de7b6e94005a6eb8391ac"
     }
   },
   "honest_boundaries": [

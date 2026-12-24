@@ -1,6 +1,6 @@
---- /tmp/approval.rs.m1-backup	2026-12-24 15:24:59
-+++ crates/evoremote-controller/src/approval.rs	2026-12-24 15:24:59
-@@ -1680,11 +1680,13 @@
+--- /tmp/evoremote-m1-mut-backup/approval.rs.orig	2026-12-24 16:18:25
++++ crates/evoremote-controller/src/approval.rs	2026-12-24 16:19:14
+@@ -1682,11 +1682,13 @@
              "execution lease not found for current owner",
          ));
      };

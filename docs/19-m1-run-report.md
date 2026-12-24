@@ -5,10 +5,10 @@
 - 范围：`docs/14-production-plan.md` §4 M1 隔离实验（选项 b）——出口白名单实测、审批语义执行、端到端链路、三种重启形态探针与旧 epoch/fence 验证。
 - 结论摘要：
   - 出口白名单：隔离容器两阶段实测完成，阶段 1 `overall=pending_evidence`，阶段 2 `overall=pass`（exit 0，28 用例）。**非 Mars 真机实测**。
-  - 审批语义：Controller 侧按 docs/17 实现 grant/策略/审批/执行租约/屏障/过期/幂等/审计，新增 20 个通过测试（8 单元 + 7 集成 + 5 重启探针）与 3 项变异验证；Runner toolhost 尚未接线，见 §4 诚实边界。
-  - 端到端链路：容器内 E2→E3→E6 正向/恢复执行/反向/哈希一致/冲突提示测试通过；EvoBuddy E5 客户端与 M1 Controller 的字段差距已显式记录并给出替代证据与后续项，不宣称新鲜 E5 UI 实跑。
+  - 审批语义：Controller 侧按 docs/17 实现 grant/策略/审批/执行租约/屏障/过期/幂等/审计，新增 24 个通过测试（8 单元 + 11 集成 + 5 重启探针）与 6 项变异验证（含 21-r1 Major-1 业务拒绝持久化/重放形状回归与 m4–m6 变异抽测）；Runner toolhost 尚未接线，见 §4 诚实边界。
+  - 端到端链路：容器内带 M1 policy/grant 的 E2 正向替代链路（E2→E3→E6 正向/恢复执行/反向/哈希一致/冲突提示）测试通过；EvoBuddy E5 UI 明确列为边界，客户端与 M1 Controller 的字段差距已显式记录并给出后续项，不宣称新鲜 E5 UI 实跑。
   - 重启探针：守护进程 kill -9、Runner 进程重启、服务器整机重启（容器级等效）三形态全部通过；Mars 未执行已显式 BLOCKED 并给出解锁路径与等价范围表。
-  - 全量测试：宿主与容器 `cargo test --workspace` 均 **160 passed / 0 failed / 1 ignored**；本地基线 140 passed / 1 ignored，净增 20 个通过测试。
+  - 全量测试：宿主与容器 `cargo test --workspace` 均 **164 passed / 0 failed / 1 ignored**；本地基线 140 passed / 1 ignored，净增 24 个通过测试。
   - 本分支提交为本地 commit，**未 push**。
 
 ---
@@ -62,7 +62,7 @@
 - **运行期决策矩阵**：显式策略拒绝返回顶层 `disabled` + details `{policy_denied:true, denial_kind:"policy_denied", matched_rule, policy_version, policy_digest}`；通用任务禁用/未声明分别返回 `policy_denied:false, denial_kind:"disabled"|"undeclared"`；撤销、fingerprint 变化、过期待批、选项歧义（`unknown_permission_kind`/`duplicate_option_id`/`auto_grant_no_allow_once`/`multiple_allow_once`）均不自动批准并落审计；仅精确已知 kind + 唯一 option_id + 恰一个 `allow_once` 才自动批准。
 - **执行租约/屏障**：每个 allow 决定签发绑定 option/attempt/epoch/fence/grant/policy 的 ExecutionLease；`begin` 原子校验 issued+owner/attempt/epoch/fence+grant 有效期+profile 支持（默认未注册 profile fail-closed `lease_begin_unsupported`）；撤销/收紧/过期推进 `current_fence`、issued 租约转 revoked/expired、active 租约进入 draining 屏障；`settle` 仅接受 active 且不可变 `lease.fence_token`（撤销后仍成功排空），重复 settle 幂等、不同 settlement 冲突 `settlement_conflict`；active 超时升级未知效果复核 `unknown_effect_review_id` + barrier `unknown_effect_escalated`；`lease-timeout-sweep` 同时过期待决审批（`approval_expired`）且不自动批准。
 - **人工作答矩阵**：优先级 404 跨租户/不存在 → already_answered → revoked → expired → stale_epoch → stale_attempt → fingerprint_changed → stale_grant_version → unknown_option → accept；allow 类型作答签发 issued lease（必须先 begin 才能 settle）；reject 选项记录 `state=approved / decision_kind=human_answered / lease=null` 并审计不签发租约、无副作用。
-- **幂等/审计/持久化**：需求域 `(tenant, principal, operation, resource_scope, idempotency_key)`，内生 fingerprint，查重先于 gate，跨重启持久，冲突 `idempotency_conflict`，拒绝与成功同等审计；所有变更 persist-first，失败回滚并锁存 blocked。
+- **幂等/审计/持久化**：需求域 `(tenant, principal, operation, resource_scope, idempotency_key)`，内生 fingerprint，查重先于 gate，跨重启持久，冲突 `idempotency_conflict`，拒绝与成功同等审计；幂等记录原子持久化 `{status, code, body}`，业务拒绝也落记录且重放按原 HTTP 状态/错误形状返回（含 grant issue/revoke/tighten、approval create/answer、lease begin/settle 的拒绝重放与跨重启回归）；所有变更 persist-first，失败回滚并锁存 blocked。
 
 ### 3.2 回归测试与验收映射
 
@@ -71,24 +71,27 @@
 | docs/17 验收 | 主要回归测试 |
 |---|---|
 | A1/A2/A3/A4/A5 | `approval_policy_validation_digest_ttl_bounds_and_network_binding`、`policy_tighten_widening_version_ordering_revocation_and_ready_abort` |
-| B1/B2/B3/B4/B5 | `grant_ttl_scope_idempotency_restart_and_commit_redemption_rules`、`approval::tests::grant_redemption_priority_transitions_expired_and_rejects_conflicts`、`approval::tests::idempotency_domain_scopes_fingerprint_retention_and_no_overwrite` |
+| B1/B2/B3/B4/B5 | `grant_ttl_scope_idempotency_restart_and_commit_redemption_rules`、`approval::tests::grant_redemption_priority_transitions_expired_and_rejects_conflicts`、`approval::tests::idempotency_domain_scopes_fingerprint_retention_and_no_overwrite`、`grant_business_rejections_replay_original_status_code_body_across_restart`、`approval_create_rejection_replays_original_error_across_restart`、`approval_answer_rejection_replays_original_error_across_restart`、`lease_begin_and_settle_rejections_replay_original_errors_across_restart` |
 | C1/C2/C3/C4 | `runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout`、`profile_fail_closed_pending_queue_restart_and_approval_expiry`、`approval::tests::option_selection_requires_exactly_one_known_allow_once_and_unique_ids`、`approval::tests::lease_begin_revoke_settle_exception_and_expiry_enforcement` |
 | D1/D2 | `profile_fail_closed_pending_queue_restart_and_approval_expiry` |
 | E1/E2/E3/E4 | `human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding`、`policy_tighten_widening_version_ordering_revocation_and_ready_abort`、`explicit_policy_denial_structured_disabled_distinguished_from_generic_task_disabled`、`approvals_reject_stale_expired_and_unknown_answers_and_are_audited` |
 | F1/F2 | `explicit_policy_denial_structured_disabled_distinguished_from_generic_task_disabled`、`package_upload_and_validate_pipeline_categories_and_registry`、`runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout` |
-| G1–G6 | `approval::tests::concurrent_begin_revoke_expire_settle_invariants_16_threads_1200_rounds`（16 线程 × 1200 轮）、`approval::tests::lease_begin_revoke_settle_exception_and_expiry_enforcement`、`approval::tests::timeout_escalation_creates_unknown_effect_review_and_settled_is_never_escalated`、`runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout`、`human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding`、变异 m1–m3 |
+| G1–G6 | `approval::tests::concurrent_begin_revoke_expire_settle_invariants_16_threads_1200_rounds`（16 线程 × 1200 轮）、`approval::tests::lease_begin_revoke_settle_exception_and_expiry_enforcement`、`approval::tests::timeout_escalation_creates_unknown_effect_review_and_settled_is_never_escalated`、`runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout`、`human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding`、`lease_begin_and_settle_rejections_replay_original_errors_across_restart`、变异 m1–m6 |
 
-测试包含：grant/lease/审批跨 Controller 重启队列持久化、跨租户 404 无 oracle、旧 epoch/attempt/grant_version 拒绝、策略收紧撤销旧 grant、人工 reject 无租约、barrier draining→drained/unknown_effect_escalated、lease timeout 不标记未执行、幂等冲突审计、sweep 不自动批准等。
+测试包含：grant/lease/审批跨 Controller 重启队列持久化、跨租户 404 无 oracle、旧 epoch/attempt/grant_version 拒绝、策略收紧撤销旧 grant、人工 reject 无租约、barrier draining→drained/unknown_effect_escalated、lease timeout 不标记未执行、幂等冲突审计、sweep 不自动批准，以及 grant/approval/lease 业务拒绝的原状态码/错误形状重放与跨重启回归等。
 
 ### 3.3 变异验证（≥3）
 
-证据：`experiments/m1/results/mutations/summary.json` 与各 patch/失败日志；源文件已还原并校验哈希（`approval.rs` `bcf7ec11...`，`execution.rs` `024db330...`）。
+证据：`experiments/m1/results/mutations/summary.json` 与各 patch/失败日志；源文件已还原并校验哈希（`approval.rs` `d8dae243...`，`execution.rs` `45aaf476...`）。
 
 | 变异 | 注入缺陷 | 目标测试 | 结果 |
 |---|---|---|---|
 | m1 | settle 强制要求 `current_fence`（去掉不可变 lease.fence_token 例外） | `lease_begin_revoke_settle_exception_and_expiry_enforcement`、`runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout` | FAILED（unit `fence_mismatch` 错误；integration 409 vs 200）；已捕获 |
 | m2 | 运行期决策禁用 revoked 优先级 | `runtime_decision_matrix_distinguishes_disabled_undeclared_denied_revoked_fingerprint_pending`、`runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout` | FAILED（invalid/fingerprint_changed vs revoked；integration 200 pending vs 409）；已捕获 |
 | m3 | 人工作答禁用 `stale_grant_version` 检查 | `human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding`、`approvals_reject_stale_expired_and_unknown_answers_and_are_audited` | FAILED（200 接受旧 grant_answered vs 409）；已捕获 |
+| m4 | 业务拒绝幂等持久化禁用（`approval_remember_rejection` 对 status≥400 直接返回） | 四条业务拒绝重放与跨重启回归（grant、approval create/answer、lease begin/settle） | FAILED（缺失 grant_issue/lease_settle/approval_create/approval_answer 幂等记录）；已捕获 |
+| m5 | 拒绝重放忽略持久化的错误码/状态直接 `Ok(body)` | 四条业务拒绝重放与跨重启回归 | FAILED（原 409 重放变成 200）；已捕获 |
+| m6 | 拒绝幂等查重被跳过（重放重新执行 gate） | 四条业务拒绝重放与跨重启回归 | FAILED（重放增加审计/事件、重复 create 返回 approval_exists 而非原 disabled、状态相关拒绝重跑）；已捕获 |
 
 ### 3.4 诚实边界（必须与实现一致）
 
@@ -147,7 +150,7 @@ M1 服务器重启形态采用**容器级整机重启等效**（docs/14 缺口 6
 | 旧 epoch 凭据/写请求拒绝与审计 | 401 `runner_credential_rejected`、409 `epoch_fenced`、409 `credential_replayed`、旧事件不进入流、审计持久 | 测试语义等价；fence 来自权威存储持久状态 | Mars 发行版/内核/文件系统（NFS/overlay 等）差异未验证 |
 | 审批/租约/屏障持久化与重启 | Controller 测试跨重启保留 pending 审批、grant、lease/barrier、幂等域；`m1_restart_probe` 跨重启审计持久 | 同源码 + Linux 文件/flock/进程语义 | Mars 宿主级重启/多机尚未验证 |
 | 出口白名单 | 隔离容器/外部强制点通过（§2） | 隔离 profile 网络命名空间与真实 iptables/SNI 语义 | 非 Mars 不受限网络/真实生产出口；威胁模型未覆盖项见 docs/18 §2.3 |
-| 真实 ACP/OpenCode 与 E5 UI | 未验证（fake ACP；E5 客户端字段不兼容） | — | Mars/真实 agent/E5 客户端更新后需补跑 |
+| 真实 ACP/OpenCode 与 E5 UI | 未验证（fake ACP；E5 UI 明确列为边界，客户端字段不兼容） | — | Mars/真实 agent/E5 UI 客户端更新后需补跑 |
 
 ---
 
@@ -164,9 +167,9 @@ M1 服务器重启形态采用**容器级整机重启等效**（docs/14 缺口 6
 4. 冲突提示：本地存在未提交改动/冲突时不覆盖，返回冲突提示。
 5. Controller 重启后旧凭据/旧 epoch 被拒（e2e 内重启验证）。
 
-### 5.1 EvoBuddy E5 一键入口边界与替代证据
+### 5.1 带 M1 policy/grant 的 E2 正向替代链路与 E5 UI 边界
 
-按任务要求应做 E5 正向一键转移；实际核查 EvoBuddy worktree `/Users/c2j/orca/workspaces/EvoBuddy/e5-transfer` HEAD `6393d14143452d2f301a55edc1c10d77bf0406e5`（2026-12-22）发现：
+本节证据是带 M1 policy/grant 的 E2 正向替代链路（即上文容器 e2e 测试：E2 Controller 签发/兑换 grant → E3 Runner → E6-min 反向），**E5 UI 明确列为边界**，不作为已实跑项。实际核查 EvoBuddy worktree `/Users/c2j/orca/workspaces/EvoBuddy/e5-transfer` HEAD `6393d14143452d2f301a55edc1c10d77bf0406e5`（2026-12-22）发现：
 
 - E5 现有结果（2026-12-22）针对旧 pre-M1 controller 镜像 `evobuddy-e5-controller:local`，其 E2 package policy 仅含 `authority`/`digest`/`policy_version`/`requested_host_invoke`，**无 `approval_policy`**；E5 客户端代码中 `approval_policy`/`grant_id`/`grant_version` 检索均为 0 命中。
 - M1 Controller 要求 package policy 含 `approval_policy` 规范摘要，且 commit 绑定预执行 grant；因此该 HEAD 的 E5 客户端无法直接对 M1 Controller 完成新鲜一键正向提交。
@@ -180,10 +183,10 @@ M1 服务器重启形态采用**容器级整机重启等效**（docs/14 缺口 6
 
 | 环境 | 命令/日志 | 结果 |
 |---|---|---|
-| 本地宿主（macOS） | `cargo test --workspace`；`experiments/m1/results/approval/host/workspace-test.log`，exitcode 0 | **160 passed / 0 failed / 1 ignored** |
-| 容器 Linux（`evoremote-rust:bookworm`，只读挂载源码 + 固定 target） | `cargo test --locked --workspace`；`experiments/m1/results/approval/container/workspace-test.log`，exitcode 0 | **160 passed / 0 failed / 1 ignored** |
+| 本地宿主（macOS） | `cargo test --workspace`；`experiments/m1/results/approval/host/workspace-test.log`，exitcode 0 | **164 passed / 0 failed / 1 ignored** |
+| 容器 Linux（`evoremote-rust:bookworm`，只读挂载源码 + 固定 target） | `cargo test --locked --workspace`；`experiments/m1/results/approval/container/workspace-test.log`，exitcode 0 | **164 passed / 0 failed / 1 ignored** |
 
-分组（本地/容器一致）：controller lib 74 passed + 1 ignored、e2_controller 31、evoremote-protocol lib 10、runner 集成：e2e 1、epoch_fence 1、freeze_reconcile 2、lifecycle 6、m1_restart_probe 5、runtime_and_lock 6、runtime_faults 5、security_and_bounds 7、stop_boundary 4、terminal_tree 3、unknown_effect 3、doc-tests 2。基线 140 passed / 1 ignored，净增 20 个通过测试（approval unit 8 + e2_controller 新集成 7 + restart probe 5）。
+分组（本地/容器一致）：controller lib 74 passed + 1 ignored、e2_controller 35、evoremote-protocol lib 10、runner 集成：e2e 1、epoch_fence 1、freeze_reconcile 2、lifecycle 6、m1_restart_probe 5、runtime_and_lock 6、runtime_faults 5、security_and_bounds 7、stop_boundary 4、terminal_tree 3、unknown_effect 3、doc-tests 2。基线 140 passed / 1 ignored，净增 24 个通过测试（approval unit 8 + e2_controller 新集成 11 + restart probe 5）。
 
 ### 6.2 EvoBuddy #110/#111/#112 回归与 eb-kernel 零改动
 
@@ -197,7 +200,7 @@ M1 服务器重启形态采用**容器级整机重启等效**（docs/14 缺口 6
 
 ### 6.3 变异测试
 
-3 项变异（m1–m3）全部被目标回归测试捕获并成功还原，详见 §3.3 与 `experiments/m1/results/mutations/summary.json`（满足 ≥3 要求）。
+6 项变异（m1–m6，含 21-r1 Major-1 拒绝重放修复的 m4–m6 变异抽测）全部被目标回归测试捕获并成功还原，详见 §3.3 与 `experiments/m1/results/mutations/summary.json`（满足 ≥3 要求）。
 
 ---
 
@@ -208,7 +211,7 @@ M1 服务器重启形态采用**容器级整机重启等效**（docs/14 缺口 6
 - 本分支提交为本地 commit，未 push；不声称已推送。
 - 验收对照：
   - 出口阶段 1+2：`probe_phase.json` + `deny_evidence.json`/`deny_raw.log` 原始证据与 schema v3 双哈希/真实窗口/活体环境重观测 → 阶段 2 `OVERALL=pass`；阶段 1 `pending_evidence`（按两阶段语义，非失败）。
-  - 审批语义：A1–G6/F1/F2 回归测试、grant 兑换、租约 begin/revoke/settle 例外/TOCTOU 重检、幂等/审计/重启持久化、变异 ≥3 已执行；Controller 实现边界与 Runner 未接线如实声明。
+  - 审批语义：A1–G6/F1/F2 回归测试、grant 兑换、租约 begin/revoke/settle 例外/TOCTOU 重检、幂等/审计/重启持久化、业务拒绝持久化与重放形状、变异 ≥3（实际 6 项）已执行；Controller 实现边界与 Runner 未接线如实声明。
   - 三形态重启：容器版本三形态（含容器级整机重启）通过；Mars BLOCKED 标注与解锁路径保留，等价范围表见 §4.3。
-  - 端到端链路：容器 E2/E3/E6 测试通过（正向+恢复执行+反向+哈希一致+冲突提示）；E5 客户端边界与替代证据见 §5.1。
-  - 全量测试：宿主/容器 160 passed / 0 failed / 1 ignored；git 状态与证据一致。
+  - 端到端链路：容器内带 M1 policy/grant 的 E2 正向替代链路测试通过（正向+恢复执行+反向+哈希一致+冲突提示）；E5 UI 明确列为边界，见 §5.1。
+  - 全量测试：宿主/容器 164 passed / 0 failed / 1 ignored；git 状态与证据一致。

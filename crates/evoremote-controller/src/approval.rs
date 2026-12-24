@@ -831,7 +831,9 @@ pub struct ApprovalIdempotencyRecord {
     pub resource_scope: String,
     pub key: String,
     pub request_fingerprint: String,
-    pub response: Value,
+    pub status: u16,
+    pub code: Option<String>,
+    pub body: Value,
     pub created_at_unix_ms: u64,
 }
 
@@ -1014,7 +1016,7 @@ impl ApprovalDomain {
         resource_scope: &str,
         key: &str,
         fingerprint: &str,
-    ) -> Result<Option<Value>, ApprovalError> {
+    ) -> Result<Option<ApprovalIdempotencyRecord>, ApprovalError> {
         if let Some(existing) = self.idempotency.iter().find(|record| {
             record.tenant_id == *tenant_id
                 && record.principal_id == principal_id
@@ -1029,7 +1031,7 @@ impl ApprovalDomain {
                     "idempotency key conflicts with a different request",
                 ));
             }
-            return Ok(Some(existing.response.clone()));
+            return Ok(Some(existing.clone()));
         }
         Ok(None)
     }
@@ -2684,22 +2686,25 @@ mod tests {
             resource_scope: "task:task-a".to_owned(),
             key: "key-1".to_owned(),
             request_fingerprint: "fp-1".to_owned(),
-            response: response.clone(),
+            status: 200,
+            code: None,
+            body: response.clone(),
             created_at_unix_ms: 100,
         });
-        assert_eq!(
-            domain
-                .idempotency_lookup(
-                    &tenant_a,
-                    "device-a",
-                    "grant_issue",
-                    "task:task-a",
-                    "key-1",
-                    "fp-1",
-                )
-                .unwrap(),
-            Some(response.clone())
-        );
+        let stored = domain
+            .idempotency_lookup(
+                &tenant_a,
+                "device-a",
+                "grant_issue",
+                "task:task-a",
+                "key-1",
+                "fp-1",
+            )
+            .unwrap()
+            .expect("record");
+        assert_eq!(stored.status, 200);
+        assert_eq!(stored.code, None);
+        assert_eq!(stored.body, response);
         let conflict = domain
             .idempotency_lookup(
                 &tenant_a,
@@ -2724,6 +2729,14 @@ mod tests {
                 None
             );
         }
+        let rejection_body = json!({
+            "code": "grant_conflict",
+            "message": "existing grant",
+            "operation_id": null,
+            "authoritative_state_required": true,
+            "details": {"reason": "grant_conflict"},
+            "status": 409,
+        });
         domain.remember_idempotency(ApprovalIdempotencyRecord {
             tenant_id: tenant_a.clone(),
             principal_id: "device-a".to_owned(),
@@ -2731,23 +2744,26 @@ mod tests {
             resource_scope: "task:task-a".to_owned(),
             key: "key-1".to_owned(),
             request_fingerprint: "fp-overwrite".to_owned(),
-            response: json!({"ok": false}),
+            status: 409,
+            code: Some("grant_conflict".to_owned()),
+            body: rejection_body,
             created_at_unix_ms: 200,
         });
         assert_eq!(domain.idempotency.len(), 1);
-        assert_eq!(
-            domain
-                .idempotency_lookup(
-                    &tenant_a,
-                    "device-a",
-                    "grant_issue",
-                    "task:task-a",
-                    "key-1",
-                    "fp-1",
-                )
-                .unwrap(),
-            Some(response)
-        );
+        let stored = domain
+            .idempotency_lookup(
+                &tenant_a,
+                "device-a",
+                "grant_issue",
+                "task:task-a",
+                "key-1",
+                "fp-1",
+            )
+            .unwrap()
+            .expect("record");
+        assert_eq!(stored.status, 200);
+        assert_eq!(stored.code, None);
+        assert_eq!(stored.body, response);
 
         let during_lifetime = POLICY_DIGEST_RETENTION_MS - 1;
         domain.cleanup_idempotency(during_lifetime, false);

@@ -1,6 +1,6 @@
---- /tmp/execution.rs.m1-backup	2026-12-24 15:25:13
-+++ crates/evoremote-controller/src/execution.rs	2026-12-24 15:25:13
-@@ -4749,8 +4749,9 @@
+--- /tmp/evoremote-m1-mut-backup/execution.rs.orig	2026-12-24 16:18:25
++++ crates/evoremote-controller/src/execution.rs	2026-12-24 16:19:30
+@@ -4829,8 +4829,9 @@
              || approval.policy_digest.as_deref() != Some(policy.policy_digest.as_str())
          {
              Some("fingerprint_changed")

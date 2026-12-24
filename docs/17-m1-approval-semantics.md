@@ -214,9 +214,9 @@ Grant {
 
 AGENTS.md 第 12 条要求：幂等键跨重启稳定、查重先于 gate、fingerprint 内生（非调用方提供）、有保留策略、禁止并行迁移。M1 对 grant 签发/撤销、审批创建/作答、执行租约 `begin/settle` 统一采用以下幂等域定义：
 
-- **键空间**：`idempotency_key` 属于服务端记录的命名域 `(tenant_id, authenticated_principal_id, operation, resource_scope, idempotency_key)`，其中 `operation ∈ {grant_issue, grant_revoke, approval_create, approval_answer, lease_begin, lease_settle}`，`resource_scope` 至少含 `task_id`/`migration_id` 或 `attempt_id` 等目标对象。跨租户/跨主体/跨操作复用同一 key 互不命中、不得泄露存在性；`idempotency_key` 须为有长度上限的标量字符串。
+- **键空间**：`idempotency_key` 属于服务端记录的命名域 `(tenant_id, authenticated_principal_id, operation, resource_scope, idempotency_key)`，其中 `operation ∈ {grant_issue, grant_revoke, policy_tighten, approval_create, approval_answer, lease_begin, lease_settle}`，`resource_scope` 至少含 `task_id`/`migration_id` 或 `attempt_id` 等目标对象。跨租户/跨主体/跨操作复用同一 key 互不命中、不得泄露存在性；`idempotency_key` 须为有长度上限的标量字符串。
 - **内生 fingerprint**：`request_fingerprint = SHA-256(canonical_json({operation, resource_scope, semantic_request_body}))`，由 Controller 从通过认证与结构校验的请求正文、绑定对象与当前服务端语义版本自行计算；**不接受调用方传入 fingerprint 字段**（`deny_unknown_fields` 拒绝）。
-- **查重顺序**：在认证/租户作用域解析之后、任何状态机 gate/授权评估/配额判断之前先查幂等记录（查重先于 gate）。命中同 key 且同 fingerprint → 返回原持久化结果（含原状态码/裁决），**不重复执行转换、不重复签发/撤销、不重复落业务审计**；命中同 key 不同 fingerprint → 拒绝 `idempotency_conflict`（并落拒绝审计），不得覆盖旧记录。首次执行的结果（含成功与业务拒绝的持久结果）与最终状态在同一持久事务写入；失败未提交不留半截幂等记录。
+- **查重顺序**：在认证/租户作用域解析之后、任何状态机 gate/授权评估/配额判断之前先查幂等记录（查重先于 gate）。命中同 key 且同 fingerprint → 返回原持久化结果（含原状态码/裁决），**不重复执行转换、不重复签发/撤销、不重复落业务审计**；命中同 key 不同 fingerprint → 拒绝 `idempotency_conflict`（并落拒绝审计），不得覆盖旧记录。首次执行的结果（含成功与业务拒绝的持久结果）与最终状态在同一持久事务写入；记录持久化 `{status, code, body}`（成功为 `200` + 响应 JSON；业务拒绝为原 HTTP 状态、原错误码与完整错误响应体），重放时按原状态码与错误形状返回（不会把拒绝重放成 200，也不重复评估 gate 或改写业务状态）；失败未提交不留半截幂等记录。
 - **跨重启稳定**：幂等记录随 Controller 权威状态持久化（与目标 grant/审批/租约同存储事务），重启后仍能重放/冲突；不得用进程内缓存作为唯一查重依据。
 - **保留策略**：幂等记录保留到目标迁移终态后至少 30 天（M1 留证窗口内不得清理；更细策略待 Owner 追认），过期清理也必须先确保目标迁移已终态且无待决审批/活跃租约；清理动作落审计。
 - **并发与并行**：同一幂等域的并发首次请求由权威存储原子裁决（恰一个成功，其余重放同一结果或冲突拒绝）；同一 migration 不允许并行迁移/并行兑换（§4.3 G7），同 attempt 的权限决策与执行租约串行（§4.6）。

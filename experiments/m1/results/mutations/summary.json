@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "recorded_at": "2026-12-24",
-  "procedure": "For each mutation: apply patch to the working source, run the targeted approval test(s), record failing test logs, restore original source from backup, verify SHA-256 restored to original. All mutations were injected and reverted before commit; final source hashes below.",
+  "procedure": "For each mutation: apply patch to the working source, run the targeted approval test(s), record failing test logs, restore original source from backup, verify SHA-256 restored to original. m1-m3 were re-executed on the current source after the 21-r1 fix, and m4-m6 were added to sample the Major-1 rejection-persistence/replay fix. All mutations were injected and reverted before commit; final source hashes below.",
   "source_hashes": {
     "crates/evoremote-controller/src/approval.rs": {
-      "original": "bcf7ec1115f8f1c8ef2c162bd4fe42a33962894962badd28c21bd7554ef82214",
-      "restored": "bcf7ec1115f8f1c8ef2c162bd4fe42a33962894962badd28c21bd7554ef82214"
+      "original": "d8dae2434802c5d95a535b9888bcc6ac7c256b425fe1f45c72ca3157086dca70",
+      "restored": "d8dae2434802c5d95a535b9888bcc6ac7c256b425fe1f45c72ca3157086dca70"
     },
     "crates/evoremote-controller/src/execution.rs": {
-      "original": "024db3302f984aa894814edd52969e5eb490fbbf674227b5a123c73f9f4e9968",
-      "restored": "024db3302f984aa894814edd52969e5eb490fbbf674227b5a123c73f9f4e9968"
+      "original": "45aaf476411787183e1224f42b27282cec624b9c376de7b6e94005a6eb8391ac",
+      "restored": "45aaf476411787183e1224f42b27282cec624b9c376de7b6e94005a6eb8391ac"
     }
   },
   "mutations": [
@@ -18,7 +18,7 @@
       "name": "settle requires current_fence (removes immutable lease.fence_token exception)",
       "target_source": "crates/evoremote-controller/src/approval.rs",
       "patch": "experiments/m1/results/mutations/m1-settle-current-fence.patch",
-      "patch_sha256": "0365e74b23073d9e20fea32f9d420a4be13a73a705d8d930924f09710e9097d6",
+      "patch_sha256": "f131b7a4ec1e2deaf029860f3433159cea3d4ad3641d7b0dba5d1a1d8723163b",
       "target_tests": [
         "approval::tests::lease_begin_revoke_settle_exception_and_expiry_enforcement",
         "runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout"
@@ -34,7 +34,7 @@
       "name": "runtime decision matrix disables revoked-grant precedence",
       "target_source": "crates/evoremote-controller/src/approval.rs",
       "patch": "experiments/m1/results/mutations/m2-runtime-revoked-disabled.patch",
-      "patch_sha256": "4949a1d458ba9ac76e636ce7d9203902e2290777d5a2cf4b5ce391c52f47ccfd",
+      "patch_sha256": "ba9e85a736631d48d739ce5f528546dc143b0da42d1d40c3912af58409004cff",
       "target_tests": [
         "approval::tests::runtime_decision_matrix_distinguishes_disabled_undeclared_denied_revoked_fingerprint_pending",
         "runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout"
@@ -50,7 +50,7 @@
       "name": "human answer stale_grant_version check disabled",
       "target_source": "crates/evoremote-controller/src/execution.rs",
       "patch": "experiments/m1/results/mutations/m3-answer-stale-grant-version-disabled.patch",
-      "patch_sha256": "b15921234602539bad20f7121d86abe84c7b03c17b9d7aa79b65a99623e1c7f1",
+      "patch_sha256": "b17c3fa7cac2735cc9937c821163e281112bba5ca2dffa7184308ae245b18e35",
       "target_tests": [
         "human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding",
         "approvals_reject_stale_expired_and_unknown_answers_and_are_audited"
@@ -60,12 +60,71 @@
         "experiments/m1/results/mutations/m3-legacy-failure.log"
       ],
       "observed": "Both integration tests expect 409 approval_rejected with reason stale_grant_version; mutated call returns 200 answering the stale request. Caught."
+    },
+    {
+      "id": "m4",
+      "name": "business rejection idempotency persistence disabled (approval_remember_rejection no-op for error.status >= 400)",
+      "target_source": "crates/evoremote-controller/src/execution.rs",
+      "patch": "experiments/m1/results/mutations/m4-rejection-persistence-disabled.patch",
+      "patch_sha256": "312780313fba66428e87b6e5032108e10905f9eb084638567db7caa505f12f5a",
+      "target_tests": [
+        "grant_business_rejections_replay_original_status_code_body_across_restart",
+        "lease_begin_and_settle_rejections_replay_original_errors_across_restart",
+        "approval_create_rejection_replays_original_error_across_restart",
+        "approval_answer_rejection_replays_original_error_across_restart"
+      ],
+      "logs": [
+        "experiments/m1/results/mutations/m4-integration-failure.log"
+      ],
+      "observed": "All four rejection-replay regressions fail because persisted idempotency records are missing (panics report missing idempotency record operation=grant_issue/lease_settle/approval_create/approval_answer). Caught."
+    },
+    {
+      "id": "m5",
+      "name": "rejection replay returns Ok(body) ignoring stored error code/status (original 409 replay becomes 200)",
+      "target_source": "crates/evoremote-controller/src/execution.rs",
+      "patch": "experiments/m1/results/mutations/m5-rejection-replay-returns-success.patch",
+      "patch_sha256": "b52c896555459c04946e877c5b5da49c8ecd49632079852a6a85c9c478ff7b61",
+      "target_tests": [
+        "grant_business_rejections_replay_original_status_code_body_across_restart",
+        "lease_begin_and_settle_rejections_replay_original_errors_across_restart",
+        "approval_create_rejection_replays_original_error_across_restart",
+        "approval_answer_rejection_replays_original_error_across_restart"
+      ],
+      "logs": [
+        "experiments/m1/results/mutations/m5-integration-failure.log"
+      ],
+      "observed": "All four rejection-replay regressions fail with unexpected status 200 where the original 409 rejection/error shape is required. Caught."
+    },
+    {
+      "id": "m6",
+      "name": "rejection idempotency lookup disabled (recorded rejection re-executes gate instead of replaying)",
+      "target_source": "crates/evoremote-controller/src/execution.rs",
+      "patch": "experiments/m1/results/mutations/m6-rejection-replay-lookup-disabled.patch",
+      "patch_sha256": "0e162a6204af1999aa7d18ae9b9e073d3afbacba57e6b5f94978115564dab623",
+      "target_tests": [
+        "grant_business_rejections_replay_original_status_code_body_across_restart",
+        "lease_begin_and_settle_rejections_replay_original_errors_across_restart",
+        "approval_create_rejection_replays_original_error_across_restart",
+        "approval_answer_rejection_replays_original_error_across_restart"
+      ],
+      "logs": [
+        "experiments/m1/results/mutations/m6-integration-failure.log"
+      ],
+      "observed": "All four regressions fail: audit/event counts increase on replay, approval create duplicate returns approval_exists instead of original disabled, and state-dependent rejected requests re-execute. Caught."
     }
   ],
   "result": {
-    "mutations_total": 3,
-    "mutations_caught": 3,
+    "mutations_total": 6,
+    "mutations_caught": 6,
     "all_caught": true,
-    "requirement_minimum": 3
+    "requirement_minimum": 3,
+    "rejection_replay_sampling": {
+      "mutations": [
+        "m4",
+        "m5",
+        "m6"
+      ],
+      "all_caught": true
+    }
   }
 }

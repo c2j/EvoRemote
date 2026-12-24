@@ -7051,3 +7051,967 @@ fn explicit_policy_denial_structured_disabled_distinguished_from_generic_task_di
     }
     assert!(events_of(&task_events(addr, &env.token, &disabled_flow.task_id), "auto_approved").is_empty());
 }
+
+fn approval_idem_record(env: &TestEnv, operation: &str, key: &str) -> Value {
+    state_json(env)["approval_domain"]["idempotency"]
+        .as_array()
+        .expect("idempotency records array")
+        .iter()
+        .find(|record| record["operation"] == operation && record["key"] == key)
+        .cloned()
+        .unwrap_or_else(|| panic!("missing idempotency record operation={operation} key={key}"))
+}
+
+#[test]
+fn grant_business_rejections_replay_original_status_code_body_across_restart() {
+    let env = TestEnv::new("grant-reject-replay");
+    let daemon = env.start_lease();
+    let addr = daemon.addr();
+
+    // grant_issue business rejection: an issued grant already exists.
+    let issue_flow = default_ready_flow(addr, &env.token, &env.pairing_token, "grj");
+    let rejected_issue = grant_issue_custom(
+        addr,
+        &env.token,
+        &issue_flow.task_id,
+        &issue_flow.migration_id,
+        terminal_scope(),
+        30,
+        "grj-reject-key",
+    );
+    rejected_issue.assert_error(409, "grant_conflict");
+    let record = approval_idem_record(&env, "grant_issue", "grj-reject-key");
+    assert_eq!(record["status"].as_u64(), Some(409));
+    assert_eq!(record["code"], "grant_conflict");
+    assert_eq!(record["body"], rejected_issue.json);
+
+    // Immediate replay returns the original error shape with no new audit/events.
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, &issue_flow.task_id).len();
+    let replay_issue = grant_issue_custom(
+        addr,
+        &env.token,
+        &issue_flow.task_id,
+        &issue_flow.migration_id,
+        terminal_scope(),
+        30,
+        "grj-reject-key",
+    );
+    replay_issue.assert_error(409, "grant_conflict");
+    assert_eq!(replay_issue.json, rejected_issue.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(
+        task_events(addr, &env.token, &issue_flow.task_id).len(),
+        events_before
+    );
+
+    // Revoke the existing grant; the old rejected key must still replay the
+    // original grant_conflict instead of now succeeding with grant_version 2.
+    grant_revoke_req(
+        addr,
+        &env.token,
+        &issue_flow.task_id,
+        &issue_flow.migration_id,
+        "rotate",
+        "grj-revoke-existing",
+    )
+    .assert_ok();
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, &issue_flow.task_id).len();
+    let replay_issue_after_revoke = grant_issue_custom(
+        addr,
+        &env.token,
+        &issue_flow.task_id,
+        &issue_flow.migration_id,
+        terminal_scope(),
+        30,
+        "grj-reject-key",
+    );
+    replay_issue_after_revoke.assert_error(409, "grant_conflict");
+    assert_eq!(replay_issue_after_revoke.json, rejected_issue.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(
+        task_events(addr, &env.token, &issue_flow.task_id).len(),
+        events_before
+    );
+    let gir_grants = state_json(&env)["approval_domain"]["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|grant| grant["migration_id"] == issue_flow.migration_id.as_str())
+        .count();
+    assert_eq!(gir_grants, 1, "replayed rejection must not create a grant");
+
+    // Same key + different fingerprint conflicts and is audited.
+    let issue_conflict = grant_issue_custom(
+        addr,
+        &env.token,
+        &issue_flow.task_id,
+        &issue_flow.migration_id,
+        terminal_scope(),
+        31,
+        "grj-reject-key",
+    );
+    issue_conflict.assert_error(409, "idempotency_conflict");
+    assert!(audit_has(
+        addr,
+        &env.token,
+        "grant_issue",
+        "rejected:idempotency_conflict"
+    ));
+
+    // grant_revoke business rejection: migration has no grant.
+    validate_bytes_for(&env, addr, "grv", &package_bytes(&sample_package())).assert_ok();
+    let rejected_revoke = grant_revoke_req(
+        addr,
+        &env.token,
+        "grv-task",
+        "grv-mig",
+        "none",
+        "grv-reject-key",
+    );
+    rejected_revoke.assert_error(409, "grant_missing");
+    let record = approval_idem_record(&env, "grant_revoke", "grv-reject-key");
+    assert_eq!(record["status"].as_u64(), Some(409));
+    assert_eq!(record["code"], "grant_missing");
+    assert_eq!(record["body"], rejected_revoke.json);
+
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, "grv-task").len();
+    let replay_revoke = grant_revoke_req(
+        addr,
+        &env.token,
+        "grv-task",
+        "grv-mig",
+        "none",
+        "grv-reject-key",
+    );
+    replay_revoke.assert_error(409, "grant_missing");
+    assert_eq!(replay_revoke.json, rejected_revoke.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(task_events(addr, &env.token, "grv-task").len(), events_before);
+
+    // Issue a grant, then replay the old rejected revoke key. Without the
+    // persisted rejection it would now revoke successfully.
+    issue_grant_req(addr, &env.token, "grv-task", "grv-mig", "grv").assert_ok();
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, "grv-task").len();
+    let replay_revoke_after_issue = grant_revoke_req(
+        addr,
+        &env.token,
+        "grv-task",
+        "grv-mig",
+        "none",
+        "grv-reject-key",
+    );
+    replay_revoke_after_issue.assert_error(409, "grant_missing");
+    assert_eq!(replay_revoke_after_issue.json, rejected_revoke.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(task_events(addr, &env.token, "grv-task").len(), events_before);
+    let grv_grant = state_json(&env)["approval_domain"]["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|grant| grant["migration_id"] == "grv-mig")
+        .expect("grv grant")
+        .clone();
+    assert_eq!(grv_grant["state"], "issued");
+
+    let revoke_conflict = grant_revoke_req(
+        addr,
+        &env.token,
+        "grv-task",
+        "grv-mig",
+        "different",
+        "grv-reject-key",
+    );
+    revoke_conflict.assert_error(409, "idempotency_conflict");
+    assert!(audit_has(
+        addr,
+        &env.token,
+        "grant_revoke",
+        "rejected:idempotency_conflict"
+    ));
+
+    // grant_tighten business rejection: widening policy is rejected 422.
+    let tighten_flow = default_ready_flow(addr, &env.token, &env.pairing_token, "gtj");
+    commit_released_flow(addr, &env.token, &tighten_flow);
+    activate_target(addr, &tighten_flow);
+    let mut widened = sample_approval_policy();
+    widened["tools"][1]["decision"] = json!("pre_grantable");
+    let rejected_tighten = grant_tighten_req(
+        addr,
+        &env.token,
+        &tighten_flow.task_id,
+        &tighten_flow.migration_id,
+        widened.clone(),
+        8,
+        "try_widen",
+        "gtj-reject-key",
+    );
+    rejected_tighten.assert_error(422, "invalid_category_content");
+    assert_eq!(rejected_tighten.json["details"]["detail"], "policy_widening");
+    let record = approval_idem_record(&env, "policy_tighten", "gtj-reject-key");
+    assert_eq!(record["status"].as_u64(), Some(422));
+    assert_eq!(record["code"], "invalid_category_content");
+    assert_eq!(record["body"], rejected_tighten.json);
+
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, &tighten_flow.task_id).len();
+    let replay_tighten = grant_tighten_req(
+        addr,
+        &env.token,
+        &tighten_flow.task_id,
+        &tighten_flow.migration_id,
+        widened.clone(),
+        8,
+        "try_widen",
+        "gtj-reject-key",
+    );
+    replay_tighten.assert_error(422, "invalid_category_content");
+    assert_eq!(replay_tighten.json, rejected_tighten.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(
+        task_events(addr, &env.token, &tighten_flow.task_id).len(),
+        events_before
+    );
+
+    // Apply a valid tighten to v8; replaying the old rejected key must still
+    // return 422 policy_widening, not the now-current 409 version rejection.
+    let mut restricted = sample_approval_policy();
+    restricted["tools"][1]["decision"] = json!("denied");
+    grant_tighten_req(
+        addr,
+        &env.token,
+        &tighten_flow.task_id,
+        &tighten_flow.migration_id,
+        restricted,
+        8,
+        "owner_tightened",
+        "gtj-tighten-ok",
+    )
+    .assert_ok();
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, &tighten_flow.task_id).len();
+    let replay_tighten_after_v8 = grant_tighten_req(
+        addr,
+        &env.token,
+        &tighten_flow.task_id,
+        &tighten_flow.migration_id,
+        widened.clone(),
+        8,
+        "try_widen",
+        "gtj-reject-key",
+    );
+    replay_tighten_after_v8.assert_error(422, "invalid_category_content");
+    assert_eq!(replay_tighten_after_v8.json, rejected_tighten.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(
+        task_events(addr, &env.token, &tighten_flow.task_id).len(),
+        events_before
+    );
+
+    let tighten_conflict = grant_tighten_req(
+        addr,
+        &env.token,
+        &tighten_flow.task_id,
+        &tighten_flow.migration_id,
+        widened.clone(),
+        9,
+        "try_widen",
+        "gtj-reject-key",
+    );
+    tighten_conflict.assert_error(409, "idempotency_conflict");
+    assert!(audit_has(
+        addr,
+        &env.token,
+        "policy_tighten",
+        "rejected:idempotency_conflict"
+    ));
+
+    // Restart: all three rejection records survive with their original
+    // status/code/body and replay without new audit or event records.
+    daemon.shutdown();
+    let restarted = env.start_lease();
+    let addr = restarted.addr();
+
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, &issue_flow.task_id).len();
+    let replay_issue_restart = grant_issue_custom(
+        addr,
+        &env.token,
+        &issue_flow.task_id,
+        &issue_flow.migration_id,
+        terminal_scope(),
+        30,
+        "grj-reject-key",
+    );
+    replay_issue_restart.assert_error(409, "grant_conflict");
+    assert_eq!(replay_issue_restart.json, rejected_issue.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(
+        task_events(addr, &env.token, &issue_flow.task_id).len(),
+        events_before
+    );
+
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, "grv-task").len();
+    let replay_revoke_restart = grant_revoke_req(
+        addr,
+        &env.token,
+        "grv-task",
+        "grv-mig",
+        "none",
+        "grv-reject-key",
+    );
+    replay_revoke_restart.assert_error(409, "grant_missing");
+    assert_eq!(replay_revoke_restart.json, rejected_revoke.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(task_events(addr, &env.token, "grv-task").len(), events_before);
+
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, &tighten_flow.task_id).len();
+    let replay_tighten_restart = grant_tighten_req(
+        addr,
+        &env.token,
+        &tighten_flow.task_id,
+        &tighten_flow.migration_id,
+        widened,
+        8,
+        "try_widen",
+        "gtj-reject-key",
+    );
+    replay_tighten_restart.assert_error(422, "invalid_category_content");
+    assert_eq!(replay_tighten_restart.json, rejected_tighten.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(
+        task_events(addr, &env.token, &tighten_flow.task_id).len(),
+        events_before
+    );
+}
+
+
+#[test]
+fn approval_create_rejection_replays_original_error_across_restart() {
+    let env = TestEnv::new("approval-create-reject");
+    let daemon = env.start_lease();
+    let addr = daemon.addr();
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "acr");
+    commit_released_flow(addr, &env.token, &flow);
+    activate_target(addr, &flow);
+    let expires = env.now() + 60_000;
+
+    // Explicit policy denial branch: approval record and rejection audit are
+    // persisted together with {status, code, body}.
+    let network_scope = json!({"tool_class": "network", "logical_path_prefix": null});
+    let rejected = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "acr-denied",
+        network_scope.clone(),
+        auto_options(),
+        expires,
+        Some("acr-deny-key"),
+    );
+    rejected.assert_error(409, "disabled");
+    assert_eq!(rejected.json["details"]["reason"], "disabled");
+    assert_eq!(rejected.json["details"]["approval_id"], "acr-denied");
+    assert_eq!(approval_state(&env, "acr-denied").unwrap()["state"], "disabled");
+    let record = approval_idem_record(&env, "approval_create", "acr-deny-key");
+    assert_eq!(record["status"].as_u64(), Some(409));
+    assert_eq!(record["code"], "disabled");
+    assert_eq!(record["body"], rejected.json);
+
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, &flow.task_id).len();
+    let approvals_before = state_json(&env)["approvals"].as_array().unwrap().len();
+    let replay = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "acr-denied",
+        network_scope.clone(),
+        auto_options(),
+        expires,
+        Some("acr-deny-key"),
+    );
+    replay.assert_error(409, "disabled");
+    assert_eq!(replay.json, rejected.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(task_events(addr, &env.token, &flow.task_id).len(), events_before);
+    assert_eq!(
+        state_json(&env)["approvals"].as_array().unwrap().len(),
+        approvals_before
+    );
+
+    // reject_approval_audited branch: duplicate approval id is rejected and
+    // its rejection result is persisted and replayed.
+    let pending = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "acr-pending",
+        browser_scope()[0].clone(),
+        auto_options(),
+        expires,
+        Some("acr-pending-key"),
+    );
+    pending.assert_ok();
+    assert_eq!(pending.json["status"], "pending");
+    let duplicate = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "acr-pending",
+        browser_scope()[0].clone(),
+        auto_options(),
+        expires,
+        Some("acr-dup-key"),
+    );
+    duplicate.assert_error(409, "approval_exists");
+    let record = approval_idem_record(&env, "approval_create", "acr-dup-key");
+    assert_eq!(record["status"].as_u64(), Some(409));
+    assert_eq!(record["code"], "approval_exists");
+    assert_eq!(record["body"], duplicate.json);
+
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, &flow.task_id).len();
+    let replay_duplicate = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "acr-pending",
+        browser_scope()[0].clone(),
+        auto_options(),
+        expires,
+        Some("acr-dup-key"),
+    );
+    replay_duplicate.assert_error(409, "approval_exists");
+    assert_eq!(replay_duplicate.json, duplicate.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(task_events(addr, &env.token, &flow.task_id).len(), events_before);
+
+    // Same key + different fingerprint conflicts and is audited.
+    let conflict = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "acr-denied",
+        network_scope.clone(),
+        auto_options(),
+        expires + 1,
+        Some("acr-deny-key"),
+    );
+    conflict.assert_error(409, "idempotency_conflict");
+    assert!(audit_has(
+        addr,
+        &env.token,
+        "approval_create",
+        "rejected:idempotency_conflict"
+    ));
+
+    // Restart and replay both rejection records; the runner credential changes
+    // but the rejection outcome must remain byte-equivalent per error shape.
+    daemon.shutdown();
+    let restarted = env.start_lease();
+    let addr = restarted.addr();
+    let mut flow = flow.clone_for_thread();
+    flow.target_token = register_runner(addr, &env.pairing_token, &flow.target_runner_id);
+
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, &flow.task_id).len();
+    let approvals_before = state_json(&env)["approvals"].as_array().unwrap().len();
+    let replay_denied_restart = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "acr-denied",
+        network_scope,
+        auto_options(),
+        expires,
+        Some("acr-deny-key"),
+    );
+    replay_denied_restart.assert_error(409, "disabled");
+    assert_eq!(replay_denied_restart.json, rejected.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(task_events(addr, &env.token, &flow.task_id).len(), events_before);
+    assert_eq!(
+        state_json(&env)["approvals"].as_array().unwrap().len(),
+        approvals_before
+    );
+
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, &flow.task_id).len();
+    let replay_duplicate_restart = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "acr-pending",
+        browser_scope()[0].clone(),
+        auto_options(),
+        expires,
+        Some("acr-dup-key"),
+    );
+    replay_duplicate_restart.assert_error(409, "approval_exists");
+    assert_eq!(replay_duplicate_restart.json, duplicate.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(task_events(addr, &env.token, &flow.task_id).len(), events_before);
+}
+
+#[test]
+fn approval_answer_rejection_replays_original_error_across_restart() {
+    let env = TestEnv::new("approval-answer-reject");
+    let daemon = env.start_lease();
+    let addr = daemon.addr();
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "aar");
+    commit_released_flow(addr, &env.token, &flow);
+    activate_target(addr, &flow);
+    let pending = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "aar-pending",
+        browser_scope()[0].clone(),
+        auto_options(),
+        env.now() + 120_000,
+        Some("aar-create"),
+    );
+    pending.assert_ok();
+    assert_eq!(pending.json["status"], "pending");
+    let pending_record_before = approval_state(&env, "aar-pending").expect("pending record");
+
+    // Unknown option rejection goes through reject_candidate and persists its
+    // original 409 approval_rejected body.
+    let bad_answer = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "aar-pending",
+        "maybe",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "aar-answer-bad",
+    );
+    bad_answer.assert_error(409, "approval_rejected");
+    assert_eq!(bad_answer.json["details"]["reason"], "unknown_option");
+    assert_eq!(approval_state(&env, "aar-pending").unwrap(), pending_record_before);
+    let record = approval_idem_record(&env, "approval_answer", "aar-answer-bad");
+    assert_eq!(record["status"].as_u64(), Some(409));
+    assert_eq!(record["code"], "approval_rejected");
+    assert_eq!(record["body"], bad_answer.json);
+
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, &flow.task_id).len();
+    let replay_bad = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "aar-pending",
+        "maybe",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "aar-answer-bad",
+    );
+    replay_bad.assert_error(409, "approval_rejected");
+    assert_eq!(replay_bad.json, bad_answer.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(task_events(addr, &env.token, &flow.task_id).len(), events_before);
+    assert_eq!(approval_state(&env, "aar-pending").unwrap(), pending_record_before);
+
+    // Answer validly, then replay the old rejected key. It must return the
+    // original unknown_option error, not already_answered, with no audit/event.
+    let answered = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "aar-pending",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "aar-answer-ok",
+    );
+    answered.assert_ok();
+    assert_eq!(answered.json["state"], "approved");
+    assert_eq!(answered.json["decision_kind"], "human_answered");
+    assert!(answered.json["lease"].is_object());
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, &flow.task_id).len();
+    let replay_bad_after_ok = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "aar-pending",
+        "maybe",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "aar-answer-bad",
+    );
+    replay_bad_after_ok.assert_error(409, "approval_rejected");
+    assert_eq!(replay_bad_after_ok.json, bad_answer.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(task_events(addr, &env.token, &flow.task_id).len(), events_before);
+
+    let answer_conflict = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "aar-pending",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "aar-answer-bad",
+    );
+    answer_conflict.assert_error(409, "idempotency_conflict");
+    assert!(audit_has(
+        addr,
+        &env.token,
+        "approval_answer",
+        "rejected:idempotency_conflict"
+    ));
+
+    // Manual expired branch: approval record closes as expired and the
+    // rejection outcome is persisted atomically; replay leaves it unchanged.
+    let exp_flow = default_ready_flow(addr, &env.token, &env.pairing_token, "aar-exp");
+    commit_released_flow(addr, &env.token, &exp_flow);
+    activate_target(addr, &exp_flow);
+    let exp_pending = create_approval_custom(
+        addr,
+        &exp_flow.target_token,
+        &exp_flow.target_runner_id,
+        &exp_flow,
+        "aar-exp-pending",
+        browser_scope()[0].clone(),
+        auto_options(),
+        env.now() + 500,
+        Some("aar-exp-create"),
+    );
+    exp_pending.assert_ok();
+    assert_eq!(exp_pending.json["status"], "pending");
+    env.advance(501);
+    let expired_answer = answer_approval_key(
+        addr,
+        &env.token,
+        &exp_flow.task_id,
+        "aar-exp-pending",
+        "approve",
+        2,
+        &exp_flow.target_attempt_id,
+        exp_flow.grant_version,
+        "aar-answer-expired",
+    );
+    expired_answer.assert_error(409, "approval_rejected");
+    assert_eq!(expired_answer.json["details"]["reason"], "expired");
+    let expired_record = approval_state(&env, "aar-exp-pending").expect("expired record");
+    assert_eq!(expired_record["state"], "expired");
+    let record = approval_idem_record(&env, "approval_answer", "aar-answer-expired");
+    assert_eq!(record["status"].as_u64(), Some(409));
+    assert_eq!(record["code"], "approval_rejected");
+    assert_eq!(record["body"], expired_answer.json);
+
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, &exp_flow.task_id).len();
+    let replay_expired = answer_approval_key(
+        addr,
+        &env.token,
+        &exp_flow.task_id,
+        "aar-exp-pending",
+        "approve",
+        2,
+        &exp_flow.target_attempt_id,
+        exp_flow.grant_version,
+        "aar-answer-expired",
+    );
+    replay_expired.assert_error(409, "approval_rejected");
+    assert_eq!(replay_expired.json, expired_answer.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(
+        task_events(addr, &env.token, &exp_flow.task_id).len(),
+        events_before
+    );
+    assert_eq!(approval_state(&env, "aar-exp-pending").unwrap(), expired_record);
+
+    // Restart: both rejected answer keys replay their original errors.
+    daemon.shutdown();
+    let restarted = env.start_lease();
+    let addr = restarted.addr();
+
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, &flow.task_id).len();
+    let replay_bad_restart = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "aar-pending",
+        "maybe",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "aar-answer-bad",
+    );
+    replay_bad_restart.assert_error(409, "approval_rejected");
+    assert_eq!(replay_bad_restart.json, bad_answer.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(task_events(addr, &env.token, &flow.task_id).len(), events_before);
+
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, &exp_flow.task_id).len();
+    let replay_expired_restart = answer_approval_key(
+        addr,
+        &env.token,
+        &exp_flow.task_id,
+        "aar-exp-pending",
+        "approve",
+        2,
+        &exp_flow.target_attempt_id,
+        exp_flow.grant_version,
+        "aar-answer-expired",
+    );
+    replay_expired_restart.assert_error(409, "approval_rejected");
+    assert_eq!(replay_expired_restart.json, expired_answer.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(
+        task_events(addr, &env.token, &exp_flow.task_id).len(),
+        events_before
+    );
+    assert_eq!(approval_state(&env, "aar-exp-pending").unwrap(), expired_record);
+}
+
+#[test]
+fn lease_begin_and_settle_rejections_replay_original_errors_across_restart() {
+    let env = TestEnv::new("lease-reject-replay");
+    let daemon = env.start_lease();
+    let addr = daemon.addr();
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "lrr");
+    commit_released_flow(addr, &env.token, &flow);
+    activate_target(addr, &flow);
+    let auto = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "lrr-auto",
+        terminal_scope()[0].clone(),
+        auto_options(),
+        env.now() + 60_000,
+        Some("lrr-auto-key"),
+    );
+    auto.assert_ok();
+    assert_eq!(auto.json["status"], "approved");
+    let lease_id = auto.json["lease"]["lease_id"].as_str().unwrap().to_owned();
+    assert_eq!(lease_state(&env, &lease_id).unwrap()["state"], "issued");
+
+    // Settle on an issued (not begun) lease is rejected via the manual
+    // Err branch and persists {status, code, body}.
+    let rejected_settle = lease_settle_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &lease_id,
+        &flow,
+        1,
+        "applied",
+        Some("lrr-settle-bad"),
+    );
+    rejected_settle.assert_error(409, "lease_not_active");
+    assert_eq!(
+        rejected_settle.json["details"]["reason"],
+        "lease_not_active"
+    );
+    let record = approval_idem_record(&env, "lease_settle", "lrr-settle-bad");
+    assert_eq!(record["status"].as_u64(), Some(409));
+    assert_eq!(record["code"], "lease_not_active");
+    assert_eq!(record["body"], rejected_settle.json);
+
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, &flow.task_id).len();
+    let replay_settle = lease_settle_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &lease_id,
+        &flow,
+        1,
+        "applied",
+        Some("lrr-settle-bad"),
+    );
+    replay_settle.assert_error(409, "lease_not_active");
+    assert_eq!(replay_settle.json, rejected_settle.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(task_events(addr, &env.token, &flow.task_id).len(), events_before);
+    assert_eq!(lease_state(&env, &lease_id).unwrap()["state"], "issued");
+
+    // Begin with a wrong fence is rejected via the manual Err branch and
+    // persists {status, code, body}.
+    let rejected_begin = lease_begin_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &lease_id,
+        &flow,
+        2,
+        Some("lrr-begin-bad"),
+    );
+    rejected_begin.assert_error(409, "fence_mismatch");
+    assert_eq!(rejected_begin.json["details"]["reason"], "fence_mismatch");
+    let record = approval_idem_record(&env, "lease_begin", "lrr-begin-bad");
+    assert_eq!(record["status"].as_u64(), Some(409));
+    assert_eq!(record["code"], "fence_mismatch");
+    assert_eq!(record["body"], rejected_begin.json);
+
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, &flow.task_id).len();
+    let replay_begin = lease_begin_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &lease_id,
+        &flow,
+        2,
+        Some("lrr-begin-bad"),
+    );
+    replay_begin.assert_error(409, "fence_mismatch");
+    assert_eq!(replay_begin.json, rejected_begin.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(task_events(addr, &env.token, &flow.task_id).len(), events_before);
+    assert_eq!(lease_state(&env, &lease_id).unwrap()["state"], "issued");
+
+    // Begin validly. Replaying the previously rejected settle key must return
+    // the original lease_not_active instead of settling the now-active lease.
+    lease_begin_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &lease_id,
+        &flow,
+        1,
+        Some("lrr-begin-ok"),
+    )
+    .assert_ok();
+    assert_eq!(lease_state(&env, &lease_id).unwrap()["state"], "active");
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, &flow.task_id).len();
+    let replay_settle_after_begin = lease_settle_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &lease_id,
+        &flow,
+        1,
+        "applied",
+        Some("lrr-settle-bad"),
+    );
+    replay_settle_after_begin.assert_error(409, "lease_not_active");
+    assert_eq!(replay_settle_after_begin.json, rejected_settle.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(task_events(addr, &env.token, &flow.task_id).len(), events_before);
+    assert_eq!(lease_state(&env, &lease_id).unwrap()["state"], "active");
+
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, &flow.task_id).len();
+    let replay_begin_after_active = lease_begin_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &lease_id,
+        &flow,
+        2,
+        Some("lrr-begin-bad"),
+    );
+    replay_begin_after_active.assert_error(409, "fence_mismatch");
+    assert_eq!(replay_begin_after_active.json, rejected_begin.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(task_events(addr, &env.token, &flow.task_id).len(), events_before);
+
+    let settle_conflict = lease_settle_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &lease_id,
+        &flow,
+        1,
+        "not_applied",
+        Some("lrr-settle-bad"),
+    );
+    settle_conflict.assert_error(409, "idempotency_conflict");
+    assert!(audit_has(
+        addr,
+        &env.token,
+        "lease_settle",
+        "rejected:idempotency_conflict"
+    ));
+    let begin_conflict = lease_begin_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &lease_id,
+        &flow,
+        1,
+        Some("lrr-begin-bad"),
+    );
+    begin_conflict.assert_error(409, "idempotency_conflict");
+    assert!(audit_has(
+        addr,
+        &env.token,
+        "lease_begin",
+        "rejected:idempotency_conflict"
+    ));
+
+    // Restart with a fresh runner credential and replay rejected keys: the
+    // active lease remains active and neither replay adds audit/events.
+    daemon.shutdown();
+    let restarted = env.start_lease();
+    let addr = restarted.addr();
+    let mut flow = flow.clone_for_thread();
+    flow.target_token = register_runner(addr, &env.pairing_token, &flow.target_runner_id);
+    assert_eq!(lease_state(&env, &lease_id).unwrap()["state"], "active");
+
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, &flow.task_id).len();
+    let replay_settle_restart = lease_settle_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &lease_id,
+        &flow,
+        1,
+        "applied",
+        Some("lrr-settle-bad"),
+    );
+    replay_settle_restart.assert_error(409, "lease_not_active");
+    assert_eq!(replay_settle_restart.json, rejected_settle.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(task_events(addr, &env.token, &flow.task_id).len(), events_before);
+    assert_eq!(lease_state(&env, &lease_id).unwrap()["state"], "active");
+
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = task_events(addr, &env.token, &flow.task_id).len();
+    let replay_begin_restart = lease_begin_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &lease_id,
+        &flow,
+        2,
+        Some("lrr-begin-bad"),
+    );
+    replay_begin_restart.assert_error(409, "fence_mismatch");
+    assert_eq!(replay_begin_restart.json, rejected_begin.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(task_events(addr, &env.token, &flow.task_id).len(), events_before);
+    assert_eq!(lease_state(&env, &lease_id).unwrap()["state"], "active");
+}
