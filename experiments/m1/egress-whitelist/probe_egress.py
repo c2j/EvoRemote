@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M1 egress-whitelist live-probe rev 5 (docs/18).
+"""M1 egress-whitelist live-probe rev 6 (docs/18).
 
 This script is a standalone draft for the M1 isolated-experiment profile. It is
 NOT wired into EvoRemote product code. It performs unauthenticated DNS/TCP/TLS/
@@ -47,6 +47,19 @@ Rev 5 (20-r4 review):
     must be plausible/recent relative to evaluation now (no 1970/future/stale
     windows), generated_at must fall in the probe window, and case result
     fields/IDs/kinds must be well-formed and match the configured cases exactly
+
+Rev 6 (20-r6 Owner review):
+  - phase 2 re-observes the live evaluation environment (hostname, platform,
+    python, /etc/resolv.conf nameservers, proxy environment variables) and
+    rejects a saved probe report whose environment does not match it; live
+    proxy environment variables are rejected fail-closed, and live observed
+    nameservers/hostname feed the resolver and collector-host audits instead
+    of report-provided values
+  - E3 allowlist purpose text matches the code-pinned baseline and points to
+    the required code/digest/pin/script-hash/re-review update procedure
+  - --self-test is explicitly documented as synthetic all-green fixture
+    checking only internal logic consistency, not authenticity or proof that
+    live probes ran
 
 Exit codes:
   0  PASS (probe phase pending evidence, evaluation PASS, or validation/self-test)
@@ -96,6 +109,13 @@ PROXY_ENV_VARS = {
     "all_proxy",
     "ftp_proxy",
     "no_proxy",
+}
+PROBE_ENVIRONMENT_KEYS = {
+    "hostname",
+    "platform",
+    "python",
+    "system_nameservers",
+    "proxy_env_present",
 }
 PROVIDER_KINDS = {"allow_once", "allow_always", "reject_once", "reject_always"}
 REQUIRED_ALLOW_KIND_COUNTS = {
@@ -1938,6 +1958,16 @@ def system_resolvers():
     return sorted(set(resolvers))
 
 
+def observe_live_environment():
+    return {
+        "hostname": socket.gethostname(),
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "system_nameservers": system_resolvers(),
+        "proxy_env_present": _present_proxy_env(),
+    }
+
+
 def configured_dns_hosts(config):
     allowlist = config.get("allowlist", [])
     if not isinstance(allowlist, list):
@@ -2174,6 +2204,13 @@ def _synthetic_evidence(
 
 
 def _self_test(config_path):
+    """Run offline regression checks with synthetic all-green fixtures.
+
+    The synthetic allow/deny pairs and evidence prove only that this script's
+    validation/evaluation logic is internally consistent and fail-closed. They
+    are NOT an authenticity check and do not prove that any real network probe
+    ran or that any real denial evidence was collected.
+    """
     checks = []
     failures = []
 
@@ -2192,6 +2229,25 @@ def _self_test(config_path):
     if errors:
         raise AssertionError("; ".join(errors))
 
+    e3_entry = next(
+        (item for item in config.get("allowlist", []) if item.get("id") == "E3"),
+        {},
+    )
+    e3_purpose = e3_entry.get("purpose", "")
+    check(
+        "E3 purpose matches code-pinned baseline procedure",
+        "REQUIRED_ALLOWLIST_SPECS" in e3_purpose
+        and "replace with actual Mars" not in e3_purpose,
+        repr(e3_purpose),
+    )
+    check(
+        "self-test docstring discloses synthetic non-authenticity scope",
+        isinstance(_self_test.__doc__, str)
+        and "synthetic all-green fixtures" in _self_test.__doc__
+        and "NOT an authenticity check" in _self_test.__doc__,
+        repr(_self_test.__doc__),
+    )
+
     # Digest determinism and drift detection.
     digest_a = compute_policy_digest(config)
     digest_b = compute_policy_digest(config)
@@ -2203,6 +2259,19 @@ def _self_test(config_path):
         "tampered config detected via policy_digest",
         any("policy_digest mismatch" in msg for msg in tampered_errors),
         "; ".join(tampered_errors),
+    )
+
+    # Rev 6: live environment observation shape and source consistency.
+    observed_live = observe_live_environment()
+    check(
+        "live environment observation exposes required fields",
+        set(observed_live.keys()) == PROBE_ENVIRONMENT_KEYS
+        and observed_live["hostname"] == socket.gethostname()
+        and observed_live["platform"] == platform.platform()
+        and observed_live["python"] == platform.python_version()
+        and observed_live["system_nameservers"] == system_resolvers()
+        and observed_live["proxy_env_present"] == _present_proxy_env(),
+        repr(observed_live),
     )
 
     # Evaluation positive + negative paths.
@@ -3015,12 +3084,24 @@ def _self_test(config_path):
             )
             return str(path)
 
+        live_env_override = [None]
+
         def run_cli(argv):
+            original_observe = globals().get("observe_live_environment")
+            if live_env_override[0] is not None:
+                snapshot = copy.deepcopy(live_env_override[0])
+                globals()["observe_live_environment"] = (
+                    lambda: copy.deepcopy(snapshot)
+                )
             err_buf = io.StringIO()
-            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
-                err_buf
-            ):
-                rc = main(argv)
+            try:
+                with contextlib.redirect_stdout(
+                    io.StringIO()
+                ), contextlib.redirect_stderr(err_buf):
+                    rc = main(argv)
+            finally:
+                if live_env_override[0] is not None:
+                    globals()["observe_live_environment"] = original_observe
             return rc, err_buf.getvalue()
 
         rc, err = run_cli(
@@ -3493,6 +3574,7 @@ def _self_test(config_path):
             phase_window,
             resolver_hosts_phase,
             observed_hostname="self-test-probe-container",
+            observed_proxy_env=[],
         )
         check(
             "probe phase report is schema-valid and pending evidence",
@@ -3500,6 +3582,7 @@ def _self_test(config_path):
             and probe_phase_report["overall"] == "pending_evidence",
             "; ".join(precheck_probe_report(probe_phase_report, now_ms=now)),
         )
+        live_env_override[0] = copy.deepcopy(probe_phase_report["environment"])
         phase_report_path = pin_write("probe-phase.json", probe_phase_report)
         phase_report_sha = "sha256:" + hashlib.sha256(
             Path(phase_report_path).read_bytes()
@@ -3866,6 +3949,144 @@ def _self_test(config_path):
             in err,
             f"rc={rc} err={err}",
         )
+
+        # Rev 6 (20-r6 F1): live environment binding in phase 2.
+        phase_env = probe_phase_report["environment"]
+        check(
+            "live environment matching report is accepted",
+            not validate_probe_phase_environment(probe_phase_report, phase_env),
+            "; ".join(validate_probe_phase_environment(probe_phase_report, phase_env)),
+        )
+        missing_env_field = copy.deepcopy(probe_phase_report)
+        missing_env_field["environment"].pop("proxy_env_present")
+        check(
+            "probe phase report missing proxy_env_present rejected",
+            any(
+                "missing keys" in msg
+                for msg in precheck_probe_report(missing_env_field, now_ms=now)
+            ),
+            "; ".join(precheck_probe_report(missing_env_field, now_ms=now)),
+        )
+        for field, forged_value in (
+            ("hostname", "forged-other-container"),
+            ("platform", "ForgedPlatform"),
+            ("python", "0.0.0"),
+        ):
+            forged_env = copy.deepcopy(phase_env)
+            forged_env[field] = forged_value
+            env_errors = validate_probe_phase_environment(
+                probe_phase_report, forged_env
+            )
+            check(
+                f"live environment mismatch rejected for {field}",
+                any(f"environment.{field} does not match live" in msg for msg in env_errors),
+                "; ".join(env_errors),
+            )
+        forged_resolvers = copy.deepcopy(phase_env)
+        forged_resolvers["system_nameservers"] = ["203.0.113.53"]
+        resolver_env_errors = validate_probe_phase_environment(
+            probe_phase_report, forged_resolvers
+        )
+        check(
+            "live environment resolver mismatch rejected",
+            any(
+                "environment.system_nameservers does not match live" in msg
+                for msg in resolver_env_errors
+            ),
+            "; ".join(resolver_env_errors),
+        )
+        forged_proxy = copy.deepcopy(phase_env)
+        forged_proxy["proxy_env_present"] = ["HTTPS_PROXY"]
+        proxy_env_errors = validate_probe_phase_environment(
+            probe_phase_report, forged_proxy
+        )
+        check(
+            "live environment proxy mismatch rejected",
+            any(
+                "environment.proxy_env_present does not match live" in msg
+                for msg in proxy_env_errors
+            ),
+            "; ".join(proxy_env_errors),
+        )
+        live_proxy_report = copy.deepcopy(probe_phase_report)
+        live_proxy_report["environment"]["proxy_env_present"] = ["HTTPS_PROXY"]
+        live_proxy_errors = validate_probe_phase_environment(
+            live_proxy_report, live_proxy_report["environment"]
+        )
+        check(
+            "live proxy environment variables rejected even when report matches",
+            any(
+                "live evaluation environment has proxy environment variables present" in msg
+                for msg in live_proxy_errors
+            ),
+            "; ".join(live_proxy_errors),
+        )
+        env_mismatch_report = copy.deepcopy(probe_phase_report)
+        env_mismatch_report["environment"]["hostname"] = "forged-other-container"
+        env_mismatch_path = pin_write("env-mismatch-report.json", env_mismatch_report)
+        env_mismatch_evidence = copy.deepcopy(phase_evidence)
+        env_mismatch_evidence["delivery"]["probe_phase_report_sha256"] = (
+            "sha256:"
+            + hashlib.sha256(Path(env_mismatch_path).read_bytes()).hexdigest()
+        )
+        env_mismatch_evidence_path = pin_write(
+            "env-mismatch-evidence.json", env_mismatch_evidence
+        )
+        rc, err = run_cli(
+            [
+                "--config",
+                config_path,
+                "--evaluate-report",
+                env_mismatch_path,
+                "--evidence-file",
+                env_mismatch_evidence_path,
+                "--raw-evidence-file",
+                str(phase_raw_path),
+            ]
+        )
+        check(
+            "CLI phase 2 rejects report environment mismatch with 64 (not PASS)",
+            rc == EXIT_USAGE
+            and "environment.hostname does not match live evaluation environment" in err,
+            f"rc={rc} err={err}",
+        )
+        env_mismatch_resolver_report = copy.deepcopy(probe_phase_report)
+        env_mismatch_resolver_report["environment"]["system_nameservers"] = [
+            "203.0.113.53"
+        ]
+        env_mismatch_resolver_path = pin_write(
+            "env-mismatch-resolver-report.json", env_mismatch_resolver_report
+        )
+        env_mismatch_resolver_evidence = copy.deepcopy(phase_evidence)
+        env_mismatch_resolver_evidence["delivery"]["probe_phase_report_sha256"] = (
+            "sha256:"
+            + hashlib.sha256(
+                Path(env_mismatch_resolver_path).read_bytes()
+            ).hexdigest()
+        )
+        env_mismatch_resolver_evidence_path = pin_write(
+            "env-mismatch-resolver-evidence.json", env_mismatch_resolver_evidence
+        )
+        rc, err = run_cli(
+            [
+                "--config",
+                config_path,
+                "--evaluate-report",
+                env_mismatch_resolver_path,
+                "--evidence-file",
+                env_mismatch_resolver_evidence_path,
+                "--raw-evidence-file",
+                str(phase_raw_path),
+            ]
+        )
+        check(
+            "CLI phase 2 rejects report resolver mismatch with 64 (not PASS)",
+            rc == EXIT_USAGE
+            and "environment.system_nameservers does not match live evaluation environment"
+            in err,
+            f"rc={rc} err={err}",
+        )
+        live_env_override[0] = None
 
     # Rev 3: collector_host hostname normalization.
     check(
@@ -4475,7 +4696,7 @@ def precheck_probe_report(report, now_ms=None):
     if not isinstance(environment, dict):
         errors.append("probe report environment must be an object")
     else:
-        env_keys = {"hostname", "platform", "python", "system_nameservers"}
+        env_keys = PROBE_ENVIRONMENT_KEYS
         unknown_env = sorted(set(environment.keys()) - env_keys)
         missing_env = sorted(env_keys - set(environment.keys()))
         if unknown_env:
@@ -4498,6 +4719,81 @@ def precheck_probe_report(report, now_ms=None):
         ):
             errors.append(
                 "probe report environment.system_nameservers must be a non-empty array of strings"
+            )
+        proxy_env = environment.get("proxy_env_present")
+        if not isinstance(proxy_env, list) or not all(
+            isinstance(item, str) and item for item in proxy_env
+        ):
+            errors.append(
+                "probe report environment.proxy_env_present must be an array of strings"
+            )
+    return errors
+
+
+def validate_probe_phase_environment(report, live_environment):
+    errors = []
+    environment = report.get("environment") if isinstance(report, dict) else None
+    if not isinstance(environment, dict) or not isinstance(live_environment, dict):
+        return ["probe report environment and live environment must be objects"]
+    for field in ("hostname", "platform", "python"):
+        if environment.get(field) != live_environment.get(field):
+            errors.append(
+                f"probe report environment.{field} does not match live evaluation environment"
+            )
+    report_resolvers = environment.get("system_nameservers")
+    live_resolvers = live_environment.get("system_nameservers")
+    if not isinstance(report_resolvers, list) or not report_resolvers or not all(
+        isinstance(item, str) and item for item in report_resolvers
+    ):
+        errors.append(
+            "probe report environment.system_nameservers must be a non-empty array of strings"
+        )
+    elif not isinstance(live_resolvers, list) or not all(
+        isinstance(item, str) and item for item in live_resolvers
+    ):
+        errors.append(
+            "live evaluation environment.system_nameservers must be an array of strings"
+        )
+    else:
+        report_norm = sorted({item.split("%", 1)[0] for item in report_resolvers})
+        live_norm = sorted({item.split("%", 1)[0] for item in live_resolvers})
+        if report_norm != live_norm:
+            errors.append(
+                "probe report environment.system_nameservers does not match live evaluation environment "
+                f"(report={report_norm!r} live={live_norm!r})"
+            )
+    report_proxy = environment.get("proxy_env_present")
+    live_proxy = live_environment.get("proxy_env_present")
+    report_proxy_norm = (
+        sorted({item.lower() for item in report_proxy})
+        if isinstance(report_proxy, list)
+        and all(isinstance(item, str) and item for item in report_proxy)
+        else None
+    )
+    live_proxy_norm = (
+        sorted({item.lower() for item in live_proxy})
+        if isinstance(live_proxy, list)
+        and all(isinstance(item, str) and item for item in live_proxy)
+        else None
+    )
+    if report_proxy_norm is None:
+        errors.append(
+            "probe report environment.proxy_env_present must be an array of non-empty strings"
+        )
+    if live_proxy_norm is None:
+        errors.append(
+            "live evaluation environment.proxy_env_present must be an array of non-empty strings"
+        )
+    if report_proxy_norm is not None and live_proxy_norm is not None:
+        if report_proxy_norm != live_proxy_norm:
+            errors.append(
+                "probe report environment.proxy_env_present does not match live evaluation environment "
+                f"(report={report_proxy_norm!r} live={live_proxy_norm!r})"
+            )
+        if live_proxy_norm:
+            errors.append(
+                "live evaluation environment has proxy environment variables present: "
+                f"{live_proxy_norm!r}"
             )
     return errors
 
@@ -4549,6 +4845,9 @@ def build_probe_phase_report(
     probe_window,
     observed_resolvers,
     observed_hostname=None,
+    observed_proxy_env=None,
+    observed_platform=None,
+    observed_python=None,
 ):
     errors = []
     script_hash = None
@@ -4601,9 +4900,18 @@ def build_probe_phase_report(
     )
     environment = {
         "hostname": probe_hostname,
-        "platform": platform.platform(),
-        "python": platform.python_version(),
+        "platform": platform.platform()
+        if observed_platform is None
+        else observed_platform,
+        "python": platform.python_version()
+        if observed_python is None
+        else observed_python,
         "system_nameservers": list(observed_resolvers or []),
+        "proxy_env_present": list(
+            _present_proxy_env()
+            if observed_proxy_env is None
+            else observed_proxy_env
+        ),
     }
     return {
         "schema_version": 1,
@@ -4625,7 +4933,7 @@ def build_probe_phase_report(
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="EvoRemote M1 egress-whitelist live-probe rev 5 (docs/18)"
+        description="EvoRemote M1 egress-whitelist live-probe rev 6 (docs/18)"
     )
     parser.add_argument("--config", default=None, help="whitelist config JSON path")
     parser.add_argument(
@@ -4656,7 +4964,7 @@ def main(argv=None):
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="run offline internal self-test (no external network)",
+        help="run offline internal regression self-test with synthetic fixtures (not an authenticity or real-probe check; no external network)",
     )
     parser.add_argument(
         "--probe-only",
@@ -4858,12 +5166,17 @@ def main(argv=None):
         probe_end_ms = utc_now_ms()
         if probe_end_ms < probe_start_ms:
             probe_end_ms = probe_start_ms
+        live_environment = observe_live_environment()
         probe_report = build_probe_phase_report(
             config,
             raw_sha,
             case_results,
             (probe_start_ms, probe_end_ms),
-            system_resolvers(),
+            live_environment["system_nameservers"],
+            observed_hostname=live_environment["hostname"],
+            observed_proxy_env=live_environment["proxy_env_present"],
+            observed_platform=live_environment["platform"],
+            observed_python=live_environment["python"],
         )
         try:
             Path(args.json_out).write_text(
@@ -4970,18 +5283,25 @@ def main(argv=None):
             for msg in compatibility_errors:
                 print(f"REPORT ERROR: {msg}", file=sys.stderr)
             return EXIT_USAGE
-        saved_environment = probe_report["environment"]
+        live_environment = observe_live_environment()
+        environment_errors = validate_probe_phase_environment(
+            probe_report, live_environment
+        )
+        if environment_errors:
+            for msg in environment_errors:
+                print(f"REPORT ERROR: {msg}", file=sys.stderr)
+            return EXIT_USAGE
         report = evaluate_run(
             config,
             probe_report["cases"],
             evidence,
             raw_sha,
-            observed_resolvers=saved_environment["system_nameservers"],
+            observed_resolvers=live_environment["system_nameservers"],
             probe_window=(
                 probe_report["probe_window_start_unix_ms"],
                 probe_report["probe_window_end_unix_ms"],
             ),
-            observed_hostname=saved_environment["hostname"],
+            observed_hostname=live_environment["hostname"],
             observed_raw_evidence_sha256=observed_raw_evidence_sha256,
             observed_probe_phase_report_sha256=probe_report_sha256,
             now_ms=evaluation_now_ms,
@@ -4990,7 +5310,7 @@ def main(argv=None):
         report["evaluated_at_utc"] = utc_now_iso()
         report["probe_phase_report_sha256"] = probe_report_sha256
         report["probe_phase_generated_at_utc"] = probe_report["generated_at_utc"]
-        report["environment"] = saved_environment
+        report["environment"] = live_environment
         if probe_report["overall"] == "probe_fail":
             report["overall"] = "fail"
             report["errors"].extend(

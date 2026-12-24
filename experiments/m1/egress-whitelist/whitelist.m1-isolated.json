@@ -27,7 +27,7 @@
       "port": 53,
       "protocol": "dns",
       "direction": "outbound",
-      "purpose": "container-internal DNS resolver sample; replace with actual Mars container resolver address and recompute policy_digest before live use"
+      "purpose": "container-internal DNS resolver exact baseline (host 127.0.0.11 is pinned by code REQUIRED_ALLOWLIST_SPECS; substituting another resolver requires updating the code baseline, policy_digest/config pins and script hash, then Owner re-review)"
     }
   ],
   "allow_cases": [
@@ -217,5 +217,5 @@
       "port": 443
     }
   ],
-  "policy_digest": "sha256:7dff06a926fb942b56e5b6aedbb8c46f80b549d10682e5e4ea060f450417cd64"
+  "policy_digest": "sha256:02f1905d3d225b4a0e9548bc21ffcd71cc560d3d02746f5a0fe810a3a51f5871"
 }
