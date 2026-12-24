@@ -1,0 +1,189 @@
+{
+  "schema_version": 1,
+  "recorded_at": "2026-12-24",
+  "scope": "EvoRemote M1 approval semantics implementation (Controller backend + protocol/tests). Runner toolhost integration is explicitly NOT wired and is listed under honest_boundaries.",
+  "final_workspace_test": {
+    "container_log": "experiments/m1/results/approval/container/workspace-test.log",
+    "container_exitcode_file": "experiments/m1/results/approval/container/workspace-test.exitcode",
+    "host_log": "experiments/m1/results/approval/host/workspace-test.log",
+    "host_exitcode_file": "experiments/m1/results/approval/host/workspace-test.exitcode",
+    "passed": 164,
+    "failed": 0,
+    "ignored": 1,
+    "baseline_passed": 140,
+    "baseline_ignored": 1,
+    "added_passed_tests": 24
+  },
+  "approval_unit_tests": [
+    "approval::tests::state_transition_tables_reject_illegal_edges_without_mutation",
+    "approval::tests::runtime_decision_matrix_distinguishes_disabled_undeclared_denied_revoked_fingerprint_pending",
+    "approval::tests::option_selection_requires_exactly_one_known_allow_once_and_unique_ids",
+    "approval::tests::grant_redemption_priority_transitions_expired_and_rejects_conflicts",
+    "approval::tests::idempotency_domain_scopes_fingerprint_retention_and_no_overwrite",
+    "approval::tests::lease_begin_revoke_settle_exception_and_expiry_enforcement",
+    "approval::tests::timeout_escalation_creates_unknown_effect_review_and_settled_is_never_escalated",
+    "approval::tests::concurrent_begin_revoke_expire_settle_invariants_16_threads_1200_rounds"
+  ],
+  "approval_integration_tests": [
+    "approval_policy_validation_digest_ttl_bounds_and_network_binding",
+    "grant_ttl_scope_idempotency_restart_and_commit_redemption_rules",
+    "profile_fail_closed_pending_queue_restart_and_approval_expiry",
+    "runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout",
+    "policy_tighten_widening_version_ordering_revocation_and_ready_abort",
+    "human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding",
+    "explicit_policy_denial_structured_disabled_distinguished_from_generic_task_disabled",
+    "grant_business_rejections_replay_original_status_code_body_across_restart",
+    "approval_create_rejection_replays_original_error_across_restart",
+    "approval_answer_rejection_replays_original_error_across_restart",
+    "lease_begin_and_settle_rejections_replay_original_errors_across_restart"
+  ],
+  "existing_related_regression_tests": [
+    "approvals_reject_stale_expired_and_unknown_answers_and_are_audited",
+    "credential_and_source_release_evidence_validation",
+    "old_epoch_fence_chain_rejects_writes_and_guards_unfreeze",
+    "acceptance_5_controller_restart_rejects_old_credentials_and_prevents_second_writer",
+    "package_v1_category_table_and_barrier_rules",
+    "unknown_top_level_package_key_is_rejected_category_with_priority",
+    "package_upload_and_validate_pipeline_categories_and_registry"
+  ],
+  "docs17_acceptance_map": {
+    "A1": [
+      "approval_policy_validation_digest_ttl_bounds_and_network_binding",
+      "package_v1_category_table_and_barrier_rules"
+    ],
+    "A2": [
+      "approval_policy_validation_digest_ttl_bounds_and_network_binding",
+      "policy_tighten_widening_version_ordering_revocation_and_ready_abort"
+    ],
+    "A3": [
+      "approval_policy_validation_digest_ttl_bounds_and_network_binding"
+    ],
+    "A4": [
+      "approval_policy_validation_digest_ttl_bounds_and_network_binding",
+      "grant_ttl_scope_idempotency_restart_and_commit_redemption_rules"
+    ],
+    "A5": [
+      "approval_policy_validation_digest_ttl_bounds_and_network_binding"
+    ],
+    "B1": [
+      "grant_ttl_scope_idempotency_restart_and_commit_redemption_rules"
+    ],
+    "B2": [
+      "grant_ttl_scope_idempotency_restart_and_commit_redemption_rules"
+    ],
+    "B3": [
+      "grant_ttl_scope_idempotency_restart_and_commit_redemption_rules",
+      "approval::tests::grant_redemption_priority_transitions_expired_and_rejects_conflicts"
+    ],
+    "B4": [
+      "grant_ttl_scope_idempotency_restart_and_commit_redemption_rules",
+      "credential_and_source_release_evidence_validation"
+    ],
+    "B5": [
+      "grant_ttl_scope_idempotency_restart_and_commit_redemption_rules",
+      "runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout",
+      "human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding",
+      "approval::tests::idempotency_domain_scopes_fingerprint_retention_and_no_overwrite",
+      "grant_business_rejections_replay_original_status_code_body_across_restart",
+      "approval_create_rejection_replays_original_error_across_restart",
+      "approval_answer_rejection_replays_original_error_across_restart",
+      "lease_begin_and_settle_rejections_replay_original_errors_across_restart"
+    ],
+    "C1": [
+      "runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout"
+    ],
+    "C2": [
+      "runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout",
+      "approval::tests::option_selection_requires_exactly_one_known_allow_once_and_unique_ids"
+    ],
+    "C3": [
+      "runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout",
+      "approval::tests::lease_begin_revoke_settle_exception_and_expiry_enforcement"
+    ],
+    "C4": [
+      "profile_fail_closed_pending_queue_restart_and_approval_expiry",
+      "approval::tests::runtime_decision_matrix_distinguishes_disabled_undeclared_denied_revoked_fingerprint_pending"
+    ],
+    "D1": [
+      "profile_fail_closed_pending_queue_restart_and_approval_expiry"
+    ],
+    "D2": [
+      "profile_fail_closed_pending_queue_restart_and_approval_expiry"
+    ],
+    "E1": [
+      "human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding",
+      "approvals_reject_stale_expired_and_unknown_answers_and_are_audited"
+    ],
+    "E2": [
+      "runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout",
+      "human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding"
+    ],
+    "E3": [
+      "policy_tighten_widening_version_ordering_revocation_and_ready_abort"
+    ],
+    "E4": [
+      "explicit_policy_denial_structured_disabled_distinguished_from_generic_task_disabled"
+    ],
+    "F1": [
+      "explicit_policy_denial_structured_disabled_distinguished_from_generic_task_disabled",
+      "package_upload_and_validate_pipeline_categories_and_registry"
+    ],
+    "F2": [
+      "runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout",
+      "explicit_policy_denial_structured_disabled_distinguished_from_generic_task_disabled"
+    ],
+    "G1": [
+      "approval::tests::concurrent_begin_revoke_expire_settle_invariants_16_threads_1200_rounds",
+      "experiments/m1/results/mutations/summary.json"
+    ],
+    "G2": [
+      "runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout",
+      "approval::tests::lease_begin_revoke_settle_exception_and_expiry_enforcement",
+      "approval::tests::state_transition_tables_reject_illegal_edges_without_mutation",
+      "experiments/m1/results/mutations/summary.json",
+      "lease_begin_and_settle_rejections_replay_original_errors_across_restart"
+    ],
+    "G3": [
+      "runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout",
+      "approval::tests::lease_begin_revoke_settle_exception_and_expiry_enforcement"
+    ],
+    "G4": [
+      "runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout",
+      "approval::tests::timeout_escalation_creates_unknown_effect_review_and_settled_is_never_escalated"
+    ],
+    "G5": [
+      "runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout",
+      "approval::tests::timeout_escalation_creates_unknown_effect_review_and_settled_is_never_escalated",
+      "approval::tests::concurrent_begin_revoke_expire_settle_invariants_16_threads_1200_rounds",
+      "experiments/m1/results/mutations/summary.json"
+    ],
+    "G6": [
+      "human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding"
+    ]
+  },
+  "mutation_verification": {
+    "summary": "experiments/m1/results/mutations/summary.json",
+    "mutations": 6,
+    "all_caught": true,
+    "rejection_replay_sampling": {
+      "mutations": [
+        "m4",
+        "m5",
+        "m6"
+      ],
+      "all_caught": true,
+      "scope": "business rejection persistence, rejection replay status/error shape, rejection replay lookup-before-gate"
+    },
+    "restored_source_hashes": {
+      "crates/evoremote-controller/src/approval.rs": "d8dae2434802c5d95a535b9888bcc6ac7c256b425fe1f45c72ca3157086dca70",
+      "crates/evoremote-controller/src/execution.rs": "45aaf476411787183e1224f42b27282cec624b9c376de7b6e94005a6eb8391ac"
+    }
+  },
+  "honest_boundaries": [
+    "Runner toolhost.rs still uses local AutoApprove and is NOT wired to Controller approval/lease/grant routes; Controller-side approval semantics and tests do not imply Runner-side end-to-end enforcement.",
+    "Unregistered egress profiles fall back to a fail-closed M1 profile with lease_begin_supported=false; deployments/tests must explicitly register a lease-capable profile (DaemonConfig::add_egress_profile) to enable auto/human lease begin. Tests use TestEnv::start_lease for that purpose.",
+    "Human reject option records state=approved/decision_kind=human_answered with lease=null and audit detail noting no lease is issued for reject option; no side effect is allowed.",
+    "Documentation route table updated in docs/02-protocol.md; implementation route list is authoritative in daemon.rs EXTERNAL_ROUTES/INTERNAL_RUNNER_ROUTES and /v1/capabilities.",
+    "No EvoBuddy eb-kernel source was modified; see experiments/m1/results/evobuddy/summary.json for the #110/#111/#112 ancestry and zero crates/eb-kernel diff check."
+  ]
+}

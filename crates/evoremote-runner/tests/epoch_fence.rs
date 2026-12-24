@@ -7,6 +7,7 @@ use evoremote_runner::{AttemptStart, EffectError, RunnerError, RuntimeState};
 use serde_json::{Value, json};
 
 fn release_and_commit(addr: std::net::SocketAddr, flow: &Flow) {
+    let (grant_id, grant_version) = issue_grant_req(addr, &flow.task_id, &flow.migration_id, &flow.prefix);
     post_control(
         addr,
         DEVICE_TOKEN,
@@ -27,7 +28,11 @@ fn release_and_commit(addr: std::net::SocketAddr, flow: &Flow) {
         DEVICE_TOKEN,
         &format!("/v1/migrations/{}/commit", flow.migration_id),
         control_envelope(
-            json!({"ready_credential": flow.ready_credential}),
+            json!({
+                "ready_credential": flow.ready_credential,
+                "grant_id": grant_id,
+                "grant_version": grant_version
+            }),
             Some(&format!("commit-{}", flow.prefix)),
             None,
             None,
@@ -97,6 +102,8 @@ fn reverse_commit(
     validate.assert_ok();
     let rv_credential = validate.json["ready_credential"].clone();
     assert!(rv_credential.is_object(), "{}", validate.text);
+    let (rv_grant_id, rv_grant_version) =
+        issue_grant_req(addr, &flow.task_id, &rv_migration_id, &format!("{}-rv", flow.prefix));
     post_control(
         addr,
         DEVICE_TOKEN,
@@ -117,7 +124,11 @@ fn reverse_commit(
         DEVICE_TOKEN,
         &format!("/v1/migrations/{rv_migration_id}/commit"),
         control_envelope(
-            json!({"ready_credential": rv_credential}),
+            json!({
+                "ready_credential": rv_credential,
+                "grant_id": rv_grant_id,
+                "grant_version": rv_grant_version
+            }),
             Some(&format!("reverse-commit-{}", flow.prefix)),
             None,
             None,

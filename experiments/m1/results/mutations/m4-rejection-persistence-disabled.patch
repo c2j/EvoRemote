@@ -1,0 +1,12 @@
+--- /tmp/evoremote-m1-mut-backup/execution.rs.orig	2026-12-24 16:18:25
++++ crates/evoremote-controller/src/execution.rs	2026-12-24 16:18:29
+@@ -6404,6 +6404,9 @@
+         error: &ProtocolError,
+         now: u64,
+     ) {
++        if error.status >= 400 {
++            return;
++        }
+         Self::approval_remember_outcome(
+             candidate,
+             tenant_id,

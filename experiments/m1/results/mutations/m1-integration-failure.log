@@ -1,0 +1,24 @@
+   Compiling evoremote-controller v0.1.0 (/Users/c2j/orca/workspaces/EvoRemote/m1-run/crates/evoremote-controller)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.47s
+     Running tests/e2_controller.rs (target/debug/build/evoremote-controller/fa292d66daa2883f/out/e2_controller-fa292d66daa2883f)
+
+running 1 test
+test runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout ... FAILED
+
+failures:
+
+---- runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout stdout ----
+
+thread 'runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout' (9324960) panicked at crates/evoremote-controller/tests/e2_controller.rs:169:9:
+assertion `left == right` failed: expected 200, got 409 body={"authoritative_state_required":true,"code":"fence_mismatch","details":{"reason":"fence_mismatch"},"message":"MUTATION: settle requires current_fence (pre-exception implementation)","operation_id":null,"status":409}
+  left: 409
+ right: 200
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 34 filtered out; finished in 0.58s
+
+error: test failed, to rerun pass `-p evoremote-controller --test e2_controller`

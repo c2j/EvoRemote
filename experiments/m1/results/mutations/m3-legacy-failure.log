@@ -1,0 +1,23 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.02s
+     Running tests/e2_controller.rs (target/debug/build/evoremote-controller/fa292d66daa2883f/out/e2_controller-fa292d66daa2883f)
+
+running 1 test
+test approvals_reject_stale_expired_and_unknown_answers_and_are_audited ... FAILED
+
+failures:
+
+---- approvals_reject_stale_expired_and_unknown_answers_and_are_audited stdout ----
+
+thread 'approvals_reject_stale_expired_and_unknown_answers_and_are_audited' (9326906) panicked at crates/evoremote-controller/tests/e2_controller.rs:160:9:
+assertion `left == right` failed: unexpected status 200 body={"answered":true,"approval_id":"appr-1","decision_kind":"human_answered","lease":{"approval_id":"appr-1","attempt_id":"ap-tgt-attempt","begun_at_unix_ms":null,"decision_kind":"human_answered","execution_epoch":2,"expires_at_unix_ms":1700000060000,"fence_token":1,"grant_id":"grant_e0eb230765a448bd27b5a44a4bd5d9f9","grant_version":1,"issued_at_unix_ms":1700000000000,"lease_id":"lease_ec768c179a9adc7be1a69ddf2881f7e7","lease_scope":{"logical_path_prefix":null,"tool_class":"browser"},"migration_id":"ap-mig","option_fingerprint":"sha256:6f8fdeb6b60b86fd2843c3362dc588a88c81b4c70f574cef4ef4ec28c15c0672","option_id":"approve","outstanding_timeout_at_unix_ms":null,"policy_digest":"sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78","policy_version":7,"revoke_requested_at_unix_ms":null,"settled_at_unix_ms":null,"settlement":null,"state":"issued","task_id":"ap-task","tenant_id":"tenant-a","unknown_effect_review_id":null},"option_id":"approve","replayed":false,"state":"approved"}
+  left: 200
+ right: 409
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    approvals_reject_stale_expired_and_unknown_answers_and_are_audited
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 34 filtered out; finished in 0.24s
+
+error: test failed, to rerun pass `-p evoremote-controller --test e2_controller`

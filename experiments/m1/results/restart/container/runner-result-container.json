@@ -1,0 +1,10 @@
+{
+  "runner_pid": 30,
+  "rejected_code": "epoch_fenced",
+  "other_error": null,
+  "frozen": true,
+  "freeze_reason": "controller_epoch_fenced",
+  "attempt_state": "Stopped",
+  "effects": 2,
+  "audits": 13
+}

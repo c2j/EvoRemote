@@ -67,11 +67,18 @@ Rust crate 版本另行管理。共同使用 Rust 类型并不能替代 wire 兼
 | `POST /v1/tasks/{id}/messages` | 发送新的用户消息 |
 | `POST /v1/tasks/{id}/cancel` | 请求取消，不等于已经确认停止 |
 | `POST /v1/tasks/{id}/approvals/{approval}/answer` | 带版本和范围的审批回答 |
+| `GET /v1/tasks/{id}/attempts/{attempt}/barrier` | 查询撤销屏障（draining / drained / unknown_effect_escalated） |
+| `POST /v1/tasks/{id}/lease-timeout-sweep` | 触发执行租约与待决审批的到期扫描（超时转未知效果复核） |
+| `POST /v1/migrations/{id}/grant` | 签发绑定迁移/策略/TTL 的预执行 grant |
+| `POST /v1/migrations/{id}/grant/revoke` | 撤销 grant 并推进 fence/屏障 |
+| `POST /v1/migrations/{id}/grant/tighten` | 原子收紧审批策略并撤销旧 grant |
 | `POST /v1/tasks/{id}/reverse-migrations` | 创建使用最新状态的反向交接 |
 | `GET /v1/tasks/{id}/artifacts` | 已授权文件元数据 |
 | `GET /v1/tasks/{id}/artifacts/{artifact}/content` | 按逻辑对象读取内容 |
 
 源端释放可由桌面转发本地 Runner 的凭据，但 Controller 必须验证其来源、任务/epoch、manifest 绑定和有效性。不得接受未认证客户端随意声明 `source_stopped=true`。
+
+M1 实跑在 Controller 实现中新增的内部 Runner 路由（仅供已认证 Runner，不对外暴露）：`POST /internal/runners/{id}/approvals`、`POST /internal/runners/{id}/leases/{lease}/begin`、`POST /internal/runners/{id}/leases/{lease}/settle`。完整外部/内部路由表与 `/v1/capabilities` 输出以 `crates/evoremote-controller/src/daemon.rs` 的 `EXTERNAL_ROUTES` / `INTERNAL_RUNNER_ROUTES` 为准；审批/租约语义与验收见 [docs/17](17-m1-approval-semantics.md) 与 [docs/19](19-m1-run-report.md)。
 
 文件接口接受逻辑 artifact ID，不开放任意宿主绝对路径读取。服务器仍需在实际访问时校验任务授权、对象身份/版本及路径边界。
 

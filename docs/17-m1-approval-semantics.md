@@ -1,7 +1,7 @@
 # EvoRemote M1 审批语义章（E6 夜间无人值守审批设计）
 
 - 日期：2026-12-24（**rev 7：20-r7（Owner 亲审）RequestChanges 文档补正；含 20-r1/20-r2/20-r3/20-r3-recheck/20-r4/20-r5/20-r6 修订**）
-- 状态：**纯设计文档，供 Owner 审阅**；零产品代码改动，不实施任何审批逻辑。文中每条与既有设计不同的地方标注「新增」或「变更」并给出依据。修订范围见 §10「待 Owner 追认清单」、§11「20-r1 修订对照」、§12「20-r2 修订对照」、§13「20-r3 修订对照」、§14「20-r3-recheck 修订对照」、§15「20-r4 修订对照」与 §16「20-r6 修订对照（含 rev 7 F4 文档补记）」；rev 6 曾修订文档与 `experiments/m1/egress-whitelist/probe_egress.py` 探针及其 `whitelist.m1-isolated.json` 配置文案/摘要，rev 7 仅补正 docs/17 与 docs/18（不改探针/配置），不宣告任何产品实现。
+- 状态：**设计文档（rev 7 定稿）**。rev 7 当时仅为设计、零产品代码改动；当前 M1 实跑分支已按本设计在 Controller 侧实施审批/租约/grant 语义并通过回归与变异验证，实施交付、证据与诚实边界（Runner toolhost 尚未接线、默认 profile fail-closed）见 [docs/19](19-m1-run-report.md)。文中每条与既有设计不同的地方标注「新增」或「变更」并给出依据。修订范围见 §10「待 Owner 追认清单」、§11「20-r1 修订对照」、§12「20-r2 修订对照」、§13「20-r3 修订对照」、§14「20-r3-recheck 修订对照」、§15「20-r4 修订对照」与 §16「20-r6 修订对照（含 rev 7 F4 文档补记）」；rev 6 曾修订文档与 `experiments/m1/egress-whitelist/probe_egress.py` 探针及其 `whitelist.m1-isolated.json` 配置文案/摘要，rev 7 仅补正 docs/17 与 docs/18（不改探针/配置），不宣告任何产品实现（当前分支实施见 docs/19）。
 - 基线：`origin/main` `1eef50d`（含 docs/14 rev 3.2 `fb392f5`、docs/15 E2 Controller、docs/16 E3 Runner）。本轮继续与 docs/14 rev 3.2 的 **M1 隔离实验选项 b** 保持一致，不放宽任何语义正确性验收。
 - 20-r1 复审结论：Blocking×3（运行期撤销/执行 TOCTOU、resolver 集合等值审计、不可信 JSON 有界）、Major×3 与 Minor #7–#10 已在本 rev 2 与 docs/18 rev 2 逐项修订（对照见 §11）；本轮**不宣称**与 EvoBuddy #111 的进程内 `APPROVAL_GATE` 等价，见 §4.6。
 - 20-r2 复审结论：2 个 Blocking 已在本修订闭合——①明确 active 租约的 **settle 例外**（用租约不可变 `fence_token` 报告结果并排空屏障，撤销后 `begin`/新授权仍拒绝；20-r3 起删除冗余的 `begun_fence_token`，见 §4.6），更新 G1/G2/G5 并发变异回归（见 §4.6、§8）；②`probe_egress.py` 在提供 `--evidence-file` 时强制要求 `--raw-evidence-file` 且校验哈希（详见 docs/18）。非阻塞项（`--print-digest` 结构化校验、attestation 时间界、摘录哈希无法自证切片）同步修订（见 §12、docs/18）。
@@ -214,9 +214,9 @@ Grant {
 
 AGENTS.md 第 12 条要求：幂等键跨重启稳定、查重先于 gate、fingerprint 内生（非调用方提供）、有保留策略、禁止并行迁移。M1 对 grant 签发/撤销、审批创建/作答、执行租约 `begin/settle` 统一采用以下幂等域定义：
 
-- **键空间**：`idempotency_key` 属于服务端记录的命名域 `(tenant_id, authenticated_principal_id, operation, resource_scope, idempotency_key)`，其中 `operation ∈ {grant_issue, grant_revoke, approval_create, approval_answer, lease_begin, lease_settle}`，`resource_scope` 至少含 `task_id`/`migration_id` 或 `attempt_id` 等目标对象。跨租户/跨主体/跨操作复用同一 key 互不命中、不得泄露存在性；`idempotency_key` 须为有长度上限的标量字符串。
+- **键空间**：`idempotency_key` 属于服务端记录的命名域 `(tenant_id, authenticated_principal_id, operation, resource_scope, idempotency_key)`，其中 `operation ∈ {grant_issue, grant_revoke, policy_tighten, approval_create, approval_answer, lease_begin, lease_settle}`，`resource_scope` 至少含 `task_id`/`migration_id` 或 `attempt_id` 等目标对象。跨租户/跨主体/跨操作复用同一 key 互不命中、不得泄露存在性；`idempotency_key` 须为有长度上限的标量字符串。
 - **内生 fingerprint**：`request_fingerprint = SHA-256(canonical_json({operation, resource_scope, semantic_request_body}))`，由 Controller 从通过认证与结构校验的请求正文、绑定对象与当前服务端语义版本自行计算；**不接受调用方传入 fingerprint 字段**（`deny_unknown_fields` 拒绝）。
-- **查重顺序**：在认证/租户作用域解析之后、任何状态机 gate/授权评估/配额判断之前先查幂等记录（查重先于 gate）。命中同 key 且同 fingerprint → 返回原持久化结果（含原状态码/裁决），**不重复执行转换、不重复签发/撤销、不重复落业务审计**；命中同 key 不同 fingerprint → 拒绝 `idempotency_conflict`（并落拒绝审计），不得覆盖旧记录。首次执行的结果（含成功与业务拒绝的持久结果）与最终状态在同一持久事务写入；失败未提交不留半截幂等记录。
+- **查重顺序**：在认证/租户作用域解析之后、任何状态机 gate/授权评估/配额判断之前先查幂等记录（查重先于 gate）。命中同 key 且同 fingerprint → 返回原持久化结果（含原状态码/裁决），**不重复执行转换、不重复签发/撤销、不重复落业务审计**；命中同 key 不同 fingerprint → 拒绝 `idempotency_conflict`（并落拒绝审计），不得覆盖旧记录。首次执行的结果（含成功与业务拒绝的持久结果）与最终状态在同一持久事务写入；记录持久化 `{status, code, body}`（成功为 `200` + 响应 JSON；业务拒绝为原 HTTP 状态、原错误码与完整错误响应体），重放时按原状态码与错误形状返回（不会把拒绝重放成 200，也不重复评估 gate 或改写业务状态）；失败未提交不留半截幂等记录。
 - **跨重启稳定**：幂等记录随 Controller 权威状态持久化（与目标 grant/审批/租约同存储事务），重启后仍能重放/冲突；不得用进程内缓存作为唯一查重依据。
 - **保留策略**：幂等记录保留到目标迁移终态后至少 30 天（M1 留证窗口内不得清理；更细策略待 Owner 追认），过期清理也必须先确保目标迁移已终态且无待决审批/活跃租约；清理动作落审计。
 - **并发与并行**：同一幂等域的并发首次请求由权威存储原子裁决（恰一个成功，其余重放同一结果或冲突拒绝）；同一 migration 不允许并行迁移/并行兑换（§4.3 G7），同 attempt 的权限决策与执行租约串行（§4.6）。
@@ -527,7 +527,7 @@ EvoRemote 的「指纹」对象从插件的 `{capabilities, execution, content_h
 | docs/01 §5.2 policy 类目（工具/路径/网络/资源/审批范围） | 一致；如实说明 §5.2 是状态包类目而非完整审批章 | 文首核对、§3.1 |
 | #111 闸门 state 枚举与拒因 | 复用 5 态 + 6 拒因命名/语义（顶层不扩张枚举）；前置条件 disabled/undeclared 顺序一致；显式策略 denied 以结构化 details `policy_denied` 区分；过期归类 pending/not_approved，作答/兑换保留具体 reason | §5.1–§5.4 |
 | #111 兜底记录/拒因审计 | 采用：拒绝全落审计、持久拒因记录；不把单进程内 `APPROVAL_GATE` 当作跨进程等价物 | §5.1、§5.2 |
-| 运行期撤销/执行 TOCTOU（#111 等价声明） | **不宣称与 #111 等价**；净新增 §4.6 执行租约/fencing/begin 原子排序/撤销屏障与 fail-closed profile 准入；settle 例外已显式定义（不可变 `lease.fence_token`，由 begin 等式按构造等于 begin 时 fence；不授予新执行），撤销后 begin 仍拒；**本轮为设计，尚未实现**，实现须先通过 §8 G1–G6（含 16×1200 并发与变异验证）才可宣称该不变量成立 | §1、§4.4、§4.6、§8、§12 |
+| 运行期撤销/执行 TOCTOU（#111 等价声明） | **不宣称与 #111 等价**；净新增 §4.6 执行租约/fencing/begin 原子排序/撤销屏障与 fail-closed profile 准入；settle 例外已显式定义（不可变 `lease.fence_token`，由 begin 等式按构造等于 begin 时 fence；不授予新执行），撤销后 begin 仍拒；**Controller 侧已实现并测试**（`approval.rs`/`execution.rs`/`daemon.rs`，G1–G6 回归含 16×1200 并发与 3 项变异验证），**Runner toolhost 尚未接线到 Controller 审批/租约路由**，默认未注册 profile fail-closed `lease_begin_supported=false`；不将 Controller 测试通过表述为 Runner 端到端强制已生效，详见 docs/19 | §1、§4.4、§4.6、§8、§12、docs/19 |
 | provider-kind 精确集与歧义 | 已知集 `{allow_once,allow_always,reject_once,reject_always}`，恰一个 `allow_once`+唯一 option_id 才自动；未知/缺失/多个/仅 allow_always/reject 不自动；不选 allow_always | §2 5a、§4.4、§5.2 |
 | grant TTL 强制上限 | `grant_policy.max_ttl_seconds` 必填整数 `1..28800`，进 digest/Ready 链；签发超限 `grant_ttl_exceeds_bound` | §3.1、§3.3、§4.1、§4.2 |
 | 幂等域（P2-1） | 键空间含租户/主体/操作/资源；内生 fingerprint；查重先于 gate；冲突审计；跨重启与保留策略；禁并行迁移 | §4.1a、§6、§8 B5 |
@@ -535,7 +535,7 @@ EvoRemote 的「指纹」对象从插件的 `{capabilities, execution, content_h
 | #110 指纹+fail-closed+版本重审形态 | 采用为 policy digest + 版本单调 + fail-closed；不复用插件对象 | §3、§7.2 |
 | EvoPlugin-Spec PR#9 §6.7 / PR#10 授权面边界 | 明确分离；`mutation=true` 4 条未开放不阻塞 M1，且不被打开发；validate 拒绝 `host_invoke_gated` | §7 |
 | 既有实现差距如实标注 | 已列：policy 正文缺失、digest 未重算、无 grant、answer 缺 revoked/current grant 校验、Runner AutoApprove 本地模式待替换 | §1、§5、§9 |
-| 零产品代码改动 | 满足（仅文档修订与 docs/18 探针脚本/白名单草案；未改产品代码） | git diff 核对 |
+| 设计轮零产品代码改动 | rev 7 设计轮满足（当时仅文档修订与 docs/18 探针脚本/白名单草案）；当前 M1 实跑实施另行提交 Controller/protocol 改动与测试，见 docs/19 | git diff 核对（docs/19） |
 | 20-r1 Owner 追认项 | 已列 §10 待 Owner 追认清单（P1-1/P2-1 等）；不静默生效 | §10、§11 |
 
 ---

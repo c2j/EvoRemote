@@ -1,0 +1,91 @@
+{
+  "controller_restart_replay": {
+    "ack_code": "epoch_fenced",
+    "ack_status": 409,
+    "active_fenced_epochs": [
+      1,
+      2
+    ],
+    "cancel_status_code": "epoch_fenced",
+    "cancel_status_status": 409,
+    "claim_code": "epoch_fenced",
+    "claim_status": 409,
+    "dispatch_code": "epoch_fenced",
+    "dispatch_status": 409,
+    "event_code": "epoch_fenced",
+    "event_status": 409,
+    "forward_credential_code": "credential_replayed",
+    "forward_credential_status": 409,
+    "new_token_changed": true,
+    "old_epoch_event_absent": true,
+    "old_token_dispatch_code": "runner_credential_rejected",
+    "old_token_dispatch_status": 401,
+    "old_token_freeze_report_code": "runner_credential_rejected",
+    "old_token_freeze_report_status": 401,
+    "pre_restart_audit_persisted": true,
+    "reconcile_code": "epoch_fenced",
+    "reconcile_status": 409,
+    "reverse_credential_code": "credential_replayed",
+    "reverse_credential_status": 409,
+    "runner_child": {
+      "attempt_state": "Stopped",
+      "audits": 13,
+      "effects": 2,
+      "freeze_reason": "controller_epoch_fenced",
+      "frozen": true,
+      "other_error": null,
+      "rejected_code": "epoch_fenced",
+      "runner_pid": 30
+    },
+    "task_execution_epoch": 3
+  },
+  "mode": "container_whole_machine_restart_replay",
+  "pre_restart": {
+    "authority_sha256_after_reverse": "sha256:35a28d7e6fe66a7b6e47a55bb2ecbecf69d06949632f560ad41c305e19efa6ca",
+    "pre_restart_audit": {
+      "actor": "user-a",
+      "detail": "execution right committed: epoch 2 -> 3",
+      "migration_id": "rv-rcp-mig",
+      "occurred_at_unix_ms": 1700000000000,
+      "operation": "commit",
+      "outcome": "applied",
+      "sequence": 46,
+      "task_id": "rcp-task",
+      "tenant_id": "tenant-a"
+    },
+    "runner_attempt_state": "Stopped",
+    "runner_effects_count": 2
+  },
+  "root": "/probe",
+  "runner_process_restart_replay": {
+    "ack_code": "epoch_fenced",
+    "ack_status": 409,
+    "active_fenced_epochs": [
+      1,
+      2
+    ],
+    "cancel_status_code": "epoch_fenced",
+    "cancel_status_status": 409,
+    "claim_code": "epoch_fenced",
+    "claim_status": 409,
+    "dispatch_code": "epoch_fenced",
+    "dispatch_status": 409,
+    "event_code": "epoch_fenced",
+    "event_status": 409,
+    "forward_credential_code": "credential_replayed",
+    "forward_credential_status": 409,
+    "new_token_changed": false,
+    "old_epoch_event_absent": true,
+    "old_token_dispatch_code": "runner_credential_rejected",
+    "old_token_dispatch_status": 401,
+    "old_token_freeze_report_code": "runner_credential_rejected",
+    "old_token_freeze_report_status": 401,
+    "pre_restart_audit_persisted": true,
+    "reconcile_code": "epoch_fenced",
+    "reconcile_status": 409,
+    "reverse_credential_code": "credential_replayed",
+    "reverse_credential_status": 409,
+    "runner_child": null,
+    "task_execution_epoch": 3
+  }
+}

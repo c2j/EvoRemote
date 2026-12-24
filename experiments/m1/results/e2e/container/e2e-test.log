@@ -1,0 +1,55 @@
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded digest v0.10.7
+  Downloaded block-buffer v0.10.4
+  Downloaded cfg-if v1.0.5
+  Downloaded crypto-common v0.1.7
+  Downloaded cpufeatures v0.2.17
+  Downloaded generic-array v0.14.7
+  Downloaded itoa v1.0.19
+  Downloaded serde_core v1.0.230
+  Downloaded version_check v0.9.5
+  Downloaded zmij v1.0.23
+  Downloaded quote v1.0.47
+  Downloaded sha2 v0.10.9
+  Downloaded typenum v1.20.1
+  Downloaded unicode-ident v1.0.27
+  Downloaded serde_derive v1.0.230
+  Downloaded proc-macro2 v1.0.107
+  Downloaded serde v1.0.230
+  Downloaded memchr v2.8.4
+  Downloaded serde_json v1.0.157
+  Downloaded syn v3.0.10
+  Downloaded libc v0.2.191
+   Compiling proc-macro2 v1.0.107
+   Compiling version_check v0.9.5
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling typenum v1.20.1
+   Compiling serde_core v1.0.230
+   Compiling zmij v1.0.23
+   Compiling libc v0.2.191
+   Compiling serde v1.0.230
+   Compiling serde_json v1.0.157
+   Compiling memchr v2.8.4
+   Compiling generic-array v0.14.7
+   Compiling itoa v1.0.19
+   Compiling cfg-if v1.0.5
+   Compiling syn v3.0.10
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling digest v0.10.7
+   Compiling cpufeatures v0.2.17
+   Compiling sha2 v0.10.9
+   Compiling serde_derive v1.0.230
+   Compiling evoremote-protocol v0.1.0 (/src/crates/evoremote-protocol)
+   Compiling evoremote-controller v0.1.0 (/src/crates/evoremote-controller)
+   Compiling evoremote-runner v0.1.0 (/src/crates/evoremote-runner)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 21.25s
+     Running tests/e2e.rs (/tmp/target/debug/build/evoremote-runner/cf4e7f0eb752f23b/out/e2e-cf4e7f0eb752f23b)
+
+running 1 test
+test container_e2e_controller_handoff_runner_resume_execute_reverse_bundle ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.56s
+

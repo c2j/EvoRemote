@@ -72,6 +72,7 @@ pub mod handback;
 pub mod registry;
 pub mod package;
 pub mod execution;
+pub mod approval;
 pub mod daemon;
 
 /// Persisted controller state. Private: callers can only change it through

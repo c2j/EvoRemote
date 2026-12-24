@@ -1,0 +1,65 @@
+   Compiling evoremote-controller v0.1.0 (/Users/c2j/orca/workspaces/EvoRemote/m1-run/crates/evoremote-controller)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.29s
+     Running tests/e2_controller.rs (target/debug/build/evoremote-controller/fa292d66daa2883f/out/e2_controller-fa292d66daa2883f)
+
+running 2 tests
+test grant_business_rejections_replay_original_status_code_body_across_restart ... FAILED
+test lease_begin_and_settle_rejections_replay_original_errors_across_restart ... FAILED
+
+failures:
+
+---- grant_business_rejections_replay_original_status_code_body_across_restart stdout ----
+
+thread 'grant_business_rejections_replay_original_status_code_body_across_restart' (9322847) panicked at crates/evoremote-controller/tests/e2_controller.rs:7102:5:
+assertion `left == right` failed
+  left: 13
+ right: 12
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- lease_begin_and_settle_rejections_replay_original_errors_across_restart stdout ----
+
+thread 'lease_begin_and_settle_rejections_replay_original_errors_across_restart' (9322848) panicked at crates/evoremote-controller/tests/e2_controller.rs:7854:5:
+assertion `left == right` failed
+  left: 24
+ right: 23
+
+
+failures:
+    grant_business_rejections_replay_original_status_code_body_across_restart
+    lease_begin_and_settle_rejections_replay_original_errors_across_restart
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.36s
+
+error: test failed, to rerun pass `-p evoremote-controller --test e2_controller`
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.02s
+     Running tests/e2_controller.rs (target/debug/build/evoremote-controller/fa292d66daa2883f/out/e2_controller-fa292d66daa2883f)
+
+running 2 tests
+test approval_create_rejection_replays_original_error_across_restart ... FAILED
+test approval_answer_rejection_replays_original_error_across_restart ... FAILED
+
+failures:
+
+---- approval_create_rejection_replays_original_error_across_restart stdout ----
+
+thread 'approval_create_rejection_replays_original_error_across_restart' (9322900) panicked at crates/evoremote-controller/tests/e2_controller.rs:179:9:
+assertion `left == right` failed: unexpected error code, body={"authoritative_state_required":true,"code":"approval_exists","details":{},"message":"approval id already exists","operation_id":null,"status":409}
+  left: "approval_exists"
+ right: "disabled"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- approval_answer_rejection_replays_original_error_across_restart stdout ----
+
+thread 'approval_answer_rejection_replays_original_error_across_restart' (9322899) panicked at crates/evoremote-controller/tests/e2_controller.rs:7629:5:
+assertion `left == right` failed
+  left: 22
+ right: 21
+
+
+failures:
+    approval_answer_rejection_replays_original_error_across_restart
+    approval_create_rejection_replays_original_error_across_restart
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.29s
+
+error: test failed, to rerun pass `-p evoremote-controller --test e2_controller`

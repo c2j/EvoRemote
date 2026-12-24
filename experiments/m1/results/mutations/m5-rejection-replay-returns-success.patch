@@ -1,0 +1,11 @@
+--- /tmp/evoremote-m1-mut-backup/execution.rs.orig	2026-12-24 16:18:25
++++ crates/evoremote-controller/src/execution.rs	2026-12-24 16:18:40
+@@ -6330,7 +6330,7 @@
+             body,
+             ..
+         } = record;
+-        if code.is_none() {
++        if code.is_none() || true {
+             return Ok(body);
+         }
+         let fallback_code = body

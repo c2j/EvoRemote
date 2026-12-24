@@ -28,6 +28,7 @@
 //! - Runner control identities are bound to the controller incarnation.
 //!   Restart rotates the incarnation and revokes old runner credentials.
 
+use crate::approval;
 use crate::package::{self, PackageRejection};
 use crate::registry;
 use evoremote_protocol::e2::*;
@@ -120,6 +121,7 @@ impl ProtocolError {
                 "kind": rejection.kind.as_str(),
                 "category": rejection.category,
                 "message": rejection.message,
+                "detail": rejection.detail,
             }),
         )
     }
@@ -201,6 +203,12 @@ struct CommitRecord {
     credential_id: CredentialId,
     start_intent_id: IntentId,
     manifest_digest: String,
+    #[serde(default)]
+    grant_id: Option<String>,
+    #[serde(default)]
+    grant_version: Option<u64>,
+    #[serde(default)]
+    policy_digest: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,6 +411,22 @@ struct ApprovalRecord {
     expires_at_unix_ms: u64,
     answered_option: Option<String>,
     answered_at_unix_ms: Option<u64>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    decision_kind: Option<String>,
+    #[serde(default)]
+    policy_denied: bool,
+    #[serde(default)]
+    denial_kind: Option<String>,
+    #[serde(default)]
+    details: Option<Value>,
+    #[serde(default)]
+    options_fingerprint: Option<String>,
+    #[serde(default)]
+    policy_version: Option<u64>,
+    #[serde(default)]
+    policy_digest: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -489,6 +513,8 @@ struct AuthorityState {
     events: Vec<TaskEventRecord>,
     idempotency: Vec<IdempotencyRecord>,
     audits: Vec<AuditRecord>,
+    #[serde(default)]
+    approval_domain: approval::ApprovalDomain,
 }
 
 impl AuthorityState {
@@ -513,6 +539,7 @@ impl AuthorityState {
             events: Vec::new(),
             idempotency: Vec::new(),
             audits: Vec::new(),
+            approval_domain: approval::ApprovalDomain::default(),
         }
     }
 }
@@ -616,6 +643,21 @@ impl Authority {
 
     pub fn incarnation(&self) -> String {
         self.state.incarnation.clone()
+    }
+
+    pub fn register_egress_profile(
+        &mut self,
+        profile_id: &str,
+        policy_digest: &str,
+        adapter: &str,
+        lease_begin_supported: bool,
+    ) {
+        self.state.approval_domain.register_egress_profile(
+            profile_id,
+            policy_digest,
+            adapter,
+            lease_begin_supported,
+        );
     }
 
     pub fn now(&self) -> u64 {
@@ -788,6 +830,152 @@ impl Authority {
         sequence
     }
 
+    fn apply_due_grant_expiry(
+        state: &mut AuthorityState,
+        tenant_id: &TenantId,
+        migration: &AuthorityMigration,
+        actor: &str,
+        operation: &str,
+        now: u64,
+    ) -> Result<Vec<approval::RevocationBarrier>, ProtocolError> {
+        let result = approval::expire_due_grants(
+            &mut state.approval_domain,
+            tenant_id,
+            &migration.task_id,
+            &migration.migration_id,
+            now,
+            &crate::random_token("barrier"),
+        )
+        .map_err(approval_protocol_error)?;
+        if !result.expired_grants.is_empty() {
+            Self::audit_apply(
+                state,
+                tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(&migration.migration_id),
+                "grant_expired",
+                format!(
+                    "{operation} observed due grant expiry: {:?}",
+                    result.expired_grants
+                ),
+                now,
+            );
+        }
+        for barrier in &result.barriers {
+            Self::audit_apply(
+                state,
+                tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(&migration.migration_id),
+                "revocation_barrier",
+                format!(
+                    "barrier {} state={:?} pending={:?} fence_at_trigger={}",
+                    barrier.barrier_id,
+                    barrier.state,
+                    barrier.pending_lease_ids,
+                    barrier.fence_at_trigger
+                ),
+                now,
+            );
+            Self::push_event(
+                state,
+                tenant_id,
+                &migration.task_id,
+                &migration.execution_id,
+                &migration.owner.attempt_id,
+                migration.owner.execution_epoch,
+                "revocation_barrier",
+                barrier_view(barrier),
+                now,
+            );
+        }
+        Ok(result.barriers)
+    }
+
+    fn reject_candidate(
+        &mut self,
+        mut candidate: AuthorityState,
+        tenant_id: &TenantId,
+        actor: &str,
+        task_id: Option<&TaskId>,
+        migration_id: Option<&MigrationId>,
+        operation: &str,
+        idem_operation: &str,
+        resource_scope: &str,
+        key: Option<&IdempotencyKey>,
+        body_value: &Value,
+        error: ProtocolError,
+        now: u64,
+    ) -> Result<Value, ProtocolError> {
+        Self::audit_push(
+            &mut candidate,
+            tenant_id,
+            actor,
+            task_id,
+            migration_id,
+            operation,
+            AuditOutcome::Rejected(error.code.clone()),
+            error.message.clone(),
+            now,
+        );
+        Self::approval_remember_rejection(
+            &mut candidate,
+            tenant_id,
+            actor,
+            idem_operation,
+            resource_scope,
+            key,
+            body_value,
+            &error,
+            now,
+        );
+        self.commit_state(candidate)?;
+        Err(error)
+    }
+
+    fn reject_approval_audited(
+        &mut self,
+        tenant_id: &TenantId,
+        actor: &str,
+        task_id: Option<&TaskId>,
+        migration_id: Option<&MigrationId>,
+        audit_operation: &str,
+        idem_operation: &str,
+        resource_scope: &str,
+        key: Option<&IdempotencyKey>,
+        body_value: &Value,
+        error: ProtocolError,
+        now: u64,
+    ) -> Result<Value, ProtocolError> {
+        let mut candidate = self.state.clone();
+        Self::audit_push(
+            &mut candidate,
+            tenant_id,
+            actor,
+            task_id,
+            migration_id,
+            audit_operation,
+            AuditOutcome::Rejected(error.code.clone()),
+            error.message.clone(),
+            now,
+        );
+        Self::approval_remember_rejection(
+            &mut candidate,
+            tenant_id,
+            actor,
+            idem_operation,
+            resource_scope,
+            key,
+            body_value,
+            &error,
+            now,
+        );
+        self.commit_state(candidate)?;
+        Err(error)
+    }
+
     fn migration_view(migration: &AuthorityMigration) -> Value {
         let start_intent = migration.start_intent.as_ref().map(|intent| {
             json!({
@@ -811,6 +999,9 @@ impl Authority {
                 "credential_id": commit.credential_id,
                 "start_intent_id": commit.start_intent_id,
                 "manifest_digest": commit.manifest_digest,
+                "grant_id": commit.grant_id,
+                "grant_version": commit.grant_version,
+                "policy_digest": commit.policy_digest,
             })
         });
         let source_release = migration.source_release.as_ref().map(|release| {
@@ -2217,6 +2408,7 @@ impl Authority {
                     "policy version {} does not match transaction policy version {}",
                     validation.package.policy.policy_version, migration.policy_version
                 ),
+                detail: Some("policy_version_mismatch".into()),
             };
             return self.reject_package(
                 device,
@@ -2227,6 +2419,110 @@ impl Authority {
                 now,
             );
         }
+        let reject_invalid = |message: String, detail: Option<&str>| PackageRejection {
+            kind: package::RejectionKind::InvalidCategoryContent,
+            category: Some("policy".into()),
+            message: if let Some(detail) = detail {
+                format!("{message} (details: {detail})")
+            } else {
+                message
+            },
+            detail: detail.map(str::to_owned),
+        };
+        let Some(raw_policy) = &validation.package.policy.approval_policy else {
+            let rejection = reject_invalid(
+                "approval_policy is required in M1 packages".into(),
+                Some("missing_approval_policy"),
+            );
+            return self.reject_package(
+                device,
+                actor,
+                &migration,
+                migration_id,
+                &rejection,
+                now,
+            );
+        };
+        let parsed_policy = {
+            let raw_bytes = match serde_json::to_vec(raw_policy) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    let rejection = reject_invalid("approval_policy is not valid JSON".into(), None);
+                    return self.reject_package(device, actor, &migration, migration_id, &rejection, now);
+                }
+            };
+            let policy = match approval::parse_bounded_policy(&raw_bytes) {
+                Ok(policy) => policy,
+                Err(error) => {
+                    let rejection = reject_invalid(
+                        error.message.clone(),
+                        Some(error.detail),
+                    );
+                    return self.reject_package(device, actor, &migration, migration_id, &rejection, now);
+                }
+            };
+            let digest = match approval::policy_digest(&policy) {
+                Ok(digest) => digest,
+                Err(error) => {
+                    let rejection = reject_invalid(error.message.clone(), Some(error.detail));
+                    return self.reject_package(device, actor, &migration, migration_id, &rejection, now);
+                }
+            };
+            if validation.package.policy.digest != digest {
+                let rejection = reject_invalid(
+                    "policy digest does not match canonical approval_policy digest".into(),
+                    Some("digest_mismatch"),
+                );
+                return self.reject_package(device, actor, &migration, migration_id, &rejection, now);
+            }
+            let Some(profile) = self
+                .state
+                .approval_domain
+                .egress_profile(&policy.network.egress_profile_id)
+            else {
+                let rejection = reject_invalid(
+                    "network.egress_profile_id is not a registered profile".into(),
+                    Some("network_binding_invalid"),
+                );
+                return self.reject_package(device, actor, &migration, migration_id, &rejection, now);
+            };
+            if profile.policy_digest != policy.network.egress_policy_digest {
+                let rejection = reject_invalid(
+                    "network.egress_policy_digest does not match registered profile digest".into(),
+                    Some("network_binding_invalid"),
+                );
+                return self.reject_package(device, actor, &migration, migration_id, &rejection, now);
+            }
+            if let Some(existing) = self
+                .state
+                .approval_domain
+                .policy_for(&device.tenant_id, migration_id)
+            {
+                if migration.policy_version < existing.policy_version {
+                    let rejection = reject_invalid(
+                        "approval policy version must be monotonic".into(),
+                        Some("policy_version_regression"),
+                    );
+                    return self.reject_package(device, actor, &migration, migration_id, &rejection, now);
+                }
+                if migration.policy_version == existing.policy_version
+                    && digest != existing.policy_digest
+                {
+                    let rejection = reject_invalid(
+                        "same policy version cannot change approval policy digest".into(),
+                        Some("policy_version_frozen"),
+                    );
+                    return self.reject_package(device, actor, &migration, migration_id, &rejection, now);
+                }
+                if migration.policy_version > existing.policy_version {
+                    if let Err(error) = approval::check_policy_widening(&existing.policy, &policy) {
+                        let rejection = reject_invalid(error.message.clone(), Some(error.detail));
+                        return self.reject_package(device, actor, &migration, migration_id, &rejection, now);
+                    }
+                }
+            }
+            (policy, digest, profile.lease_begin_supported)
+        };
         let mut candidate = self.state.clone();
         if candidate.migrations[index].phase == MigrationPhase::Exporting {
             Self::apply_phase(
@@ -2300,6 +2596,20 @@ impl Authority {
             "package validated with bound credential",
             now,
         )?;
+        let policy_digest_value = Some(parsed_policy.1.clone());
+        {
+            let (policy, digest, profile_supports_lease_begin) = &parsed_policy;
+            candidate.approval_domain.policies.push(approval::StoredApprovalPolicy {
+                tenant_id: device.tenant_id.clone(),
+                task_id: migration.task_id.clone(),
+                migration_id: migration_id.clone(),
+                policy_version: migration.policy_version,
+                policy_digest: digest.clone(),
+                policy: policy.clone(),
+                profile_supports_lease_begin: *profile_supports_lease_begin,
+                registered_at_unix_ms: now,
+            });
+        }
         let credential = ReadyCredential {
             credential_version: CREDENTIAL_VERSION,
             credential_id: new_id("cred"),
@@ -2314,6 +2624,9 @@ impl Authority {
             issued_epoch: migration.owner.execution_epoch,
             issued_at_unix_ms: now,
             expires_at_unix_ms: now.saturating_add(CREDENTIAL_TTL_MS),
+            grant_id: None,
+            grant_version: None,
+            policy_digest: policy_digest_value,
         };
         candidate.credentials.push(StoredReadyCredential {
             tenant_id: device.tenant_id.clone(),
@@ -2710,6 +3023,98 @@ impl Authority {
                 now,
             );
         }
+        let policy_binding = self
+            .state
+            .approval_domain
+            .policy_for(&device.tenant_id, migration_id)
+            .cloned();
+        let mut redeemed_grant: Option<(usize, String, u64, String)> = None;
+        if let Some(policy) = &policy_binding {
+            if body.ready_credential.policy_digest.as_deref() != Some(policy.policy_digest.as_str())
+            {
+                return self.reject_audited(
+                    &device.tenant_id,
+                    actor,
+                    Some(&migration.task_id),
+                    Some(migration_id),
+                    "commit",
+                    ProtocolError::conflict_details(
+                        "credential_invalid",
+                        "ready credential is not bound to the current approval policy digest",
+                        json!({"reason": "policy_digest_mismatch"}),
+                    ),
+                    now,
+                );
+            }
+            let mut candidate = self.state.clone();
+            match approval::check_grant_redemption(
+                &mut candidate.approval_domain,
+                &device.tenant_id,
+                &migration.task_id,
+                migration_id,
+                false,
+                migration.policy_version,
+                &policy.policy_digest,
+                now,
+            ) {
+                Ok(index) => {
+                    let grant = &candidate.approval_domain.grants[index];
+                    let mismatch = if body.grant_id.as_deref() != Some(grant.grant_id.as_str()) {
+                        Some("grant_missing")
+                    } else if body.grant_version != Some(grant.grant_version) {
+                        Some("stale_grant_version")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = mismatch {
+                        let error = ProtocolError::conflict_details(
+                            "grant_redeem_rejected",
+                            format!("grant redemption rejected: {reason}"),
+                            json!({"reason": reason, "grant_rejected": true}),
+                        );
+                        Self::audit_push(
+                            &mut candidate,
+                            &device.tenant_id,
+                            actor,
+                            Some(&migration.task_id),
+                            Some(migration_id),
+                            "grant_redeem_rejected",
+                            AuditOutcome::Rejected(error.code.clone()),
+                            format!("reason={reason}"),
+                            now,
+                        );
+                        self.commit_state(candidate)?;
+                        return Err(error);
+                    }
+                    redeemed_grant = Some((
+                        index,
+                        grant.grant_id.clone(),
+                        grant.grant_version,
+                        grant.policy_digest.clone(),
+                    ));
+                }
+                Err(reject) => {
+                    let error = ProtocolError::conflict_details(
+                        "grant_redeem_rejected",
+                        format!("grant redemption rejected: {}", reject.reason()),
+                        json!({"reason": reject.reason(), "grant_rejected": true}),
+                    );
+                    Self::audit_push(
+                        &mut candidate,
+                        &device.tenant_id,
+                        actor,
+                        Some(&migration.task_id),
+                        Some(migration_id),
+                        "grant_redeem_rejected",
+                        AuditOutcome::Rejected(error.code.clone()),
+                        format!("reason={}", reject.reason()),
+                        now,
+                    );
+                    self.commit_state(candidate)?;
+                    return Err(error);
+                }
+            }
+        }
         let old_epoch = migration.owner.execution_epoch;
         let new_epoch = old_epoch
             .checked_add(1)
@@ -2725,6 +3130,47 @@ impl Authority {
         let manifest_digest = migration.manifest_digest.clone().unwrap_or_default();
         let mut candidate = self.state.clone();
         self.cleanup_idempotency(&mut candidate, now)?;
+        if let Some((grant_index, grant_id, grant_version, policy_digest)) = redeemed_grant.clone() {
+            approval::redeem_grant(
+                &mut candidate.approval_domain,
+                grant_index,
+                &new_owner.attempt_id,
+                new_epoch,
+                now,
+            )
+            .map_err(|error| ProtocolError::conflict(error.code, error.message))?;
+            Self::audit_apply(
+                &mut candidate,
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "grant_redeemed",
+                format!(
+                    "grant {grant_id} v{grant_version} redeemed for attempt {} epoch {new_epoch}",
+                    new_owner.attempt_id
+                ),
+                now,
+            );
+            Self::push_event(
+                &mut candidate,
+                &device.tenant_id,
+                &migration.task_id,
+                &migration.execution_id,
+                &new_owner.attempt_id,
+                new_epoch,
+                "grant_redeemed",
+                json!({
+                    "grant_id": grant_id,
+                    "grant_version": grant_version,
+                    "attempt_id": new_owner.attempt_id,
+                    "execution_epoch": new_epoch,
+                    "policy_digest": policy_digest,
+                }),
+                now,
+            );
+            let _ = policy_digest;
+        }
         // Consume credential first (borrow check safe).
         if let Some(stored) = candidate
             .credentials
@@ -2747,6 +3193,12 @@ impl Authority {
             credential_id: body.ready_credential.credential_id.clone(),
             start_intent_id: intent_id.clone(),
             manifest_digest: manifest_digest.clone(),
+            grant_id: redeemed_grant.as_ref().map(|(_, id, _, _)| id.clone()),
+            grant_version: redeemed_grant.as_ref().map(|(_, _, version, _)| *version),
+            policy_digest: redeemed_grant
+                .as_ref()
+                .map(|(_, _, _, digest)| digest.clone())
+                .or_else(|| policy_binding.as_ref().map(|policy| policy.policy_digest.clone())),
         });
         migration_mut.owner = new_owner.clone();
         migration_mut.start_intent = Some(StartIntent {
@@ -3018,6 +3470,32 @@ impl Authority {
         }
         let mut candidate = self.state.clone();
         self.cleanup_idempotency(&mut candidate, now)?;
+        let abort_barriers = match approval::revoke_grants_for_migration(
+            &mut candidate.approval_domain,
+            &device.tenant_id,
+            &migration.task_id,
+            migration_id,
+            None,
+            None,
+            "migration_aborted",
+            approval::GrantState::Revoked,
+            "migration_aborted",
+            now,
+            &crate::random_token("barrier"),
+        ) {
+            Ok(barriers) => barriers,
+            Err(error) => {
+                return self.reject_audited(
+                    &device.tenant_id,
+                    actor,
+                    Some(&migration.task_id),
+                    Some(migration_id),
+                    "abort",
+                    approval_protocol_error(error),
+                    now,
+                );
+            }
+        };
         Self::apply_phase(
             &mut candidate,
             index,
@@ -3038,6 +3516,24 @@ impl Authority {
             "migration aborted",
             now,
         );
+        for barrier in &abort_barriers {
+            Self::audit_apply(
+                &mut candidate,
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "revocation_barrier",
+                format!(
+                    "barrier {} state={:?} pending={:?} fence_at_trigger={}",
+                    barrier.barrier_id,
+                    barrier.state,
+                    barrier.pending_lease_ids,
+                    barrier.fence_at_trigger
+                ),
+                now,
+            );
+        }
         Self::push_event(
             &mut candidate,
             &device.tenant_id,
@@ -3050,7 +3546,13 @@ impl Authority {
             now,
         );
         let view = Self::migration_view(&candidate.migrations[index]);
-        let response = json!({"migration": view, "recovery_credential": Value::Null});
+        let response = json!({
+            "migration": view,
+            "recovery_credential": Value::Null,
+            "barriers": abort_barriers.iter().map(barrier_view).collect::<Vec<_>>(),
+            "drained": abort_barriers.iter().all(|barrier| barrier.state == approval::BarrierState::Drained),
+            "revocation_pending": abort_barriers.iter().any(|barrier| barrier.state == approval::BarrierState::Draining),
+        });
         self.remember_idempotency(
             &mut candidate,
             &device.tenant_id,
@@ -3566,34 +4068,495 @@ impl Authority {
                 now,
             );
         }
+        let policy = self
+            .state
+            .approval_domain
+            .policy_for(&runner.tenant_id, &migration.migration_id)
+            .cloned();
+        let body_value = serde_json::to_value(&body).unwrap_or(Value::Null);
+        let resource_scope = format!(
+            "task:{}:migration:{}",
+            body.task_id.as_str(),
+            migration.migration_id.as_str()
+        );
+        if policy.is_some() {
+            if let Some(replay) = self.approval_idem_lookup(
+                &runner.tenant_id,
+                actor,
+                "approval_create",
+                &resource_scope,
+                body.idempotency_key.as_ref(),
+                &body_value,
+                Some(&migration.migration_id),
+                actor,
+                now,
+            )? {
+                return Ok(replay);
+            }
+            if body.idempotency_key.is_none() {
+                return self.reject_audited(
+                    &runner.tenant_id,
+                    actor,
+                    Some(&body.task_id),
+                    Some(&migration.migration_id),
+                    "create_approval",
+                    ProtocolError::bad_request("idempotency_key is required for approval create"),
+                    now,
+                );
+            }
+        }
         if self.state.approvals.iter().any(|record| {
             record.tenant_id == runner.tenant_id && record.approval_id == body.approval_id
         }) {
-            return self.reject_audited(
+            return self.reject_approval_audited(
                 &runner.tenant_id,
                 actor,
                 Some(&body.task_id),
                 Some(&migration.migration_id),
                 "create_approval",
+                "approval_create",
+                &resource_scope,
+                body.idempotency_key.as_ref(),
+                &body_value,
                 ProtocolError::conflict("approval_exists", "approval id already exists"),
                 now,
             );
         }
+        let options_fp = approval::sha256_prefixed(
+            approval::canonical_json(
+                &serde_json::to_value(&body.options).unwrap_or(Value::Null),
+            )
+            .as_bytes(),
+        );
         let mut candidate = self.state.clone();
-        candidate.approvals.push(ApprovalRecord {
+        if policy.is_some() {
+            if let Err(error) = Self::apply_due_grant_expiry(
+                &mut candidate,
+                &runner.tenant_id,
+                &migration,
+                actor,
+                "create_approval",
+                now,
+            ) {
+                return self.reject_approval_audited(
+                    &runner.tenant_id,
+                    actor,
+                    Some(&body.task_id),
+                    Some(&migration.migration_id),
+                    "create_approval",
+                    "approval_create",
+                    &resource_scope,
+                    body.idempotency_key.as_ref(),
+                    &body_value,
+                    error,
+                    now,
+                );
+            }
+        }
+        if policy.is_none() {
+            candidate.approvals.push(ApprovalRecord {
+                tenant_id: runner.tenant_id.clone(),
+                approval_id: body.approval_id.clone(),
+                task_id: body.task_id.clone(),
+                attempt_id: body.attempt_id.clone(),
+                execution_epoch: body.execution_epoch,
+                grant_version: body.grant_version,
+                scope: body.scope,
+                description: body.description,
+                options: body.options.clone(),
+                expires_at_unix_ms: body.expires_at_unix_ms,
+                answered_option: None,
+                answered_at_unix_ms: None,
+                state: None,
+                decision_kind: None,
+                policy_denied: false,
+                denial_kind: None,
+                details: None,
+                options_fingerprint: Some(options_fp.clone()),
+                policy_version: None,
+                policy_digest: None,
+            });
+            Self::push_event(
+                &mut candidate,
+                &runner.tenant_id,
+                &body.task_id,
+                &migration.execution_id,
+                &body.attempt_id,
+                body.execution_epoch,
+                "approval_requested",
+                json!({"approval_id": body.approval_id}),
+                now,
+            );
+            Self::audit_apply(
+                &mut candidate,
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "create_approval",
+                "approval requested",
+                now,
+            );
+            self.commit_state(candidate)?;
+            return Ok(json!({"approval_id": body.approval_id, "status": "pending"}));
+        }
+        let policy = policy.expect("policy present");
+        let task_disabled = self
+            .state
+            .task_cancels
+            .iter()
+            .any(|record| record.tenant_id == runner.tenant_id && record.task_id == body.task_id);
+        let request = approval::RuntimeRequest {
+            tenant_id: &runner.tenant_id,
+            task_id: &body.task_id,
+            migration_id: &migration.migration_id,
+            attempt_id: &body.attempt_id,
+            execution_epoch: body.execution_epoch,
+            grant_version: body.grant_version,
+            policy_version: policy.policy_version,
+            policy_digest: &policy.policy_digest,
+            scope: &body.scope,
+            options: &body.options,
+            now,
+        };
+        let decision = approval::evaluate_runtime_request(
+            &candidate.approval_domain,
+            &policy,
+            &request,
+            task_disabled,
+            false,
+        );
+        let policy_denied = decision
+            .details
+            .get("policy_denied")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let denial_kind = decision
+            .details
+            .get("denial_kind")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut record = ApprovalRecord {
             tenant_id: runner.tenant_id.clone(),
             approval_id: body.approval_id.clone(),
             task_id: body.task_id.clone(),
             attempt_id: body.attempt_id.clone(),
             execution_epoch: body.execution_epoch,
             grant_version: body.grant_version,
-            scope: body.scope,
-            description: body.description,
-            options: body.options,
+            scope: body.scope.clone(),
+            description: body.description.clone(),
+            options: body.options.clone(),
             expires_at_unix_ms: body.expires_at_unix_ms,
             answered_option: None,
             answered_at_unix_ms: None,
-        });
+            state: Some(decision.state.to_owned()),
+            decision_kind: None,
+            policy_denied,
+            denial_kind: denial_kind.clone(),
+            details: Some(decision.details.clone()),
+            options_fingerprint: Some(options_fp),
+            policy_version: Some(policy.policy_version),
+            policy_digest: Some(policy.policy_digest.clone()),
+        };
+        if decision.state == "approved" {
+            let option_id = decision
+                .details
+                .get("option_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let options = body.options.clone();
+            let selected = option_id.as_deref().and_then(|id| {
+                options
+                    .iter()
+                    .find(|option| option.option_id == id)
+                    .cloned()
+            });
+            let Some(selected) = selected else {
+                return self.reject_candidate(
+                    candidate,
+                    &runner.tenant_id,
+                    actor,
+                    Some(&body.task_id),
+                    Some(&migration.migration_id),
+                    "create_approval",
+                    "approval_create",
+                    &resource_scope,
+                    body.idempotency_key.as_ref(),
+                    &body_value,
+                    ProtocolError::conflict(
+                        "approval_decision_invalid",
+                        "approved decision did not resolve to exactly one allow_once option",
+                    ),
+                    now,
+                );
+            };
+            let grants = candidate
+                .approval_domain
+                .grants_for(&runner.tenant_id, &body.task_id, &migration.migration_id);
+            let Some(grant) = grants.iter().find(|grant| {
+                grant.state == approval::GrantState::Redeemed
+                    && grant.redeemed_attempt_id.as_ref() == Some(&body.attempt_id)
+                    && grant.redeemed_epoch == Some(body.execution_epoch)
+                    && grant.grant_version == body.grant_version
+            }) else {
+                return self.reject_candidate(
+                    candidate,
+                    &runner.tenant_id,
+                    actor,
+                    Some(&body.task_id),
+                    Some(&migration.migration_id),
+                    "create_approval",
+                    "approval_create",
+                    &resource_scope,
+                    body.idempotency_key.as_ref(),
+                    &body_value,
+                    ProtocolError::conflict(
+                        "grant_missing",
+                        "approved decision has no redeemed grant bound to the attempt",
+                    ),
+                    now,
+                );
+            };
+            let grant = (*grant).clone();
+            let ttl = approval::LEASE_DEFAULT_TTL_MS
+                .min(grant.expires_at_unix_ms.saturating_sub(now))
+                .max(1);
+            let lease = match approval::issue_lease(
+                &mut candidate.approval_domain,
+                approval::LeaseIssueInput {
+                    lease_id: crate::random_token("lease"),
+                    tenant_id: &runner.tenant_id,
+                    task_id: &body.task_id,
+                    migration_id: &migration.migration_id,
+                    attempt_id: &body.attempt_id,
+                    execution_epoch: body.execution_epoch,
+                    approval_id: &body.approval_id,
+                    decision_kind: approval::DecisionKind::AutoApproved,
+                    grant_id: Some(grant.grant_id.clone()),
+                    grant_version: grant.grant_version,
+                    policy_version: policy.policy_version,
+                    policy_digest: &policy.policy_digest,
+                    option: &selected,
+                    lease_scope: &body.scope,
+                    now,
+                    ttl_ms: ttl,
+                },
+            ) {
+                Ok(lease) => lease,
+                Err(error) => {
+                    return self.reject_candidate(
+                        candidate,
+                        &runner.tenant_id,
+                        actor,
+                        Some(&body.task_id),
+                        Some(&migration.migration_id),
+                        "create_approval",
+                        "approval_create",
+                        &resource_scope,
+                        body.idempotency_key.as_ref(),
+                        &body_value,
+                        approval_protocol_error(error),
+                        now,
+                    );
+                }
+            };
+            record.answered_option = Some(selected.option_id.clone());
+            record.answered_at_unix_ms = Some(now);
+            record.decision_kind = Some("auto_approved".to_owned());
+            record.state = Some("approved".to_owned());
+            let response = json!({
+                "approval_id": body.approval_id,
+                "status": "approved",
+                "state": "approved",
+                "decision_kind": "auto_approved",
+                "option_id": selected.option_id,
+                "lease": lease_view(&lease),
+                "details": decision.details,
+                "replayed": false,
+            });
+            candidate.approvals.push(record);
+            Self::push_event(
+                &mut candidate,
+                &runner.tenant_id,
+                &body.task_id,
+                &migration.execution_id,
+                &body.attempt_id,
+                body.execution_epoch,
+                "approval_requested",
+                json!({
+                    "approval_id": body.approval_id,
+                    "gate_state": decision.state,
+                    "details": decision.details,
+                }),
+                now,
+            );
+            Self::push_event(
+                &mut candidate,
+                &runner.tenant_id,
+                &body.task_id,
+                &migration.execution_id,
+                &body.attempt_id,
+                body.execution_epoch,
+                "auto_approved",
+                json!({
+                    "approval_id": body.approval_id,
+                    "option_id": selected.option_id,
+                    "grant_id": grant.grant_id,
+                    "lease_id": lease.lease_id,
+                }),
+                now,
+            );
+            Self::push_event(
+                &mut candidate,
+                &runner.tenant_id,
+                &body.task_id,
+                &migration.execution_id,
+                &body.attempt_id,
+                body.execution_epoch,
+                "approval_answered",
+                json!({
+                    "approval_id": body.approval_id,
+                    "option_id": selected.option_id,
+                    "decision_kind": "auto_approved",
+                    "lease_id": lease.lease_id,
+                }),
+                now,
+            );
+            Self::audit_apply(
+                &mut candidate,
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "auto_approved",
+                format!(
+                    "auto_approved approval {} option {} grant={} lease={}",
+                    body.approval_id, selected.option_id, grant.grant_id, lease.lease_id
+                ),
+                now,
+            );
+            Self::audit_apply(
+                &mut candidate,
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "create_approval",
+                format!(
+                    "auto-approved option {} with lease {} issued (begin required before side effect)",
+                    selected.option_id, lease.lease_id
+                ),
+                now,
+            );
+            Self::audit_apply(
+                &mut candidate,
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "lease_issued",
+                format!(
+                    "lease {} issued auto_approved fence_token={} grant={}",
+                    lease.lease_id, lease.fence_token, grant.grant_id
+                ),
+                now,
+            );
+            Self::approval_remember(
+                &mut candidate,
+                &runner.tenant_id,
+                actor,
+                "approval_create",
+                &resource_scope,
+                body.idempotency_key.as_ref(),
+                &body_value,
+                &response,
+                now,
+            );
+            self.commit_state(candidate)?;
+            return Ok(response);
+        }
+        if decision.state == "pending" {
+            let response = json!({
+                "approval_id": body.approval_id,
+                "status": "pending",
+                "state": "pending",
+                "decision_kind": Value::Null,
+                "lease": Value::Null,
+                "details": decision.details,
+                "replayed": false,
+            });
+            candidate.approvals.push(record);
+            Self::push_event(
+                &mut candidate,
+                &runner.tenant_id,
+                &body.task_id,
+                &migration.execution_id,
+                &body.attempt_id,
+                body.execution_epoch,
+                "approval_requested",
+                json!({
+                    "approval_id": body.approval_id,
+                    "gate_state": decision.state,
+                    "gate_reason": decision.reason,
+                    "details": decision.details,
+                }),
+                now,
+            );
+            Self::audit_apply(
+                &mut candidate,
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "create_approval",
+                format!(
+                    "approval queued pending: {} details={}",
+                    decision.reason.unwrap_or("not_approved"),
+                    decision.details
+                ),
+                now,
+            );
+            if decision
+                .details
+                .get("audit_reason")
+                .and_then(Value::as_str)
+                == Some("lease_begin_unsupported")
+            {
+                Self::audit_apply(
+                    &mut candidate,
+                    &runner.tenant_id,
+                    actor,
+                    Some(&body.task_id),
+                    Some(&migration.migration_id),
+                    "lease_begin_unsupported",
+                    "profile lacks lease.begin capability; auto-approval gate stays closed",
+                    now,
+                );
+            }
+            Self::approval_remember(
+                &mut candidate,
+                &runner.tenant_id,
+                actor,
+                "approval_create",
+                &resource_scope,
+                body.idempotency_key.as_ref(),
+                &body_value,
+                &response,
+                now,
+            );
+            self.commit_state(candidate)?;
+            return Ok(response);
+        }
+        // Explicit deny / undeclared / revoked / invalid: persist the approval
+        // record and rejection audit, then return structured error.
+        let code = match decision.state {
+            "undeclared" => "undeclared",
+            "revoked" => "revoked",
+            "disabled" => "disabled",
+            _ => "fingerprint_changed",
+        };
+        record.decision_kind = Some("rejected".to_owned());
+        candidate.approvals.push(record);
         Self::push_event(
             &mut candidate,
             &runner.tenant_id,
@@ -3602,21 +4565,57 @@ impl Authority {
             &body.attempt_id,
             body.execution_epoch,
             "approval_requested",
-            json!({"approval_id": body.approval_id}),
+            json!({
+                "approval_id": body.approval_id,
+                "gate_state": decision.state,
+                "gate_reason": decision.reason,
+                "details": decision.details,
+            }),
             now,
         );
-        Self::audit_apply(
+        let mut error_details = match decision.details {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        error_details.insert("approval_id".to_owned(), json!(body.approval_id));
+        error_details.insert("state".to_owned(), json!(decision.state));
+        error_details.insert("reason".to_owned(), json!(decision.reason));
+        let error = ProtocolError::conflict_details(
+            code,
+            format!(
+                "approval gate rejected request: state={} reason={}",
+                decision.state,
+                decision.reason.unwrap_or("denied")
+            ),
+            Value::Object(error_details),
+        );
+        Self::audit_push(
             &mut candidate,
             &runner.tenant_id,
             actor,
             Some(&body.task_id),
             Some(&migration.migration_id),
             "create_approval",
-            "approval requested",
+            AuditOutcome::Rejected(error.code.clone()),
+            format!(
+                "{} details(policy_denied={} denial_kind={})",
+                error.message, policy_denied, denial_kind.as_deref().unwrap_or("null")
+            ),
+            now,
+        );
+        Self::approval_remember_rejection(
+            &mut candidate,
+            &runner.tenant_id,
+            actor,
+            "approval_create",
+            &resource_scope,
+            body.idempotency_key.as_ref(),
+            &body_value,
+            &error,
             now,
         );
         self.commit_state(candidate)?;
-        Ok(json!({"approval_id": body.approval_id, "status": "pending"}))
+        Err(error)
     }
 
     pub fn answer_approval(
@@ -3625,6 +4624,17 @@ impl Authority {
         task_id: &TaskId,
         approval_id: &ApprovalId,
         body: AnswerApprovalBody,
+    ) -> Result<Value, ProtocolError> {
+        self.answer_approval_with_key(device, task_id, approval_id, body, None)
+    }
+
+    pub fn answer_approval_with_key(
+        &mut self,
+        device: &DevicePrincipal,
+        task_id: &TaskId,
+        approval_id: &ApprovalId,
+        body: AnswerApprovalBody,
+        idempotency_key: Option<&IdempotencyKey>,
     ) -> Result<Value, ProtocolError> {
         let now = self.now();
         self.check_blocked()?;
@@ -3658,8 +4668,153 @@ impl Authority {
         };
         let approval = self.state.approvals[approval_index].clone();
         let migration = self.state.migrations[migration_index].clone();
-        let reject_reason = if approval.answered_option.is_some() {
+        let policy = self
+            .state
+            .approval_domain
+            .policy_for(&device.tenant_id, &migration.migration_id)
+            .cloned();
+        let body_value = serde_json::to_value(&body).unwrap_or(Value::Null);
+        let resource_scope = format!(
+            "task:{}:approval:{}",
+            task_id.as_str(),
+            approval_id.as_str()
+        );
+        if policy.is_some() {
+            if let Some(replay) = self.approval_idem_lookup(
+                &device.tenant_id,
+                actor,
+                "approval_answer",
+                &resource_scope,
+                idempotency_key,
+                &body_value,
+                Some(&migration.migration_id),
+                actor,
+                now,
+            )? {
+                return Ok(replay);
+            }
+        }
+        let reject_answer = |reason: &str, details: Value| {
+            ProtocolError::conflict_details(
+                "approval_rejected",
+                format!("approval answer rejected: {reason}"),
+                json!({"reason": reason, "details": details}),
+            )
+        };
+        if policy.is_none() {
+            let reject_reason = if approval.answered_option.is_some() {
+                Some("already_answered")
+            } else if now > approval.expires_at_unix_ms {
+                Some("expired")
+            } else if body.execution_epoch != approval.execution_epoch
+                || body.execution_epoch != migration.owner.execution_epoch
+            {
+                Some("stale_epoch")
+            } else if body.attempt_id != approval.attempt_id
+                || body.attempt_id != migration.owner.attempt_id
+            {
+                Some("stale_attempt")
+            } else if body.grant_version != approval.grant_version {
+                Some("stale_grant_version")
+            } else if !approval.options.iter().any(|option| option.option_id == body.option_id) {
+                Some("unknown_option")
+            } else {
+                None
+            };
+            if let Some(reason) = reject_reason {
+                return self.reject_audited(
+                    &device.tenant_id,
+                    actor,
+                    Some(task_id),
+                    Some(&migration.migration_id),
+                    "answer_approval",
+                    reject_answer(reason, Value::Null),
+                    now,
+                );
+            }
+            let mut candidate = self.state.clone();
+            candidate.approvals[approval_index].answered_option = Some(body.option_id.clone());
+            candidate.approvals[approval_index].answered_at_unix_ms = Some(now);
+            Self::push_event(
+                &mut candidate,
+                &device.tenant_id,
+                task_id,
+                &migration.execution_id,
+                &migration.owner.attempt_id,
+                migration.owner.execution_epoch,
+                "approval_answered",
+                json!({"approval_id": approval_id, "option_id": body.option_id}),
+                now,
+            );
+            Self::audit_apply(
+                &mut candidate,
+                &device.tenant_id,
+                actor,
+                Some(task_id),
+                Some(&migration.migration_id),
+                "answer_approval",
+                "approval answered with current epoch/attempt/grant version",
+                now,
+            );
+            self.commit_state(candidate)?;
+            return Ok(json!({
+                "approval_id": approval_id,
+                "answered": true,
+                "option_id": body.option_id
+            }));
+        }
+        let policy = policy.expect("policy present");
+        if idempotency_key.is_none() {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(task_id),
+                Some(&migration.migration_id),
+                "answer_approval",
+                ProtocolError::bad_request("idempotency_key is required for approval answer"),
+                now,
+            );
+        }
+        let mut candidate = self.state.clone();
+        if let Err(error) = Self::apply_due_grant_expiry(
+            &mut candidate,
+            &device.tenant_id,
+            &migration,
+            actor,
+            "answer_approval",
+            now,
+        ) {
+            return self.reject_approval_audited(
+                &device.tenant_id,
+                actor,
+                Some(task_id),
+                Some(&migration.migration_id),
+                "answer_approval",
+                "approval_answer",
+                &resource_scope,
+                idempotency_key,
+                &body_value,
+                error,
+                now,
+            );
+        }
+        let grants = candidate
+            .approval_domain
+            .grants_for(&device.tenant_id, task_id, &migration.migration_id);
+        let current_grant_version = candidate
+            .approval_domain
+            .current_grant_version(&device.tenant_id, &migration.migration_id);
+        let current_grant = grants
+            .iter()
+            .find(|grant| grant.grant_version == current_grant_version)
+            .copied();
+        let revoked = approval.state.as_deref() == Some("revoked")
+            || migration.phase == MigrationPhase::Aborted
+            || current_grant.is_some_and(|grant| grant.state == approval::GrantState::Revoked);
+        let reason: Option<&str> = if approval.answered_option.is_some() {
             Some("already_answered")
+        } else if revoked {
+            Some("revoked")
         } else if now > approval.expires_at_unix_ms {
             Some("expired")
         } else if body.execution_epoch != approval.execution_epoch
@@ -3670,31 +4825,246 @@ impl Authority {
             || body.attempt_id != migration.owner.attempt_id
         {
             Some("stale_attempt")
-        } else if body.grant_version != approval.grant_version {
+        } else if approval.policy_version != Some(policy.policy_version)
+            || approval.policy_digest.as_deref() != Some(policy.policy_digest.as_str())
+        {
+            Some("fingerprint_changed")
+        } else if body.grant_version != approval.grant_version
+            || (!grants.is_empty() && current_grant_version != approval.grant_version)
+        {
             Some("stale_grant_version")
-        } else if !approval.options.iter().any(|option| option.option_id == body.option_id) {
+        } else if !approval
+            .options
+            .iter()
+            .any(|option| option.option_id == body.option_id)
+        {
             Some("unknown_option")
         } else {
             None
         };
-        if let Some(reason) = reject_reason {
-            return self.reject_audited(
+        if let Some(reason) = reason {
+            if reason == "expired" {
+                candidate.approvals[approval_index].state = Some("expired".to_owned());
+                let error = reject_answer(reason, Value::Null);
+                Self::audit_push(
+                    &mut candidate,
+                    &device.tenant_id,
+                    actor,
+                    Some(task_id),
+                    Some(&migration.migration_id),
+                    "answer_approval",
+                    AuditOutcome::Rejected(error.code.clone()),
+                    error.message.clone(),
+                    now,
+                );
+                Self::approval_remember_rejection(
+                    &mut candidate,
+                    &device.tenant_id,
+                    actor,
+                    "approval_answer",
+                    &resource_scope,
+                    idempotency_key,
+                    &body_value,
+                    &error,
+                    now,
+                );
+                self.commit_state(candidate)?;
+                return Err(error);
+            }
+            if reason == "revoked" {
+                candidate.approvals[approval_index].state = Some("revoked".to_owned());
+                candidate.approvals[approval_index].decision_kind = Some("rejected".to_owned());
+                let error = reject_answer(reason, Value::Null);
+                Self::audit_push(
+                    &mut candidate,
+                    &device.tenant_id,
+                    actor,
+                    Some(task_id),
+                    Some(&migration.migration_id),
+                    "answer_approval",
+                    AuditOutcome::Rejected(error.code.clone()),
+                    format!("{}; approval record closed as revoked", error.message),
+                    now,
+                );
+                Self::approval_remember_rejection(
+                    &mut candidate,
+                    &device.tenant_id,
+                    actor,
+                    "approval_answer",
+                    &resource_scope,
+                    idempotency_key,
+                    &body_value,
+                    &error,
+                    now,
+                );
+                self.commit_state(candidate)?;
+                return Err(error);
+            }
+            return self.reject_candidate(
+                candidate,
                 &device.tenant_id,
                 actor,
                 Some(task_id),
                 Some(&migration.migration_id),
                 "answer_approval",
+                "approval_answer",
+                &resource_scope,
+                idempotency_key,
+                &body_value,
+                reject_answer(reason, Value::Null),
+                now,
+            );
+        }
+        if approval.state.as_deref() == Some("disabled") || approval.policy_denied {
+            let error = ProtocolError::conflict_details(
+                "disabled",
+                "approval answer rejected: explicit policy denial",
+                json!({
+                    "reason": "disabled",
+                    "policy_denied": true,
+                    "denial_kind": approval.denial_kind,
+                }),
+            );
+            return self.reject_candidate(
+                candidate,
+                &device.tenant_id,
+                actor,
+                Some(task_id),
+                Some(&migration.migration_id),
+                "answer_approval",
+                "approval_answer",
+                &resource_scope,
+                idempotency_key,
+                &body_value,
+                error,
+                now,
+            );
+        }
+        if approval.state.as_deref() == Some("undeclared") {
+            return self.reject_candidate(
+                candidate,
+                &device.tenant_id,
+                actor,
+                Some(task_id),
+                Some(&migration.migration_id),
+                "answer_approval",
+                "approval_answer",
+                &resource_scope,
+                idempotency_key,
+                &body_value,
                 ProtocolError::conflict_details(
-                    "approval_rejected",
-                    format!("approval answer rejected: {reason}"),
-                    json!({"reason": reason}),
+                    "undeclared",
+                    "approval answer rejected: scope undeclared in policy",
+                    json!({"reason": "undeclared"}),
                 ),
                 now,
             );
         }
-        let mut candidate = self.state.clone();
+        let selected = approval
+            .options
+            .iter()
+            .find(|option| option.option_id == body.option_id)
+            .cloned()
+            .expect("unknown_option checked above");
+        let known_kind = selected
+            .kind
+            .as_deref()
+            .is_some_and(|kind| approval::KNOWN_PERMISSION_KINDS.contains(&kind));
+        if !known_kind {
+            return self.reject_candidate(
+                candidate,
+                &device.tenant_id,
+                actor,
+                Some(task_id),
+                Some(&migration.migration_id),
+                "answer_approval",
+                "approval_answer",
+                &resource_scope,
+                idempotency_key,
+                &body_value,
+                ProtocolError::conflict_details(
+                    "approval_rejected",
+                    "approval answer rejected: unknown_permission_kind",
+                    json!({"reason": "unknown_permission_kind"}),
+                ),
+                now,
+            );
+        }
+        let allow_option = matches!(
+            selected.kind.as_deref(),
+            Some("allow_once") | Some("allow_always")
+        );
+        let mut issued_lease: Option<approval::ExecutionLeaseRecord> = None;
+        if allow_option {
+            let matching_grant = grants.iter().find(|grant| {
+                grant.state == approval::GrantState::Redeemed
+                    && grant.redeemed_attempt_id.as_ref() == Some(&approval.attempt_id)
+                    && grant.redeemed_epoch == Some(approval.execution_epoch)
+                    && grant.grant_version == approval.grant_version
+            });
+            let ttl = match matching_grant {
+                Some(grant) => approval::LEASE_DEFAULT_TTL_MS
+                    .min(grant.expires_at_unix_ms.saturating_sub(now))
+                    .max(1),
+                None => approval::LEASE_DEFAULT_TTL_MS,
+            };
+            let grant_id = matching_grant.map(|grant| grant.grant_id.clone());
+            let grant_version = matching_grant
+                .map(|grant| grant.grant_version)
+                .unwrap_or(approval.grant_version);
+            match approval::issue_lease(
+                &mut candidate.approval_domain,
+                approval::LeaseIssueInput {
+                    lease_id: crate::random_token("lease"),
+                    tenant_id: &device.tenant_id,
+                    task_id,
+                    migration_id: &migration.migration_id,
+                    attempt_id: &approval.attempt_id,
+                    execution_epoch: approval.execution_epoch,
+                    approval_id,
+                    decision_kind: approval::DecisionKind::HumanAnswered,
+                    grant_id,
+                    grant_version,
+                    policy_version: policy.policy_version,
+                    policy_digest: &policy.policy_digest,
+                    option: &selected,
+                    lease_scope: &approval.scope,
+                    now,
+                    ttl_ms: ttl,
+                },
+            ) {
+                Ok(lease) => issued_lease = Some(lease),
+                Err(error) => {
+                    return self.reject_candidate(
+                        candidate,
+                        &device.tenant_id,
+                        actor,
+                        Some(task_id),
+                        Some(&migration.migration_id),
+                        "answer_approval",
+                        "approval_answer",
+                        &resource_scope,
+                        idempotency_key,
+                        &body_value,
+                        approval_protocol_error(error),
+                        now,
+                    );
+                }
+            }
+        }
         candidate.approvals[approval_index].answered_option = Some(body.option_id.clone());
         candidate.approvals[approval_index].answered_at_unix_ms = Some(now);
+        candidate.approvals[approval_index].state = Some("approved".to_owned());
+        candidate.approvals[approval_index].decision_kind = Some("human_answered".to_owned());
+        let response = json!({
+            "approval_id": approval_id,
+            "answered": true,
+            "option_id": body.option_id,
+            "state": "approved",
+            "decision_kind": "human_answered",
+            "lease": issued_lease.as_ref().map(lease_view),
+            "replayed": false,
+        });
         Self::push_event(
             &mut candidate,
             &device.tenant_id,
@@ -3703,7 +5073,11 @@ impl Authority {
             &migration.owner.attempt_id,
             migration.owner.execution_epoch,
             "approval_answered",
-            json!({"approval_id": approval_id, "option_id": body.option_id}),
+            json!({
+                "approval_id": approval_id,
+                "option_id": body.option_id,
+                "lease_id": issued_lease.as_ref().map(|lease| lease.lease_id.clone()),
+            }),
             now,
         );
         Self::audit_apply(
@@ -3713,11 +5087,44 @@ impl Authority {
             Some(task_id),
             Some(&migration.migration_id),
             "answer_approval",
-            "approval answered with current epoch/attempt/grant version",
+            if let Some(lease) = &issued_lease {
+                format!(
+                    "approval answered option {}; lease {} issued (begin required before side effect)",
+                    body.option_id, lease.lease_id
+                )
+            } else {
+                format!("approval answered option {}; no lease issued for reject option", body.option_id)
+            },
+            now,
+        );
+        if let Some(lease) = &issued_lease {
+            Self::audit_apply(
+                &mut candidate,
+                &device.tenant_id,
+                actor,
+                Some(task_id),
+                Some(&migration.migration_id),
+                "lease_issued",
+                format!(
+                    "lease {} issued human_answered fence_token={}",
+                    lease.lease_id, lease.fence_token
+                ),
+                now,
+            );
+        }
+        Self::approval_remember(
+            &mut candidate,
+            &device.tenant_id,
+            actor,
+            "approval_answer",
+            &resource_scope,
+            idempotency_key,
+            &body_value,
+            &response,
             now,
         );
         self.commit_state(candidate)?;
-        Ok(json!({"approval_id": approval_id, "answered": true, "option_id": body.option_id}))
+        Ok(response)
     }
 
     pub fn audit_events(&self, device: &DevicePrincipal) -> Vec<Value> {
@@ -4867,6 +6274,1559 @@ impl Authority {
             "requires_reconcile": frozen,
         }))
     }
+
+    // -----------------------------------------------------------------------
+    // M1 approval semantics (docs/17): grants, leases, fencing, barriers
+    // -----------------------------------------------------------------------
+
+    fn approval_idem_lookup(
+        &mut self,
+        tenant_id: &TenantId,
+        principal: &str,
+        operation: &str,
+        resource_scope: &str,
+        key: Option<&IdempotencyKey>,
+        body_value: &Value,
+        migration_id: Option<&MigrationId>,
+        actor: &str,
+        now: u64,
+    ) -> Result<Option<Value>, ProtocolError> {
+        let Some(key) = key else {
+            return Ok(None);
+        };
+        let fingerprint = approval::approval_fingerprint(operation, resource_scope, body_value);
+        match self.state.approval_domain.idempotency_lookup(
+            tenant_id,
+            principal,
+            operation,
+            resource_scope,
+            key.as_str(),
+            &fingerprint,
+        ) {
+            Ok(Some(record)) => Self::approval_replay_record(record).map(Some),
+            Ok(None) => Ok(None),
+            Err(error) => {
+                let error = approval_protocol_error(error);
+                self.audit_reject_only(
+                    tenant_id,
+                    actor,
+                    None,
+                    migration_id,
+                    operation,
+                    &error,
+                    now,
+                )?;
+                Err(error)
+            }
+        }
+    }
+
+    fn approval_replay_record(
+        record: approval::ApprovalIdempotencyRecord,
+    ) -> Result<Value, ProtocolError> {
+        let approval::ApprovalIdempotencyRecord {
+            status,
+            code,
+            body,
+            ..
+        } = record;
+        if code.is_none() {
+            return Ok(body);
+        }
+        let fallback_code = body
+            .get("code")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let message = body
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let authoritative_state_required = body
+            .get("authoritative_state_required")
+            .and_then(Value::as_bool)
+            .unwrap_or(status >= 400);
+        let details = body.get("details").cloned().unwrap_or(Value::Null);
+        Err(ProtocolError {
+            code: code.or(fallback_code).unwrap_or_default(),
+            message,
+            status,
+            authoritative_state_required,
+            details,
+        })
+    }
+
+    fn approval_error_response_body(error: &ProtocolError) -> Value {
+        json!({
+            "code": error.code,
+            "message": error.message,
+            "operation_id": Value::Null,
+            "authoritative_state_required": error.authoritative_state_required,
+            "details": error.details,
+            "status": error.status,
+        })
+    }
+
+    fn approval_remember(
+        candidate: &mut AuthorityState,
+        tenant_id: &TenantId,
+        principal: &str,
+        operation: &str,
+        resource_scope: &str,
+        key: Option<&IdempotencyKey>,
+        body_value: &Value,
+        response: &Value,
+        now: u64,
+    ) {
+        Self::approval_remember_outcome(
+            candidate,
+            tenant_id,
+            principal,
+            operation,
+            resource_scope,
+            key,
+            body_value,
+            200,
+            None,
+            response.clone(),
+            now,
+        );
+    }
+
+    fn approval_remember_rejection(
+        candidate: &mut AuthorityState,
+        tenant_id: &TenantId,
+        principal: &str,
+        operation: &str,
+        resource_scope: &str,
+        key: Option<&IdempotencyKey>,
+        body_value: &Value,
+        error: &ProtocolError,
+        now: u64,
+    ) {
+        Self::approval_remember_outcome(
+            candidate,
+            tenant_id,
+            principal,
+            operation,
+            resource_scope,
+            key,
+            body_value,
+            error.status,
+            Some(error.code.clone()),
+            Self::approval_error_response_body(error),
+            now,
+        );
+    }
+
+    fn approval_remember_outcome(
+        candidate: &mut AuthorityState,
+        tenant_id: &TenantId,
+        principal: &str,
+        operation: &str,
+        resource_scope: &str,
+        key: Option<&IdempotencyKey>,
+        body_value: &Value,
+        status: u16,
+        code: Option<String>,
+        body: Value,
+        now: u64,
+    ) {
+        let Some(key) = key else {
+            return;
+        };
+        let fingerprint = approval::approval_fingerprint(operation, resource_scope, body_value);
+        candidate
+            .approval_domain
+            .remember_idempotency(approval::ApprovalIdempotencyRecord {
+                tenant_id: tenant_id.clone(),
+                principal_id: principal.to_owned(),
+                operation: operation.to_owned(),
+                resource_scope: resource_scope.to_owned(),
+                key: key.as_str().to_owned(),
+                request_fingerprint: fingerprint,
+                status,
+                code,
+                body,
+                created_at_unix_ms: now,
+            });
+    }
+
+    pub fn issue_grant(
+        &mut self,
+        device: &DevicePrincipal,
+        migration_id: &MigrationId,
+        idempotency_key: Option<&IdempotencyKey>,
+        body: GrantIssueBody,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = device.subject.as_str();
+        let body_value = serde_json::to_value(&body).unwrap_or(Value::Null);
+        let resource_scope = format!("migration:{}", migration_id.as_str());
+        if let Some(replay) = self.approval_idem_lookup(
+            &device.tenant_id,
+            actor,
+            "grant_issue",
+            &resource_scope,
+            idempotency_key,
+            &body_value,
+            Some(migration_id),
+            actor,
+            now,
+        )? {
+            return Ok(replay);
+        }
+        let Some(key) = idempotency_key else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                None,
+                Some(migration_id),
+                "grant_issue",
+                ProtocolError::bad_request("idempotency_key is required for grant issue"),
+                now,
+            );
+        };
+        let Some(index) = Self::index_by_migration(&self.state, &device.tenant_id, migration_id)
+        else {
+            return self.reject_approval_audited(
+                &device.tenant_id,
+                actor,
+                None,
+                Some(migration_id),
+                "grant_issue",
+                "grant_issue",
+                &resource_scope,
+                Some(key),
+                &body_value,
+                ProtocolError::not_found("migration_not_found", "migration not found"),
+                now,
+            );
+        };
+        let migration = self.state.migrations[index].clone();
+        let Some(policy) = self
+            .state
+            .approval_domain
+            .policy_for(&device.tenant_id, migration_id)
+            .cloned()
+        else {
+            return self.reject_approval_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "grant_issue",
+                "grant_issue",
+                &resource_scope,
+                Some(key),
+                &body_value,
+                ProtocolError::conflict(
+                    "approval_policy_missing",
+                    "migration has no registered approval policy",
+                ),
+                now,
+            );
+        };
+        if migration.phase != MigrationPhase::Ready {
+            return self.reject_approval_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "grant_issue",
+                "grant_issue",
+                &resource_scope,
+                Some(key),
+                &body_value,
+                ProtocolError::conflict_details(
+                    "grant_state_invalid",
+                    "grant issuance requires Ready phase after validate and before SourceReleased/commit",
+                    json!({"phase": migration.phase}),
+                ),
+                now,
+            );
+        }
+        if let Err(error) = approval::validate_grant_scope(&policy.policy, &body.scope) {
+            return self.reject_approval_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "grant_issue",
+                "grant_issue",
+                &resource_scope,
+                Some(key),
+                &body_value,
+                ProtocolError::conflict_details(
+                    error.detail,
+                    error.message,
+                    json!({"reason": error.detail, "scope_error": error.code}),
+                ),
+                now,
+            );
+        }
+        let max_ttl = policy
+            .policy
+            .grant_policy
+            .max_ttl_seconds
+            .min(approval::M1_MAX_GRANT_TTL_SECONDS);
+        if body.ttl_seconds == 0 || body.ttl_seconds > max_ttl {
+            return self.reject_approval_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "grant_issue",
+                "grant_issue",
+                &resource_scope,
+                Some(key),
+                &body_value,
+                ProtocolError::conflict_details(
+                    "grant_ttl_exceeds_bound",
+                    format!("grant ttl must be in 1..={max_ttl} seconds"),
+                    json!({"ttl_seconds": body.ttl_seconds, "max_ttl_seconds": max_ttl}),
+                ),
+                now,
+            );
+        }
+        let ready = match &migration.ready_credential {
+            Some(credential) => self.state.credentials.iter().find(|stored| {
+                stored.tenant_id == device.tenant_id
+                    && stored.credential.credential_id == credential.credential_id
+            }),
+            None => None,
+        };
+        let ready_ok = ready.is_some_and(|stored| {
+            !stored.consumed
+                && now <= stored.credential.expires_at_unix_ms
+                && stored.credential.policy_digest.as_deref() == Some(policy.policy_digest.as_str())
+        });
+        if !ready_ok {
+            return self.reject_approval_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "grant_issue",
+                "grant_issue",
+                &resource_scope,
+                Some(key),
+                &body_value,
+                ProtocolError::conflict(
+                    "ready_credential_required",
+                    "grant issuance requires a live Ready credential bound to the approval policy",
+                ),
+                now,
+            );
+        }
+        let existing = self
+            .state
+            .approval_domain
+            .grants_for(&device.tenant_id, &migration.task_id, migration_id);
+        if existing.iter().any(|grant| grant.state == approval::GrantState::Issued) {
+            return self.reject_approval_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "grant_issue",
+                "grant_issue",
+                &resource_scope,
+                Some(key),
+                &body_value,
+                ProtocolError::conflict(
+                    "grant_conflict",
+                    "at most one non-terminal grant per migration; existing issued grant must be revoked or expire",
+                ),
+                now,
+            );
+        }
+        let grant_version = if existing.is_empty() {
+            1
+        } else {
+            self.state
+                .approval_domain
+                .current_grant_version(&device.tenant_id, migration_id)
+                + 1
+        };
+        let grant = approval::GrantRecord {
+            grant_id: crate::random_token("grant"),
+            tenant_id: device.tenant_id.clone(),
+            task_id: migration.task_id.clone(),
+            migration_id: migration_id.clone(),
+            policy_version: policy.policy_version,
+            policy_digest: policy.policy_digest.clone(),
+            grant_version,
+            scope: body.scope.clone(),
+            issued_by: actor.to_owned(),
+            issued_at_unix_ms: now,
+            expires_at_unix_ms: now.saturating_add(body.ttl_seconds.saturating_mul(1000)),
+            state: approval::GrantState::Issued,
+            redeemed_attempt_id: None,
+            redeemed_epoch: None,
+            redeemed_at_unix_ms: None,
+            terminal_reason: None,
+        };
+        let mut candidate = self.state.clone();
+        candidate.approval_domain.grants.push(grant.clone());
+        let response = json!({
+            "grant": grant_view(&grant),
+            "status": "issued",
+            "replayed": false,
+        });
+        Self::audit_apply(
+            &mut candidate,
+            &device.tenant_id,
+            actor,
+            Some(&migration.task_id),
+            Some(migration_id),
+            "grant_issued",
+            format!(
+                "grant {} v{} issued ttl={}s policy_digest={}",
+                grant.grant_id, grant.grant_version, body.ttl_seconds, grant.policy_digest
+            ),
+            now,
+        );
+        Self::push_event(
+            &mut candidate,
+            &device.tenant_id,
+            &migration.task_id,
+            &migration.execution_id,
+            &migration.owner.attempt_id,
+            migration.owner.execution_epoch,
+            "grant_issued",
+            json!({"migration_id": migration_id, "grant": grant_view(&grant)}),
+            now,
+        );
+        Self::approval_remember(
+            &mut candidate,
+            &device.tenant_id,
+            actor,
+            "grant_issue",
+            &resource_scope,
+            Some(key),
+            &body_value,
+            &response,
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(response)
+    }
+
+    pub fn revoke_grant(
+        &mut self,
+        device: &DevicePrincipal,
+        migration_id: &MigrationId,
+        idempotency_key: Option<&IdempotencyKey>,
+        body: GrantRevokeBody,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = device.subject.as_str();
+        let body_value = serde_json::to_value(&body).unwrap_or(Value::Null);
+        let resource_scope = format!("migration:{}", migration_id.as_str());
+        if let Some(replay) = self.approval_idem_lookup(
+            &device.tenant_id,
+            actor,
+            "grant_revoke",
+            &resource_scope,
+            idempotency_key,
+            &body_value,
+            Some(migration_id),
+            actor,
+            now,
+        )? {
+            return Ok(replay);
+        }
+        let Some(key) = idempotency_key else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                None,
+                Some(migration_id),
+                "grant_revoke",
+                ProtocolError::bad_request("idempotency_key is required for grant revoke"),
+                now,
+            );
+        };
+        let Some(index) = Self::index_by_migration(&self.state, &device.tenant_id, migration_id)
+        else {
+            return self.reject_approval_audited(
+                &device.tenant_id,
+                actor,
+                None,
+                Some(migration_id),
+                "grant_revoke",
+                "grant_revoke",
+                &resource_scope,
+                Some(key),
+                &body_value,
+                ProtocolError::not_found("migration_not_found", "migration not found"),
+                now,
+            );
+        };
+        let migration = self.state.migrations[index].clone();
+        if self
+            .state
+            .approval_domain
+            .grants_for(&device.tenant_id, &migration.task_id, migration_id)
+            .is_empty()
+        {
+            return self.reject_approval_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "grant_revoke",
+                "grant_revoke",
+                &resource_scope,
+                Some(key),
+                &body_value,
+                ProtocolError::conflict("grant_missing", "migration has no grant to revoke"),
+                now,
+            );
+        }
+        let committed = matches!(
+            migration.phase,
+            MigrationPhase::Committed | MigrationPhase::Resumed
+        );
+        let current_attempt = committed.then(|| migration.owner.attempt_id.clone());
+        let current_epoch = committed.then_some(migration.owner.execution_epoch);
+        let mut candidate = self.state.clone();
+        let barriers = match approval::revoke_grants_for_migration(
+            &mut candidate.approval_domain,
+            &device.tenant_id,
+            &migration.task_id,
+            migration_id,
+            current_attempt.as_ref(),
+            current_epoch,
+            "grant_revoked",
+            approval::GrantState::Revoked,
+            &body.reason,
+            now,
+            &crate::random_token("barrier"),
+        ) {
+            Ok(barriers) => barriers,
+            Err(error) => {
+                return self.reject_approval_audited(
+                    &device.tenant_id,
+                    actor,
+                    Some(&migration.task_id),
+                    Some(migration_id),
+                    "grant_revoke",
+                    "grant_revoke",
+                    &resource_scope,
+                    Some(key),
+                    &body_value,
+                    approval_protocol_error(error),
+                    now,
+                );
+            }
+        };
+        for barrier in &barriers {
+            Self::audit_apply(
+                &mut candidate,
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "revocation_barrier",
+                format!(
+                    "barrier {} state={:?} pending={:?} fence_at_trigger={}",
+                    barrier.barrier_id,
+                    barrier.state,
+                    barrier.pending_lease_ids,
+                    barrier.fence_at_trigger
+                ),
+                now,
+            );
+            Self::push_event(
+                &mut candidate,
+                &device.tenant_id,
+                &migration.task_id,
+                &migration.execution_id,
+                &migration.owner.attempt_id,
+                migration.owner.execution_epoch,
+                "revocation_barrier",
+                barrier_view(barrier),
+                now,
+            );
+        }
+        let response = json!({
+            "migration_id": migration_id,
+            "revoked": true,
+            "reason": body.reason,
+            "barriers": barriers.iter().map(|barrier| barrier_view(barrier)).collect::<Vec<_>>(),
+            "drained": barriers.iter().all(|barrier| barrier.state == approval::BarrierState::Drained),
+            "revocation_pending": barriers.iter().any(|barrier| barrier.state == approval::BarrierState::Draining),
+        });
+        Self::audit_apply(
+            &mut candidate,
+            &device.tenant_id,
+            actor,
+            Some(&migration.task_id),
+            Some(migration_id),
+            "grant_revoked",
+            format!("grant revoked: {}", body.reason),
+            now,
+        );
+        Self::approval_remember(
+            &mut candidate,
+            &device.tenant_id,
+            actor,
+            "grant_revoke",
+            &resource_scope,
+            Some(key),
+            &body_value,
+            &response,
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(response)
+    }
+
+    pub fn tighten_grant_policy(
+        &mut self,
+        device: &DevicePrincipal,
+        migration_id: &MigrationId,
+        idempotency_key: Option<&IdempotencyKey>,
+        body: GrantTightenBody,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = device.subject.as_str();
+        let body_value = serde_json::to_value(&body).unwrap_or(Value::Null);
+        let resource_scope = format!("migration:{}", migration_id.as_str());
+        if let Some(replay) = self.approval_idem_lookup(
+            &device.tenant_id,
+            actor,
+            "policy_tighten",
+            &resource_scope,
+            idempotency_key,
+            &body_value,
+            Some(migration_id),
+            actor,
+            now,
+        )? {
+            return Ok(replay);
+        }
+        let Some(key) = idempotency_key else {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                None,
+                Some(migration_id),
+                "policy_tighten",
+                ProtocolError::bad_request("idempotency_key is required for policy tighten"),
+                now,
+            );
+        };
+        let Some(index) = Self::index_by_migration(&self.state, &device.tenant_id, migration_id)
+        else {
+            return self.reject_approval_audited(
+                &device.tenant_id,
+                actor,
+                None,
+                Some(migration_id),
+                "policy_tighten",
+                "policy_tighten",
+                &resource_scope,
+                Some(key),
+                &body_value,
+                ProtocolError::not_found("migration_not_found", "migration not found"),
+                now,
+            );
+        };
+        let migration = self.state.migrations[index].clone();
+        let Some(existing) = self
+            .state
+            .approval_domain
+            .policy_for(&device.tenant_id, migration_id)
+            .cloned()
+        else {
+            return self.reject_approval_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "policy_tighten",
+                "policy_tighten",
+                &resource_scope,
+                Some(key),
+                &body_value,
+                ProtocolError::conflict(
+                    "approval_policy_missing",
+                    "migration has no registered approval policy",
+                ),
+                now,
+            );
+        };
+        let raw_bytes = match serde_json::to_vec(&body.approval_policy) {
+            Ok(bytes) => bytes,
+            Err(_) => Vec::new(),
+        };
+        let policy = match approval::parse_bounded_policy(&raw_bytes) {
+            Ok(policy) => policy,
+            Err(error) => {
+                return self.reject_approval_audited(
+                    &device.tenant_id,
+                    actor,
+                    Some(&migration.task_id),
+                    Some(migration_id),
+                    "policy_tighten",
+                    "policy_tighten",
+                    &resource_scope,
+                    Some(key),
+                    &body_value,
+                    ProtocolError::new(
+                        "invalid_category_content",
+                        422,
+                        error.message,
+                        false,
+                        json!({"category": "policy", "detail": error.detail}),
+                    ),
+                    now,
+                );
+            }
+        };
+        let digest = match approval::policy_digest(&policy) {
+            Ok(digest) => digest,
+            Err(error) => {
+                return self.reject_approval_audited(
+                    &device.tenant_id,
+                    actor,
+                    Some(&migration.task_id),
+                    Some(migration_id),
+                    "policy_tighten",
+                    "policy_tighten",
+                    &resource_scope,
+                    Some(key),
+                    &body_value,
+                    ProtocolError::new(
+                        "invalid_category_content",
+                        422,
+                        error.message,
+                        false,
+                        json!({"category": "policy", "detail": error.detail}),
+                    ),
+                    now,
+                );
+            }
+        };
+        if body.policy_version <= existing.policy_version {
+            return self.reject_approval_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "policy_tighten",
+                "policy_tighten",
+                &resource_scope,
+                Some(key),
+                &body_value,
+                ProtocolError::conflict_details(
+                    "policy_version_invalid",
+                    "tightened policy version must be strictly greater than the current version",
+                    json!({"current": existing.policy_version, "requested": body.policy_version}),
+                ),
+                now,
+            );
+        }
+        if let Err(error) = approval::check_policy_widening(&existing.policy, &policy) {
+            return self.reject_approval_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "policy_tighten",
+                "policy_tighten",
+                &resource_scope,
+                Some(key),
+                &body_value,
+                ProtocolError::new(
+                    "invalid_category_content",
+                    422,
+                    error.message,
+                    false,
+                    json!({"category": "policy", "detail": error.detail}),
+                ),
+                now,
+            );
+        }
+        let Some(profile) = self
+            .state
+            .approval_domain
+            .egress_profile(&policy.network.egress_profile_id)
+        else {
+            return self.reject_approval_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "policy_tighten",
+                "policy_tighten",
+                &resource_scope,
+                Some(key),
+                &body_value,
+                ProtocolError::conflict(
+                    "network_binding_invalid",
+                    "network.egress_profile_id is not a registered profile",
+                ),
+                now,
+            );
+        };
+        if profile.policy_digest != policy.network.egress_policy_digest {
+            return self.reject_approval_audited(
+                &device.tenant_id,
+                actor,
+                Some(&migration.task_id),
+                Some(migration_id),
+                "policy_tighten",
+                "policy_tighten",
+                &resource_scope,
+                Some(key),
+                &body_value,
+                ProtocolError::conflict(
+                    "network_binding_invalid",
+                    "network.egress_policy_digest does not match registered profile digest",
+                ),
+                now,
+            );
+        }
+        let committed = matches!(
+            migration.phase,
+            MigrationPhase::Committed | MigrationPhase::Resumed
+        );
+        let current_attempt = committed.then(|| migration.owner.attempt_id.clone());
+        let current_epoch = committed.then_some(migration.owner.execution_epoch);
+        let supports = profile.lease_begin_supported;
+        let mut candidate = self.state.clone();
+        candidate.migrations[index].policy_version = body.policy_version;
+        candidate.approval_domain.policies.push(approval::StoredApprovalPolicy {
+            tenant_id: device.tenant_id.clone(),
+            task_id: migration.task_id.clone(),
+            migration_id: migration_id.clone(),
+            policy_version: body.policy_version,
+            policy_digest: digest.clone(),
+            policy,
+            profile_supports_lease_begin: supports,
+            registered_at_unix_ms: now,
+        });
+        let barriers = match approval::revoke_grants_for_migration(
+            &mut candidate.approval_domain,
+            &device.tenant_id,
+            &migration.task_id,
+            migration_id,
+            current_attempt.as_ref(),
+            current_epoch,
+            "policy_tightened",
+            approval::GrantState::Revoked,
+            "policy_superseded",
+            now,
+            &crate::random_token("barrier"),
+        ) {
+            Ok(barriers) => barriers,
+            Err(error) => {
+                return self.reject_approval_audited(
+                    &device.tenant_id,
+                    actor,
+                    Some(&migration.task_id),
+                    Some(migration_id),
+                    "policy_tighten",
+                    "policy_tighten",
+                    &resource_scope,
+                    Some(key),
+                    &body_value,
+                    approval_protocol_error(error),
+                    now,
+                );
+            }
+        };
+        let response = json!({
+            "migration_id": migration_id,
+            "tightened": true,
+            "policy_version": body.policy_version,
+            "policy_digest": digest,
+            "barriers": barriers.iter().map(|barrier| barrier_view(barrier)).collect::<Vec<_>>(),
+            "drained": barriers.iter().all(|barrier| barrier.state == approval::BarrierState::Drained),
+            "revocation_pending": barriers.iter().any(|barrier| barrier.state == approval::BarrierState::Draining),
+        });
+        Self::audit_apply(
+            &mut candidate,
+            &device.tenant_id,
+            actor,
+            Some(&migration.task_id),
+            Some(migration_id),
+            "policy_tightened",
+            format!(
+                "approval policy tightened v{} -> v{} ({})",
+                existing.policy_version, body.policy_version, body.reason
+            ),
+            now,
+        );
+        Self::approval_remember(
+            &mut candidate,
+            &device.tenant_id,
+            actor,
+            "policy_tighten",
+            &resource_scope,
+            Some(key),
+            &body_value,
+            &response,
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(response)
+    }
+
+    pub fn begin_lease(
+        &mut self,
+        runner: &RunnerPrincipal,
+        lease_id: &str,
+        body: LeaseBeginBody,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = runner.runner_id.as_str();
+        let body_value = serde_json::to_value(&body).unwrap_or(Value::Null);
+        let resource_scope = format!(
+            "task:{}:attempt:{}:lease:{}",
+            body.task_id.as_str(),
+            body.attempt_id.as_str(),
+            lease_id
+        );
+        if let Some(replay) = self.approval_idem_lookup(
+            &runner.tenant_id,
+            actor,
+            "lease_begin",
+            &resource_scope,
+            body.idempotency_key.as_ref(),
+            &body_value,
+            None,
+            actor,
+            now,
+        )? {
+            return Ok(replay);
+        }
+        let Some(index) = Self::latest_task_index(&self.state, &runner.tenant_id, &body.task_id)
+        else {
+            return self.reject_approval_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                None,
+                "lease_begin",
+                "lease_begin",
+                &resource_scope,
+                body.idempotency_key.as_ref(),
+                &body_value,
+                ProtocolError::conflict(
+                    "lease_not_found",
+                    "execution lease not found for current owner",
+                ),
+                now,
+            );
+        };
+        let migration = self.state.migrations[index].clone();
+        let owner_ok = migration.owner.runner_id == runner.runner_id
+            && migration.owner.attempt_id == body.attempt_id
+            && migration.owner.execution_epoch == body.execution_epoch
+            && matches!(migration.phase, MigrationPhase::Committed | MigrationPhase::Resumed);
+        if !owner_ok {
+            return self.reject_approval_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "lease_begin",
+                "lease_begin",
+                &resource_scope,
+                body.idempotency_key.as_ref(),
+                &body_value,
+                ProtocolError::conflict(
+                    "lease_not_found",
+                    "execution lease not found for current owner",
+                ),
+                now,
+            );
+        }
+        let policy = self
+            .state
+            .approval_domain
+            .policy_for(&runner.tenant_id, &migration.migration_id)
+            .cloned();
+        let profile_supports = policy
+            .as_ref()
+            .is_some_and(|policy| policy.profile_supports_lease_begin);
+        let mut candidate = self.state.clone();
+        if let Err(error) = Self::apply_due_grant_expiry(
+            &mut candidate,
+            &runner.tenant_id,
+            &migration,
+            actor,
+            "lease_begin",
+            now,
+        ) {
+            return self.reject_approval_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "lease_begin",
+                "lease_begin",
+                &resource_scope,
+                body.idempotency_key.as_ref(),
+                &body_value,
+                error,
+                now,
+            );
+        }
+        match approval::begin_lease(
+            &mut candidate.approval_domain,
+            approval::BeginLeaseInput {
+                tenant_id: &runner.tenant_id,
+                task_id: &body.task_id,
+                attempt_id: &body.attempt_id,
+                execution_epoch: body.execution_epoch,
+                lease_id,
+                fence_token: body.fence_token,
+                now,
+                profile_supports_lease_begin: profile_supports,
+            },
+        ) {
+            Ok(lease) => {
+                let response = json!({
+                    "lease": lease_view(&lease),
+                    "status": "active",
+                    "replayed": false,
+                });
+                Self::audit_apply(
+                    &mut candidate,
+                    &runner.tenant_id,
+                    actor,
+                    Some(&body.task_id),
+                    Some(&migration.migration_id),
+                    "lease_begun",
+                    format!(
+                        "lease {} active fence_token={} attempt={} epoch={}",
+                        lease.lease_id, lease.fence_token, lease.attempt_id, lease.execution_epoch
+                    ),
+                    now,
+                );
+                Self::push_event(
+                    &mut candidate,
+                    &runner.tenant_id,
+                    &body.task_id,
+                    &migration.execution_id,
+                    &body.attempt_id,
+                    body.execution_epoch,
+                    "lease_begun",
+                    lease_view(&lease),
+                    now,
+                );
+                Self::approval_remember(
+                    &mut candidate,
+                    &runner.tenant_id,
+                    actor,
+                    "lease_begin",
+                    &resource_scope,
+                    body.idempotency_key.as_ref(),
+                    &body_value,
+                    &response,
+                    now,
+                );
+                self.commit_state(candidate)?;
+                Ok(response)
+            }
+            Err(error) => {
+                let protocol_error = approval_protocol_error(error);
+                Self::audit_push(
+                    &mut candidate,
+                    &runner.tenant_id,
+                    actor,
+                    Some(&body.task_id),
+                    Some(&migration.migration_id),
+                    "lease_begin",
+                    AuditOutcome::Rejected(protocol_error.code.clone()),
+                    protocol_error.message.clone(),
+                    now,
+                );
+                Self::approval_remember_rejection(
+                    &mut candidate,
+                    &runner.tenant_id,
+                    actor,
+                    "lease_begin",
+                    &resource_scope,
+                    body.idempotency_key.as_ref(),
+                    &body_value,
+                    &protocol_error,
+                    now,
+                );
+                self.commit_state(candidate)?;
+                Err(protocol_error)
+            }
+        }
+    }
+
+    pub fn settle_lease(
+        &mut self,
+        runner: &RunnerPrincipal,
+        lease_id: &str,
+        body: LeaseSettleBody,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = runner.runner_id.as_str();
+        let body_value = serde_json::to_value(&body).unwrap_or(Value::Null);
+        let resource_scope = format!(
+            "task:{}:attempt:{}:lease:{}",
+            body.task_id.as_str(),
+            body.attempt_id.as_str(),
+            lease_id
+        );
+        if let Some(replay) = self.approval_idem_lookup(
+            &runner.tenant_id,
+            actor,
+            "lease_settle",
+            &resource_scope,
+            body.idempotency_key.as_ref(),
+            &body_value,
+            None,
+            actor,
+            now,
+        )? {
+            return Ok(replay);
+        }
+        let Some(index) = Self::latest_task_index(&self.state, &runner.tenant_id, &body.task_id)
+        else {
+            return self.reject_approval_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                None,
+                "lease_settle",
+                "lease_settle",
+                &resource_scope,
+                body.idempotency_key.as_ref(),
+                &body_value,
+                ProtocolError::conflict(
+                    "lease_not_found",
+                    "execution lease not found for current owner",
+                ),
+                now,
+            );
+        };
+        let migration = self.state.migrations[index].clone();
+        if migration.owner.runner_id != runner.runner_id {
+            return self.reject_approval_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "lease_settle",
+                "lease_settle",
+                &resource_scope,
+                body.idempotency_key.as_ref(),
+                &body_value,
+                ProtocolError::conflict(
+                    "lease_not_found",
+                    "execution lease not found for current owner",
+                ),
+                now,
+            );
+        }
+        let settlement = match body.settlement.as_str() {
+            "applied" => approval::Settlement::Applied,
+            "not_applied" => approval::Settlement::NotApplied,
+            "unknown" => approval::Settlement::Unknown,
+            _ => {
+                return self.reject_approval_audited(
+                    &runner.tenant_id,
+                    actor,
+                    Some(&body.task_id),
+                    Some(&migration.migration_id),
+                    "lease_settle",
+                    "lease_settle",
+                    &resource_scope,
+                    body.idempotency_key.as_ref(),
+                    &body_value,
+                    ProtocolError::new(
+                        "invalid_settlement",
+                        400,
+                        "settlement must be one of applied|not_applied|unknown",
+                        false,
+                        json!({}),
+                    ),
+                    now,
+                );
+            }
+        };
+        let mut candidate = self.state.clone();
+        match approval::settle_lease(
+            &mut candidate.approval_domain,
+            &runner.tenant_id,
+            &body.task_id,
+            &body.attempt_id,
+            body.execution_epoch,
+            lease_id,
+            body.fence_token,
+            settlement,
+            now,
+        ) {
+            Ok(lease) => {
+                let barriers = approval::effective_barriers(
+                    &candidate.approval_domain,
+                    &runner.tenant_id,
+                    &body.task_id,
+                    &body.attempt_id,
+                );
+                let response = json!({
+                    "lease": lease_view(&lease),
+                    "status": "settled",
+                    "settlement": body.settlement,
+                    "barriers": barriers.iter().map(|barrier| barrier_view(barrier)).collect::<Vec<_>>(),
+                    "drained": barriers.iter().all(|barrier| barrier.state == approval::BarrierState::Drained),
+                    "revocation_pending": barriers.iter().any(|barrier| barrier.state == approval::BarrierState::Draining),
+                    "replayed": false,
+                });
+                Self::audit_apply(
+                    &mut candidate,
+                    &runner.tenant_id,
+                    actor,
+                    Some(&body.task_id),
+                    Some(&migration.migration_id),
+                    "lease_settled",
+                    format!(
+                        "lease {} settled settlement={} immutable_fence={}",
+                        lease.lease_id, body.settlement, lease.fence_token
+                    ),
+                    now,
+                );
+                Self::push_event(
+                    &mut candidate,
+                    &runner.tenant_id,
+                    &body.task_id,
+                    &migration.execution_id,
+                    &body.attempt_id,
+                    body.execution_epoch,
+                    "lease_settled",
+                    json!({"lease": lease_view(&lease), "settlement": body.settlement}),
+                    now,
+                );
+                Self::approval_remember(
+                    &mut candidate,
+                    &runner.tenant_id,
+                    actor,
+                    "lease_settle",
+                    &resource_scope,
+                    body.idempotency_key.as_ref(),
+                    &body_value,
+                    &response,
+                    now,
+                );
+                self.commit_state(candidate)?;
+                Ok(response)
+            }
+            Err(error) => {
+                let protocol_error = approval_protocol_error(error);
+                Self::audit_push(
+                    &mut candidate,
+                    &runner.tenant_id,
+                    actor,
+                    Some(&body.task_id),
+                    Some(&migration.migration_id),
+                    "lease_settle",
+                    AuditOutcome::Rejected(protocol_error.code.clone()),
+                    protocol_error.message.clone(),
+                    now,
+                );
+                Self::approval_remember_rejection(
+                    &mut candidate,
+                    &runner.tenant_id,
+                    actor,
+                    "lease_settle",
+                    &resource_scope,
+                    body.idempotency_key.as_ref(),
+                    &body_value,
+                    &protocol_error,
+                    now,
+                );
+                self.commit_state(candidate)?;
+                Err(protocol_error)
+            }
+        }
+    }
+
+    pub fn attempt_barriers(
+        &self,
+        device: &DevicePrincipal,
+        task_id: &TaskId,
+        attempt_id: &AttemptId,
+    ) -> Result<Value, ProtocolError> {
+        let Some(index) = Self::latest_task_index(&self.state, &device.tenant_id, task_id) else {
+            return Err(ProtocolError::not_found("task_not_found", "task not found"));
+        };
+        let migration = &self.state.migrations[index];
+        let barriers = approval::effective_barriers(
+            &self.state.approval_domain,
+            &device.tenant_id,
+            task_id,
+            attempt_id,
+        );
+        Ok(json!({
+            "task_id": task_id,
+            "attempt_id": attempt_id,
+            "migration_id": migration.migration_id,
+            "current_fence": self.state.approval_domain.current_fence(&device.tenant_id, task_id, attempt_id),
+            "barriers": barriers.iter().map(|barrier| barrier_view(barrier)).collect::<Vec<_>>(),
+        }))
+    }
+
+    pub fn sweep_lease_timeouts(
+        &mut self,
+        device: &DevicePrincipal,
+        task_id: &TaskId,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        self.check_blocked()?;
+        let actor = device.subject.as_str();
+        let Some(index) = Self::latest_task_index(&self.state, &device.tenant_id, task_id) else {
+            return Err(ProtocolError::not_found("task_not_found", "task not found"));
+        };
+        let migration = self.state.migrations[index].clone();
+        let mut candidate = self.state.clone();
+        let expiry_barriers = match Self::apply_due_grant_expiry(
+            &mut candidate,
+            &device.tenant_id,
+            &migration,
+            actor,
+            "lease_timeout_sweep",
+            now,
+        ) {
+            Ok(barriers) => barriers,
+            Err(error) => {
+                return self.reject_audited(
+                    &device.tenant_id,
+                    actor,
+                    Some(task_id),
+                    Some(&migration.migration_id),
+                    "lease_timeout_sweep",
+                    error,
+                    now,
+                );
+            }
+        };
+        let expired_leases = approval::expire_due_issued_leases(
+            &mut candidate.approval_domain,
+            &device.tenant_id,
+            task_id,
+            now,
+        );
+        for lease_id in &expired_leases {
+            Self::audit_apply(
+                &mut candidate,
+                &device.tenant_id,
+                actor,
+                Some(task_id),
+                Some(&migration.migration_id),
+                "lease_expired",
+                format!("issued lease {lease_id} expired before begin at ttl"),
+                now,
+            );
+        }
+        let review_ids = approval::escalate_lease_timeouts(
+            &mut candidate.approval_domain,
+            &device.tenant_id,
+            task_id,
+            now,
+        );
+        let mut escalation_records = Vec::new();
+        for review_id in &review_ids {
+            if let Some(lease) = candidate
+                .approval_domain
+                .leases
+                .iter()
+                .find(|lease| lease.unknown_effect_review_id.as_deref() == Some(review_id.as_str()))
+                .cloned()
+            {
+                Self::audit_apply(
+                    &mut candidate,
+                    &device.tenant_id,
+                    actor,
+                    Some(&lease.task_id),
+                    Some(&lease.migration_id),
+                    "lease_timeout_unknown_effect",
+                    format!(
+                        "lease {} timed out; unknown effect review {} required (never marked not executed)",
+                        lease.lease_id, review_id
+                    ),
+                    now,
+                );
+                escalation_records.push(json!({
+                    "review_id": review_id,
+                    "lease_id": lease.lease_id,
+                    "task_id": lease.task_id,
+                    "attempt_id": lease.attempt_id,
+                }));
+            }
+        }
+        let mut expired_approvals = Vec::new();
+        let approval_indices: Vec<usize> = candidate
+            .approvals
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| {
+                record.tenant_id == device.tenant_id
+                    && record.task_id == *task_id
+                    && record.state.as_deref() == Some("pending")
+                    && now > record.expires_at_unix_ms
+            })
+            .map(|(index, _)| index)
+            .collect();
+        for approval_index in approval_indices {
+            let approval_id = candidate.approvals[approval_index].approval_id.clone();
+            let attempt_id = candidate.approvals[approval_index].attempt_id.clone();
+            let execution_epoch = candidate.approvals[approval_index].execution_epoch;
+            candidate.approvals[approval_index].state = Some("expired".to_owned());
+            candidate.approvals[approval_index].decision_kind = Some("expired".to_owned());
+            Self::audit_apply(
+                &mut candidate,
+                &device.tenant_id,
+                actor,
+                Some(task_id),
+                Some(&migration.migration_id),
+                "approval_expired",
+                format!("approval {approval_id} expired at ttl without auto-approval or execution"),
+                now,
+            );
+            Self::push_event(
+                &mut candidate,
+                &device.tenant_id,
+                task_id,
+                &migration.execution_id,
+                &attempt_id,
+                execution_epoch,
+                "approval_expired",
+                json!({
+                    "approval_id": approval_id,
+                    "decision": "cancelled",
+                    "reason": "expired"
+                }),
+                now,
+            );
+            expired_approvals.push(approval_id.to_string());
+        }
+        let task_barriers: Vec<approval::RevocationBarrier> = candidate
+            .approval_domain
+            .barriers
+            .iter()
+            .filter(|barrier| {
+                barrier.tenant_id == device.tenant_id && barrier.task_id == *task_id
+            })
+            .cloned()
+            .collect();
+        let changed = !expiry_barriers.is_empty()
+            || !expired_leases.is_empty()
+            || !review_ids.is_empty()
+            || !expired_approvals.is_empty();
+        if changed {
+            self.commit_state(candidate)?;
+        }
+        Ok(json!({
+            "escalated": escalation_records,
+            "review_ids": review_ids,
+            "expired_leases": expired_leases,
+            "expired_approvals": expired_approvals,
+            "barriers": task_barriers.iter().map(barrier_view).collect::<Vec<_>>(),
+            "drained": task_barriers.iter().all(|barrier| barrier.state == approval::BarrierState::Drained),
+            "revocation_pending": task_barriers.iter().any(|barrier| barrier.state == approval::BarrierState::Draining),
+        }))
+    }
+}
+
+fn approval_protocol_error(error: approval::ApprovalError) -> ProtocolError {
+    ProtocolError::conflict_details(
+        error.code,
+        error.message,
+        json!({"reason": error.reason}),
+    )
+}
+
+fn grant_view(grant: &approval::GrantRecord) -> Value {
+    json!({
+        "grant_id": grant.grant_id,
+        "tenant_id": grant.tenant_id,
+        "task_id": grant.task_id,
+        "migration_id": grant.migration_id,
+        "policy_version": grant.policy_version,
+        "policy_digest": grant.policy_digest,
+        "grant_version": grant.grant_version,
+        "scope": grant.scope,
+        "issued_by": grant.issued_by,
+        "issued_at_unix_ms": grant.issued_at_unix_ms,
+        "expires_at_unix_ms": grant.expires_at_unix_ms,
+        "state": grant.state.as_str(),
+        "redeemed_attempt_id": grant.redeemed_attempt_id,
+        "redeemed_epoch": grant.redeemed_epoch,
+        "redeemed_at_unix_ms": grant.redeemed_at_unix_ms,
+        "terminal_reason": grant.terminal_reason,
+    })
+}
+
+fn lease_view(lease: &approval::ExecutionLeaseRecord) -> Value {
+    json!({
+        "lease_id": lease.lease_id,
+        "tenant_id": lease.tenant_id,
+        "task_id": lease.task_id,
+        "migration_id": lease.migration_id,
+        "attempt_id": lease.attempt_id,
+        "execution_epoch": lease.execution_epoch,
+        "approval_id": lease.approval_id,
+        "decision_kind": lease.decision_kind,
+        "grant_id": lease.grant_id,
+        "grant_version": lease.grant_version,
+        "policy_version": lease.policy_version,
+        "policy_digest": lease.policy_digest,
+        "option_id": lease.option_id,
+        "option_fingerprint": lease.option_fingerprint,
+        "lease_scope": lease.lease_scope,
+        "fence_token": lease.fence_token,
+        "state": lease.state.as_str(),
+        "issued_at_unix_ms": lease.issued_at_unix_ms,
+        "expires_at_unix_ms": lease.expires_at_unix_ms,
+        "begun_at_unix_ms": lease.begun_at_unix_ms,
+        "settled_at_unix_ms": lease.settled_at_unix_ms,
+        "settlement": lease.settlement.map(|settlement| match settlement {
+            approval::Settlement::Applied => "applied",
+            approval::Settlement::NotApplied => "not_applied",
+            approval::Settlement::Unknown => "unknown",
+        }),
+        "revoke_requested_at_unix_ms": lease.revoke_requested_at_unix_ms,
+        "outstanding_timeout_at_unix_ms": lease.outstanding_timeout_at_unix_ms,
+        "unknown_effect_review_id": lease.unknown_effect_review_id,
+    })
+}
+
+fn barrier_view(barrier: &approval::RevocationBarrier) -> Value {
+    json!({
+        "barrier_id": barrier.barrier_id,
+        "tenant_id": barrier.tenant_id,
+        "task_id": barrier.task_id,
+        "migration_id": barrier.migration_id,
+        "attempt_id": barrier.attempt_id,
+        "triggered_by": barrier.triggered_by,
+        "fence_at_trigger": barrier.fence_at_trigger,
+        "state": match barrier.state {
+            approval::BarrierState::Draining => "draining",
+            approval::BarrierState::Drained => "drained",
+            approval::BarrierState::UnknownEffectEscalated => "unknown_effect_escalated",
+        },
+        "pending_lease_ids": barrier.pending_lease_ids,
+        "started_at_unix_ms": barrier.started_at_unix_ms,
+        "deadline_unix_ms": barrier.deadline_unix_ms,
+        "unknown_effect_review_ids": barrier.unknown_effect_review_ids,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

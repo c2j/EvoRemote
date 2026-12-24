@@ -1,0 +1,17 @@
+--- /tmp/evoremote-m1-mut-backup/execution.rs.orig	2026-12-24 16:18:25
++++ crates/evoremote-controller/src/execution.rs	2026-12-24 16:18:48
+@@ -6303,7 +6303,13 @@
+             key.as_str(),
+             &fingerprint,
+         ) {
+-            Ok(Some(record)) => Self::approval_replay_record(record).map(Some),
++            Ok(Some(record)) => {
++                if record.code.is_some() {
++                    Ok(None)
++                } else {
++                    Self::approval_replay_record(record).map(Some)
++                }
++            }
+             Ok(None) => Ok(None),
+             Err(error) => {
+                 let error = approval_protocol_error(error);

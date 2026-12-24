@@ -1,0 +1,65 @@
+   Compiling evoremote-controller v0.1.0 (/Users/c2j/orca/workspaces/EvoRemote/m1-run/crates/evoremote-controller)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.50s
+     Running tests/e2_controller.rs (target/debug/build/evoremote-controller/fa292d66daa2883f/out/e2_controller-fa292d66daa2883f)
+
+running 2 tests
+test grant_business_rejections_replay_original_status_code_body_across_restart ... FAILED
+test lease_begin_and_settle_rejections_replay_original_errors_across_restart ... FAILED
+
+failures:
+
+---- grant_business_rejections_replay_original_status_code_body_across_restart stdout ----
+
+thread 'grant_business_rejections_replay_original_status_code_body_across_restart' (9322030) panicked at crates/evoremote-controller/tests/e2_controller.rs:160:9:
+assertion `left == right` failed: unexpected status 200 body={"authoritative_state_required":true,"code":"grant_conflict","details":{},"message":"at most one non-terminal grant per migration; existing issued grant must be revoked or expire","operation_id":null,"status":409}
+  left: 200
+ right: 409
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- lease_begin_and_settle_rejections_replay_original_errors_across_restart stdout ----
+
+thread 'lease_begin_and_settle_rejections_replay_original_errors_across_restart' (9322031) panicked at crates/evoremote-controller/tests/e2_controller.rs:160:9:
+assertion `left == right` failed: unexpected status 200 body={"authoritative_state_required":true,"code":"lease_not_active","details":{"reason":"lease_not_active"},"message":"lease is issued","operation_id":null,"status":409}
+  left: 200
+ right: 409
+
+
+failures:
+    grant_business_rejections_replay_original_status_code_body_across_restart
+    lease_begin_and_settle_rejections_replay_original_errors_across_restart
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.31s
+
+error: test failed, to rerun pass `-p evoremote-controller --test e2_controller`
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.02s
+     Running tests/e2_controller.rs (target/debug/build/evoremote-controller/fa292d66daa2883f/out/e2_controller-fa292d66daa2883f)
+
+running 2 tests
+test approval_create_rejection_replays_original_error_across_restart ... FAILED
+test approval_answer_rejection_replays_original_error_across_restart ... FAILED
+
+failures:
+
+---- approval_create_rejection_replays_original_error_across_restart stdout ----
+
+thread 'approval_create_rejection_replays_original_error_across_restart' (9322096) panicked at crates/evoremote-controller/tests/e2_controller.rs:160:9:
+assertion `left == right` failed: unexpected status 200 body={"authoritative_state_required":true,"code":"disabled","details":{"approval_id":"acr-denied","denial_kind":"policy_denied","gate_reason":"disabled","gate_state":"disabled","matched_rule":{"logical_path_prefix":null,"tool_class":"network"},"policy_denied":true,"policy_digest":"sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78","policy_version":7,"reason":"disabled","state":"disabled"},"message":"approval gate rejected request: state=disabled reason=disabled","operation_id":null,"status":409}
+  left: 200
+ right: 409
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- approval_answer_rejection_replays_original_error_across_restart stdout ----
+
+thread 'approval_answer_rejection_replays_original_error_across_restart' (9322095) panicked at crates/evoremote-controller/tests/e2_controller.rs:160:9:
+assertion `left == right` failed: unexpected status 200 body={"authoritative_state_required":true,"code":"approval_rejected","details":{"details":null,"reason":"unknown_option"},"message":"approval answer rejected: unknown_option","operation_id":null,"status":409}
+  left: 200
+ right: 409
+
+
+failures:
+    approval_answer_rejection_replays_original_error_across_restart
+    approval_create_rejection_replays_original_error_across_restart
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.28s
+
+error: test failed, to rerun pass `-p evoremote-controller --test e2_controller`

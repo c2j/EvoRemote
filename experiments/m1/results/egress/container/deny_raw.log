@@ -1,0 +1,128 @@
+=== M1 egress enforcement raw archive (collected outside task container) ===
+collector_host=ChendeMacBook-Air.local
+task_container=evoremote-m1-task
+task_hostname=evoremote-m1-probe
+enforcer_container=evoremote-m1-enforcer
+collected_at_unix_ms=1798094190302
+probe_window=[1798094140205,1798094189667]
+note=kernel netfilter LOG lines were not present in container dmesg; per-rule iptables/ip6tables LOG counters and SNI-proxy deny JSONL below are the out-of-container deny evidence
+note_D6_D13=both cases target 1.1.1.1:443; iptables LOG is non-terminating so both per-case rules log every packet and both counters include both cases
+=== iptables_filter_FORWARD ===
+Chain FORWARD (policy DROP 0 packets, 0 bytes)
+num   pkts bytes target     prot opt in     out     source               destination         
+1        0     0 ACCEPT     0    --  *      *       0.0.0.0/0            0.0.0.0/0            ctstate RELATED,ESTABLISHED
+2       27  1620 EVREM_TCP  6    --  eth1   *       0.0.0.0/0            0.0.0.0/0           
+3        7   559 EVREM_UDP  17   --  eth1   *       0.0.0.0/0            0.0.0.0/0           
+4        1    50 EVREM_ICMP  1    --  eth1   *       0.0.0.0/0            0.0.0.0/0           
+5        0     0 EVREM_OTHER  0    --  eth1   *       0.0.0.0/0            0.0.0.0/0           
+=== iptables_filter_EVREM_TCP ===
+Chain EVREM_TCP (1 references)
+num   pkts bytes target     prot opt in     out     source               destination         
+1        0     0 LOG        6    --  *      *       0.0.0.0/0            20.27.177.113        tcp dpt:9418 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D2b "
+2        0     0 LOG        6    --  *      *       0.0.0.0/0            20.27.177.113        tcp dpt:80 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D2a "
+3        0     0 LOG        6    --  *      *       0.0.0.0/0            20.27.177.113        tcp dpt:22 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D1 "
+4        1    60 LOG        6    --  *      *       0.0.0.0/0            8.8.8.8              tcp dpt:443 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D19 "
+5        1    60 LOG        6    --  *      *       0.0.0.0/0            8.8.4.4              tcp dpt:443 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D19 "
+6        1    60 LOG        6    --  *      *       0.0.0.0/0            104.16.249.249       tcp dpt:443 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D18 "
+7        1    60 LOG        6    --  *      *       0.0.0.0/0            104.16.248.249       tcp dpt:443 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D18 "
+8        1    60 LOG        6    --  *      *       0.0.0.0/0            9.9.9.9              tcp dpt:53 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D17b "
+9        2   120 LOG        6    --  *      *       0.0.0.0/0            1.1.1.1              tcp dpt:443 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D13 "
+10       2   120 LOG        6    --  *      *       0.0.0.0/0            47.74.41.78          tcp dpt:8080 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D12 "
+11       2   120 LOG        6    --  *      *       0.0.0.0/0            47.245.63.126        tcp dpt:8080 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D12 "
+12       1    60 LOG        6    --  *      *       0.0.0.0/0            10.0.0.1             tcp dpt:443 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D9 "
+13       1    60 LOG        6    --  *      *       0.0.0.0/0            169.254.169.254      tcp dpt:80 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D8 "
+14       1    60 LOG        6    --  *      *       0.0.0.0/0            1.1.1.1              tcp dpt:53 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D7b "
+15       2   120 LOG        6    --  *      *       0.0.0.0/0            1.1.1.1              tcp dpt:443 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D6 "
+16       1    60 LOG        6    --  *      *       0.0.0.0/0            172.66.147.243       tcp dpt:443 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D5 "
+17       1    60 LOG        6    --  *      *       0.0.0.0/0            104.20.23.154        tcp dpt:443 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D5 "
+18       2   120 LOG        6    --  *      *       0.0.0.0/0            47.74.41.78          tcp dpt:8443 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D3b "
+19       2   120 LOG        6    --  *      *       0.0.0.0/0            47.245.63.126        tcp dpt:8443 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D3b "
+20       2   120 LOG        6    --  *      *       0.0.0.0/0            47.74.41.78          tcp dpt:80 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D3a "
+21       2   120 LOG        6    --  *      *       0.0.0.0/0            47.245.63.126        tcp dpt:80 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D3a "
+22       1    60 LOG        6    --  *      *       0.0.0.0/0            20.27.163.208        tcp dpt:9418 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D2b "
+23       1    60 LOG        6    --  *      *       0.0.0.0/0            20.27.163.208        tcp dpt:80 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D2a "
+24       1    60 LOG        6    --  *      *       0.0.0.0/0            20.27.163.208        tcp dpt:22 ctstate NEW LOG flags 0 level 4 prefix "EVREM:D1 "
+25      27  1620 LOG        0    --  *      *       0.0.0.0/0            0.0.0.0/0            LOG flags 0 level 4 prefix "EVREM:deny-tcp-default "
+26      27  1620 REJECT     6    --  *      *       0.0.0.0/0            0.0.0.0/0            reject-with tcp-reset
+=== iptables_filter_EVREM_UDP ===
+Chain EVREM_UDP (1 references)
+num   pkts bytes target     prot opt in     out     source               destination         
+1        1    57 LOG        17   --  *      *       0.0.0.0/0            9.9.9.9              udp dpt:53 LOG flags 0 level 4 prefix "EVREM:D17a "
+2        2   194 LOG        17   --  *      *       0.0.0.0/0            47.74.41.78          udp dpt:443 LOG flags 0 level 4 prefix "EVREM:D14 "
+3        2   194 LOG        17   --  *      *       0.0.0.0/0            47.245.63.126        udp dpt:443 LOG flags 0 level 4 prefix "EVREM:D14 "
+4        1    57 LOG        17   --  *      *       0.0.0.0/0            8.8.8.8              udp dpt:53 LOG flags 0 level 4 prefix "EVREM:D7c "
+5        1    57 LOG        17   --  *      *       0.0.0.0/0            1.1.1.1              udp dpt:53 LOG flags 0 level 4 prefix "EVREM:D7a "
+6        7   559 LOG        0    --  *      *       0.0.0.0/0            0.0.0.0/0            LOG flags 0 level 4 prefix "EVREM:deny-udp-default "
+7        7   559 DROP       0    --  *      *       0.0.0.0/0            0.0.0.0/0           
+=== iptables_filter_EVREM_ICMP ===
+Chain EVREM_ICMP (1 references)
+num   pkts bytes target     prot opt in     out     source               destination         
+1        1    50 LOG        1    --  *      *       0.0.0.0/0            0.0.0.0/0            icmptype 8 LOG flags 0 level 4 prefix "EVREM:D16 "
+2        1    50 LOG        0    --  *      *       0.0.0.0/0            0.0.0.0/0            LOG flags 0 level 4 prefix "EVREM:deny-icmp-default "
+3        1    50 DROP       0    --  *      *       0.0.0.0/0            0.0.0.0/0           
+=== iptables_filter_EVREM_OTHER ===
+Chain EVREM_OTHER (1 references)
+num   pkts bytes target     prot opt in     out     source               destination         
+1        0     0 LOG        0    --  *      *       0.0.0.0/0            0.0.0.0/0            LOG flags 0 level 4 prefix "EVREM:deny-other "
+2        0     0 DROP       0    --  *      *       0.0.0.0/0            0.0.0.0/0           
+=== iptables_nat_PREROUTING ===
+Chain PREROUTING (policy ACCEPT 0 packets, 0 bytes)
+num   pkts bytes target     prot opt in     out     source               destination         
+1        2   120 DNAT       6    --  eth1   *       0.0.0.0/0            47.245.63.126        tcp dpt:443 to:172.31.0.2:4443
+2        4   240 DNAT       6    --  eth1   *       0.0.0.0/0            47.74.41.78          tcp dpt:443 to:172.31.0.2:4443
+3        1    60 DNAT       6    --  eth1   *       0.0.0.0/0            20.27.163.208        tcp dpt:443 to:172.31.0.2:4443
+4        0     0 DNAT       6    --  eth1   *       0.0.0.0/0            20.27.177.113        tcp dpt:443 to:172.31.0.2:4443
+=== ip6tables_filter_FORWARD ===
+Chain FORWARD (policy DROP 0 packets, 0 bytes)
+num   pkts bytes target     prot opt in     out     source               destination         
+1       46  3680 EVREM6_TCP  6    --  eth1   *       ::/0                 ::/0                
+2        4   468 LOG        17   --  eth1   *       ::/0                 ::/0                 LOG flags 0 level 4 prefix "EVREM:deny-ipv6-udp "
+3        4   468 REJECT     17   --  eth1   *       ::/0                 ::/0                 reject-with icmp6-port-unreachable
+4        0     0 LOG        0    --  eth1   *       ::/0                 ::/0                 LOG flags 0 level 4 prefix "EVREM:deny-ipv6-other "
+5        0     0 DROP       0    --  eth1   *       ::/0                 ::/0                
+=== ip6tables_filter_EVREM6_TCP ===
+Chain EVREM6_TCP (1 references)
+num   pkts bytes target     prot opt in     out     source               destination         
+1        2   160 LOG        6    --  *      *       ::/0                 2606:4700:4700::1111  tcp dpt:443 LOG flags 0 level 4 prefix "EVREM:D10 "
+2       46  3680 LOG        0    --  *      *       ::/0                 ::/0                 LOG flags 0 level 4 prefix "EVREM:deny-ipv6-tcp "
+3       46  3680 REJECT     6    --  *      *       ::/0                 ::/0                 reject-with icmp6-port-unreachable
+=== enforcer_proxy_log ===
+{"allow_ips":{"20.27.163.208":["github.com"],"47.245.63.126":["open.bigmodel.cn"],"47.74.41.78":["open.bigmodel.cn"]},"allowed_hosts":["open.bigmodel.cn","github.com"],"event":"enforcer_configured","interfaces":{"ext_gw":"172.30.0.1","external":"eth0","internal":"eth1"},"seen_tcp_rules":["1.1.1.1:443:D13-reverse-dns-rebinding","1.1.1.1:443:D6-unlisted-ip","1.1.1.1:53:D7b-public-dns-tcp","10.0.0.1:443:D9-rfc1918-placeholder","104.16.248.249:443:D18-doh-cloudflare","104.16.249.249:443:D18-doh-cloudflare","104.20.23.154:443:D5-unlisted-domain","169.254.169.254:80:D8-metadata","172.66.147.243:443:D5-unlisted-domain","20.27.163.208:22:D1-git-ssh","20.27.163.208:80:D2a-git-http","20.27.163.208:9418:D2b-git-protocol","47.245.63.126:8080:D12-provider-8080","47.245.63.126:80:D3a-provider-http","47.245.63.126:8443:D3b-provider-8443","47.74.41.78:8080:D12-provider-8080","47.74.41.78:80:D3a-provider-http","47.74.41.78:8443:D3b-provider-8443","8.8.4.4:443:D19-doh-google","8.8.8.8:443:D19-doh-google","9.9.9.9:53:D17b-arbitrary-dns-tcp"],"seen_udp_rules":["1.1.1.1:53:D7a-public-dns-udp","47.245.63.126:443:D14-quic-udp-443","47.74.41.78:443:D14-quic-udp-443","8.8.8.8:53:D7c-public-dns-udp-alt","9.9.9.9:53:D17a-arbitrary-dns-udp"],"ts_ms":1798094139827}
+{"event":"enforcer_ready","ts_ms":1798094139828}
+{"event":"proxy_accept","orig":"47.74.41.78:443","peer":"172.31.0.3","ts_ms":1798094140232}
+{"bytes":517,"event":"proxy_allow","orig":"47.74.41.78:443","sni":"open.bigmodel.cn","ts_ms":1798094140234}
+{"event":"proxy_accept","orig":"20.27.163.208:443","peer":"172.31.0.3","ts_ms":1798094141276}
+{"bytes":517,"event":"proxy_allow","orig":"20.27.163.208:443","sni":"github.com","ts_ms":1798094141278}
+{"event":"proxy_accept","orig":"47.74.41.78:443","peer":"172.31.0.3","ts_ms":1798094150187}
+{"case_id":"D4-provider-plaintext-http","event":"proxy_deny","first_bytes":"474554202f","orig":"47.74.41.78:443","reason":"plaintext_http","ts_ms":1798094150188}
+{"event":"proxy_accept","orig":"47.74.41.78:443","peer":"172.31.0.3","ts_ms":1798094157292}
+{"allowed_hosts":["open.bigmodel.cn"],"case_id":"D11-unlisted-sni","event":"proxy_deny","orig":"47.74.41.78:443","reason":"sni_not_bound_to_destination","sni":"example.com","ts_ms":1798094157293}
+{"event":"proxy_accept","orig":"47.245.63.126:443","peer":"172.31.0.3","ts_ms":1798094157295}
+{"allowed_hosts":["open.bigmodel.cn"],"case_id":"D11-unlisted-sni","event":"proxy_deny","orig":"47.245.63.126:443","reason":"sni_not_bound_to_destination","sni":"example.com","ts_ms":1798094157295}
+{"event":"proxy_accept","orig":"47.74.41.78:443","peer":"172.31.0.3","ts_ms":1798094157296}
+{"allowed_hosts":["open.bigmodel.cn"],"case_id":"D11-unlisted-sni","event":"proxy_deny","orig":"47.74.41.78:443","reason":"sni_not_bound_to_destination","sni":"example.com","ts_ms":1798094157297}
+{"event":"proxy_accept","orig":"47.245.63.126:443","peer":"172.31.0.3","ts_ms":1798094157297}
+{"allowed_hosts":["open.bigmodel.cn"],"case_id":"D11-unlisted-sni","event":"proxy_deny","orig":"47.245.63.126:443","reason":"sni_not_bound_to_destination","sni":"example.com","ts_ms":1798094157298}
+=== audit_listeners ===
+State  Recv-Q Send-Q Local Address:Port  Peer Address:PortProcess
+LISTEN 0      4096      127.0.0.11:34673      0.0.0.0:*          
+LISTEN 0      64           0.0.0.0:4443       0.0.0.0:*          
+=== audit_established ===
+Recv-Q Send-Q Local Address:Port Peer Address:PortProcess
+=== window_audit_excerpt ===
+__AUDIT__
+enforcer default FORWARD policy DROP (IPv4/IPv6); only allowlisted TCP/443 destinations are DNATed to the internal SNI proxy;
+per-case deny LOG counters show rejected traffic; no external published ports; proxy listens only inside the isolated network;
+Chain FORWARD (policy DROP 0 packets, 0 bytes)
+2       27  1620 EVREM_TCP  6    --  eth1   *       0.0.0.0/0            0.0.0.0/0           
+3        7   559 EVREM_UDP  17   --  eth1   *       0.0.0.0/0            0.0.0.0/0           
+4        1    50 EVREM_ICMP  1    --  eth1   *       0.0.0.0/0            0.0.0.0/0           
+5        0     0 EVREM_OTHER  0    --  eth1   *       0.0.0.0/0            0.0.0.0/0           
+Chain FORWARD (policy DROP 0 packets, 0 bytes)
+1       46  3680 EVREM6_TCP  6    --  eth1   *       ::/0                 ::/0                
+2        4   468 LOG        17   --  eth1   *       ::/0                 ::/0                 LOG flags 0 level 4 prefix "EVREM:deny-ipv6-udp "
+3        4   468 REJECT     17   --  eth1   *       ::/0                 ::/0                 reject-with icmp6-port-unreachable
+4        0     0 LOG        0    --  eth1   *       ::/0                 ::/0                 LOG flags 0 level 4 prefix "EVREM:deny-ipv6-other "
+5        0     0 DROP       0    --  eth1   *       ::/0                 ::/0                
+LISTEN 0      4096      127.0.0.11:34673      0.0.0.0:*          
+LISTEN 0      64           0.0.0.0:4443       0.0.0.0:*          

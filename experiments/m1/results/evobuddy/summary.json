@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "recorded_at": "2026-12-24",
+  "purpose": "Record EvoBuddy approval regression evidence (#110/#111/#112) and zero eb-kernel wire schema changes; record the E5 client incompatibility boundary with M1 controller.",
+  "evobuddy_worktree": "/Users/c2j/orca/workspaces/EvoBuddy/e5-transfer",
+  "evobuddy_head": "6393d14143452d2f301a55edc1c10d77bf0406e5",
+  "evobuddy_head_commit_info": "2026-12-22T18:13:58+08:00 fix(ci): close 118-r2 probe, Windows, kernel-test and mutation findings",
+  "commits": {
+    "base_before_110_111_112": {
+      "commit": "9d13262",
+      "description": "baseline used for crates/eb-kernel diff check across #110-#112"
+    },
+    "pr_110": {
+      "commit": "d19e4b9",
+      "subject": "feat(ext-loader): enforce host-side plugin approval in phase 2 (#75)"
+    },
+    "pr_111": {
+      "commit": "82c35e6",
+      "subject": "feat(ext-loader): wire host.invoke gate to real approval state (#77 phase 2)"
+    },
+    "pr_112": {
+      "commit": "925d85a",
+      "subject": "Merge pull request #112 from c2j/c2j/mutation-ui",
+      "merge_commits_in_range": [
+        "1325559 Merge pull request #111 from c2j/c2j/host-invoke-77p2",
+        "b52e444 Merge pull request #110 from c2j/c2j/phase2-approval-b",
+        "925d85a Merge pull request #112 from c2j/c2j/mutation-ui"
+      ]
+    }
+  },
+  "ancestry_checks": {
+    "d19e4b9_ancestor_of_head": true,
+    "82c35e6_ancestor_of_head": true,
+    "925d85a_ancestor_of_head": true
+  },
+  "eb_kernel_wire_schema_diff": {
+    "command": "git diff --stat 9d13262 925d85a -- crates/eb-kernel",
+    "stat_output": "",
+    "changed": false,
+    "conclusion": "Zero crates/eb-kernel changes across #110-#112; no eb-kernel wire schema changes."
+  },
+  "ext_loader_regression": {
+    "container_log": "experiments/m1/results/evobuddy/container/plugin-ext-loader-lib-writable.log",
+    "container_exitcode_file": "experiments/m1/results/evobuddy/container/plugin-ext-loader-lib-writable.exitcode",
+    "passed": 163,
+    "failed": 0,
+    "exit_code": 0,
+    "key_tests_present": [
+      "tests::protocol_gate_rechecks_content_before_execution_toctou",
+      "tests::toctou_tamper_between_hash_verification_and_call_is_rejected",
+      "tests::runtime_host_invoke_enforces_approval_and_returns_handler_result",
+      "tests::behavior_matrix_revocation_rejects_the_next_call_immediately",
+      "tests::behavior_matrix_execution_tier_change_invalidates_approval",
+      "tests::in_flight_handler_holds_approval_gate_against_concurrent_revocation",
+      "tests::protocol_gate_wires_real_approval_revocation_and_fingerprint_enforcement"
+    ]
+  },
+  "initial_readonly_run_failure": {
+    "container_log": "experiments/m1/results/evobuddy/container/plugin-ext-loader-lib.log",
+    "container_exitcode_file": "experiments/m1/results/evobuddy/container/plugin-ext-loader-lib.exitcode",
+    "passed": 116,
+    "failed": 47,
+    "exit_code": 101,
+    "root_cause": "Fixture was mounted read-only at /work while ext-loader tests chmod/write fixture files under CARGO_MANIFEST_DIR; not a product failure. Fixed by copying source into a writable container workdir and rerunning (163 passed / 0 failed / exit 0). Initial failure log retained as root-cause evidence, not treated as a flake or silently dropped."
+  },
+  "e5_client_boundary": {
+    "file": "experiments/m1/results/e2e/container/e5-boundary.json",
+    "summary": "EvoBuddy E5 client at HEAD 6393d141 lacks approval_policy and grant_id/grant_version commit fields; existing E5 results are from 2026-12-22 against old pre-M1 controller image. No fresh E5 UI one-click run against the M1 controller is claimed; M1 chain is covered by container e2e test substitution documented in e5-boundary.json."
+  },
+  "honest_boundaries": [
+    "The ext-loader regression evidence verifies EvoBuddy-side #110/#111/#112 tests; it does not establish EvoRemote Runner toolhost integration with Controller approval/lease routes.",
+    "EvoBuddy repository was inspected only; no EvoBuddy source changes were made in this run."
+  ]
+}

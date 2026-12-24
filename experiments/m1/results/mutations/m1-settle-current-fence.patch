@@ -1,0 +1,18 @@
+--- /tmp/evoremote-m1-mut-backup/approval.rs.orig	2026-12-24 16:18:25
++++ crates/evoremote-controller/src/approval.rs	2026-12-24 16:19:14
+@@ -1682,11 +1682,13 @@
+             "execution lease not found for current owner",
+         ));
+     };
+-    if domain.leases[index].fence_token != fence_token {
++    if domain.leases[index].fence_token != fence_token
++        || domain.current_fence(tenant_id, task_id, attempt_id) != fence_token
++    {
+         return Err(ApprovalError::new(
+             "fence_mismatch",
+             "fence_mismatch",
+-            "settle fence_token does not match immutable lease fence_token",
++            "MUTATION: settle requires current_fence (pre-exception implementation)",
+         ));
+     }
+     match domain.leases[index].state {

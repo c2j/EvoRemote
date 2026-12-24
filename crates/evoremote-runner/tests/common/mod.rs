@@ -45,9 +45,67 @@ pub fn proof(label: &str) -> String {
     digest(&format!("stop-proof:{label}"))
 }
 
+pub fn test_approval_policy() -> Value {
+    json!({
+        "schema_version": 1,
+        "default_decision": "require_approval",
+        "tools": [
+            {"tool_class": "terminal", "logical_path_prefix": null, "decision": "pre_grantable"},
+            {"tool_class": "browser", "logical_path_prefix": null, "decision": "requires_approval"},
+            {"tool_class": "network", "logical_path_prefix": null, "decision": "denied"}
+        ],
+        "network": {
+            "egress_profile_id": "opencode-v1-m1-isolated",
+            "egress_policy_digest": "sha256:02f1905d3d225b4a0e9548bc21ffcd71cc560d3d02746f5a0fe810a3a51f5871"
+        },
+        "grant_policy": {"max_ttl_seconds": 3600},
+        "resources": {"max_wall_clock_seconds": 3600, "max_tool_calls": 100}
+    })
+}
+
+pub fn test_approval_policy_digest() -> String {
+    let bytes = serde_json::to_vec(&test_approval_policy()).unwrap();
+    let policy = evoremote_controller::approval::parse_bounded_policy(&bytes)
+        .expect("test approval policy valid");
+    evoremote_controller::approval::policy_digest(&policy).expect("test policy digest")
+}
+
+pub fn issue_grant_req(
+    addr: SocketAddr,
+    task_id: &str,
+    migration_id: &str,
+    prefix: &str,
+) -> (String, u64) {
+    let response = post_control(
+        addr,
+        DEVICE_TOKEN,
+        &format!("/v1/migrations/{migration_id}/grant"),
+        control_envelope(
+            json!({
+                "scope": [{"tool_class": "terminal", "logical_path_prefix": null}],
+                "ttl_seconds": 3600
+            }),
+            Some(&format!("grant-{prefix}")),
+            Some(task_id),
+            Some(migration_id),
+            None,
+        ),
+    );
+    response.assert_ok();
+    let grant_id = response.json["grant"]["grant_id"]
+        .as_str()
+        .expect("grant id")
+        .to_owned();
+    let grant_version = response.json["grant"]["grant_version"]
+        .as_u64()
+        .expect("grant version");
+    (grant_id, grant_version)
+}
+
 pub struct TestEnv {
     pub dir: PathBuf,
     pub clock: Arc<AtomicU64>,
+    pub keep_dir: bool,
 }
 
 impl TestEnv {
@@ -65,6 +123,7 @@ impl TestEnv {
         Self {
             dir,
             clock: Arc::new(AtomicU64::new(1_700_000_000_000)),
+            keep_dir: false,
         }
     }
 
@@ -105,7 +164,9 @@ impl TestEnv {
 
 impl Drop for TestEnv {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if !self.keep_dir {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -442,6 +503,7 @@ pub fn freeze_report(addr: SocketAddr, runner_token: &str, runner_id: &str) -> V
     response.json
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Flow {
     pub prefix: String,
     pub task_id: String,
@@ -556,9 +618,10 @@ pub fn sample_handoff(
         },
         "policy": {
             "authority": AUTHORITY_POLICY,
-            "digest": digest(&format!("policy-{prefix}-{variant}")),
+            "digest": test_approval_policy_digest(),
             "policy_version": POLICY_VERSION,
-            "requested_host_invoke": []
+            "requested_host_invoke": [],
+            "approval_policy": test_approval_policy()
         },
         "events": {
             "authority": AUTHORITY_EVENTS,
@@ -667,6 +730,8 @@ pub fn create_flow(
     let target_runner_id = format!("{prefix}-target");
     let target_token = register_runner(addr, &target_runner_id);
     if release_commit {
+        let (grant_id, grant_version) =
+            issue_grant_req(addr, &format!("{prefix}-task"), &migration_id, prefix);
         post_control(
             addr,
             DEVICE_TOKEN,
@@ -687,7 +752,11 @@ pub fn create_flow(
             DEVICE_TOKEN,
             &format!("/v1/migrations/{migration_id}/commit"),
             control_envelope(
-                json!({"ready_credential": ready_credential}),
+                json!({
+                    "ready_credential": ready_credential,
+                    "grant_id": grant_id,
+                    "grant_version": grant_version
+                }),
                 Some(&format!("commit-{prefix}")),
                 None,
                 None,
@@ -1041,9 +1110,10 @@ pub fn reverse_package_from_bundle(prefix: &str, bundle: &Value) -> Vec<u8> {
         },
         "policy": {
             "authority": AUTHORITY_POLICY,
-            "digest": digest(&format!("reverse-policy-{prefix}")),
+            "digest": test_approval_policy_digest(),
             "policy_version": POLICY_VERSION,
-            "requested_host_invoke": []
+            "requested_host_invoke": [],
+            "approval_policy": test_approval_policy()
         },
         "events": {
             "authority": AUTHORITY_EVENTS,

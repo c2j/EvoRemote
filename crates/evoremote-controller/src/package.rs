@@ -92,6 +92,7 @@ pub struct PackageRejection {
     pub kind: RejectionKind,
     pub category: Option<String>,
     pub message: String,
+    pub detail: Option<String>,
 }
 
 impl PackageRejection {
@@ -100,6 +101,7 @@ impl PackageRejection {
             kind,
             category: category.map(str::to_owned),
             message: message.into(),
+            detail: None,
         }
     }
 }
@@ -145,11 +147,11 @@ fn value_u64(value: &Value, pointer: &str) -> Option<u64> {
 }
 
 pub fn validate_package_bytes(bytes: &[u8]) -> Result<PackageValidation, PackageRejection> {
-    let raw: Value = serde_json::from_slice(bytes).map_err(|error| {
+    let raw: Value = crate::approval::parse_strict_value(bytes).map_err(|error| {
         PackageRejection::new(
             RejectionKind::MalformedPackage,
             None,
-            format!("package is not JSON: {error}"),
+            format!("package is not JSON: {}", error.message),
         )
     })?;
     let object = raw.as_object().ok_or_else(|| {
