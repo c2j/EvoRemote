@@ -53,6 +53,7 @@ Rust crate 版本另行管理。共同使用 Rust 类型并不能替代 wire 兼
 | 方法与路径 | 用途 |
 |---|---|
 | `GET /v1/capabilities` | 协议、包格式、Agent/profile/镜像能力 |
+| `GET /v1/observability` | 只读租户观测/配额/告警快照（M3-A 已实现，见 docs/20） |
 | `POST /v1/migrations` | 创建迁移事务、源端登记与目标准备 |
 | `GET /v1/migrations/{id}` | 查询权威阶段、owner、版本、凭据和阻塞原因 |
 | `POST /v1/migrations/{id}/uploads` | 创建绑定 manifest 的上传会话 |
@@ -79,6 +80,8 @@ Rust crate 版本另行管理。共同使用 Rust 类型并不能替代 wire 兼
 源端释放可由桌面转发本地 Runner 的凭据，但 Controller 必须验证其来源、任务/epoch、manifest 绑定和有效性。不得接受未认证客户端随意声明 `source_stopped=true`。
 
 M1 实跑在 Controller 实现中新增的内部 Runner 路由（仅供已认证 Runner，不对外暴露）：`POST /internal/runners/{id}/approvals`、`POST /internal/runners/{id}/leases/{lease}/begin`、`POST /internal/runners/{id}/leases/{lease}/settle`。完整外部/内部路由表与 `/v1/capabilities` 输出以 `crates/evoremote-controller/src/daemon.rs` 的 `EXTERNAL_ROUTES` / `INTERNAL_RUNNER_ROUTES` 为准；审批/租约语义与验收见 [docs/17](17-m1-approval-semantics.md) 与 [docs/19](19-m1-run-report.md)。
+
+M3-A 生产化扩展在现有 Controller 上新增只读 `GET /v1/observability` 路由（与 `GET /v1/audit` 一样按已认证设备令牌的租户作用域返回，不暴露跨租户聚合），并在 `POST /v1/migrations` 与 `POST /v1/tasks/{id}/reverse-migrations` 准入路径上返回 429 `quota_exceeded`（拒绝落审计）。观测字段、配额策略、部署清单 schema 与验收见 [docs/20](20-m3-production-expansion.md)。
 
 文件接口接受逻辑 artifact ID，不开放任意宿主绝对路径读取。服务器仍需在实际访问时校验任务授权、对象身份/版本及路径边界。
 
