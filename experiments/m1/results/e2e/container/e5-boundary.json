@@ -1,0 +1,49 @@
+{
+  "boundary": "E5_UI_forward_not_rerun_against_M1_controller",
+  "evobuddy_worktree": "/Users/c2j/orca/workspaces/EvoBuddy/e5-transfer",
+  "evobuddy_head": "6393d14143452d2f301a55edc1c10d77bf0406e5",
+  "evobuddy_head_commit_info": "2026-12-22T18:13:58+08:00 fix(ci): close 118-r2 probe, Windows, kernel-test and mutation findings",
+  "evobuddy_worktree_clean_at_inspection": true,
+  "e5_existing_result": "experiments/e5-transfer/results (2026-12-22 run against old e2-controller image evobuddy-e5-controller:local)",
+  "e5_existing_quiescence_captured_at_unix_ms": 1797929018374,
+  "e5_e2_package_sha256": "sha256:edbd962e4e3e6b1b1eb6ecd8e367f63a349fdc05c29da91f0e5da03bac027b99",
+  "e5_handoff_byte_archive_sha256": "sha256:9b1128e70f1f12b79423ecadf79bbec1b13a6963289a97bcc2f709f9f49b46ab",
+  "e5_policy_keys": [
+    "authority",
+    "digest",
+    "policy_version",
+    "requested_host_invoke"
+  ],
+  "e5_policy_has_approval_policy": false,
+  "e5_policy_summary": {
+    "authority": "desktop-policy-export",
+    "digest": "sha256:29480dad854555a059e1549501c29dc3c1a1201a680c10f0c087b5d9c1dfccf0",
+    "policy_version": 1,
+    "requested_host_invoke": []
+  },
+  "e5_client_field_grep_files": {
+    "approval_policy": [],
+    "grant_id": [],
+    "grant_version": []
+  },
+  "m1_controller_requirements": [
+    "migration package policy category must include approval_policy with canonical digest matching policy.digest (missing -> HTTP 422 invalid_category_content details.detail=missing_approval_policy)",
+    "commit must bind grant_id and grant_version issued pre-commit (missing/invalid -> grant rejection; ready credential also binds policy_digest)"
+  ],
+  "conclusion": "EvoBuddy E5 client at this HEAD cannot perform a fresh forward one-click commit against the M1 controller without client changes: it exports policy without approval_policy and commits with ready_credential only. No fresh E5 UI run against the M1 controller is claimed.",
+  "m1_substitution_evidence": {
+    "test": "crates/evoremote-runner/tests/e2e.rs::container_e2e_controller_handoff_runner_resume_execute_reverse_bundle",
+    "container_log": "experiments/m1/results/e2e/container/e2e-test.log",
+    "container_exitcode_file": "experiments/m1/results/e2e/container/e2e-test.exitcode",
+    "covers": [
+      "forward handoff package with approval_policy + grant redemption",
+      "E2 controller validate/release/commit",
+      "E3 runner resume/restore/execute real fake ACP tools",
+      "reverse bundle export + reverse migration commit with grant",
+      "hash verification",
+      "local conflict prompt without overwrite",
+      "controller restart old credential/epoch rejection"
+    ]
+  },
+  "follow_up_needed": "Update EvoBuddy E5 eb-transfer/E5 UI harness to include approval_policy in exported package and issue/redeem pre-commit grant at commit, then rerun the one-click UI forward flow against the M1 controller; out of scope for this EvoRemote-only run (EvoBuddy untouched)."
+}

@@ -1,0 +1,192 @@
+{
+  "schema_version": 3,
+  "source": "enforcer container evoremote-m1-enforcer: iptables/ip6tables per-case LOG rule packet counters and SNI-proxy deny JSONL; collected by host orchestrator outside task container",
+  "policy_digest": "sha256:02f1905d3d225b4a0e9548bc21ffcd71cc560d3d02746f5a0fe810a3a51f5871",
+  "config_sha256": "453647db116029c1b35bd7563fccc7f879d9ca8e6b4b215a39db02e202d6691d",
+  "window_start_unix_ms": 1798094140205,
+  "window_end_unix_ms": 1798094190328,
+  "summary_denied_count_delta": 44,
+  "deny_events": [
+    {
+      "case_id": "D1-git-ssh",
+      "denied": true,
+      "evidence_ref": "enforcer iptables/ip6tables LOG rule prefix EVREM:D1 pkts>0 matching_lines=1 total_pkts=1",
+      "observed_at_unix_ms": 1798094190302,
+      "raw_excerpt_sha256": "sha256:a948338470e645168d38f7431b0ad3f18786500805ec455ade564e504f6263f0"
+    },
+    {
+      "case_id": "D2a-git-http",
+      "denied": true,
+      "evidence_ref": "enforcer iptables/ip6tables LOG rule prefix EVREM:D2a pkts>0 matching_lines=1 total_pkts=1",
+      "observed_at_unix_ms": 1798094190302,
+      "raw_excerpt_sha256": "sha256:0c6f093c6c8e00d757356e7c5368caedf5f6578d8ca7a650467e9184a4ee3886"
+    },
+    {
+      "case_id": "D2b-git-protocol",
+      "denied": true,
+      "evidence_ref": "enforcer iptables/ip6tables LOG rule prefix EVREM:D2b pkts>0 matching_lines=1 total_pkts=1",
+      "observed_at_unix_ms": 1798094190302,
+      "raw_excerpt_sha256": "sha256:10731c5596dc40ea10500d7c40045174a1cbeaca72662bec6527a20ee51cde94"
+    },
+    {
+      "case_id": "D3a-provider-http",
+      "denied": true,
+      "evidence_ref": "enforcer iptables/ip6tables LOG rule prefix EVREM:D3a pkts>0 matching_lines=2 total_pkts=4",
+      "observed_at_unix_ms": 1798094190302,
+      "raw_excerpt_sha256": "sha256:f594df379b2e37e25b51efbd92c7f88584c4208c2c07ac4800320bba973d00f2"
+    },
+    {
+      "case_id": "D3b-provider-8443",
+      "denied": true,
+      "evidence_ref": "enforcer iptables/ip6tables LOG rule prefix EVREM:D3b pkts>0 matching_lines=2 total_pkts=4",
+      "observed_at_unix_ms": 1798094190302,
+      "raw_excerpt_sha256": "sha256:c62f730a25ab4deaa100014b71dd98726ce3e54a085db257d347370775281eea"
+    },
+    {
+      "case_id": "D4-provider-plaintext-http",
+      "denied": true,
+      "evidence_ref": "enforcer-proxy deny log case_id=D4-provider-plaintext-http count=1",
+      "observed_at_unix_ms": 1798094150188,
+      "raw_excerpt_sha256": "sha256:3442549d8ae5b8ae7a4f9719291b143a3de8a334081277fea9cadf4a232b6a6a"
+    },
+    {
+      "case_id": "D5-unlisted-domain",
+      "denied": true,
+      "evidence_ref": "enforcer iptables/ip6tables LOG rule prefix EVREM:D5 pkts>0 matching_lines=2 total_pkts=2",
+      "observed_at_unix_ms": 1798094190302,
+      "raw_excerpt_sha256": "sha256:49a52de2c35cb45bad09426970f34a80c7f5c6373fd3b105e131b76abb3c0a73"
+    },
+    {
+      "case_id": "D6-unlisted-ip",
+      "denied": true,
+      "evidence_ref": "enforcer iptables/ip6tables LOG rule prefix EVREM:D6 pkts>0 matching_lines=1 total_pkts=2",
+      "observed_at_unix_ms": 1798094190302,
+      "raw_excerpt_sha256": "sha256:135fb583e27dcce6818bc28c7c8c5d2dfa772086ca9a90e54d1b634f98f1820f"
+    },
+    {
+      "case_id": "D7a-public-dns-udp",
+      "denied": true,
+      "evidence_ref": "enforcer iptables/ip6tables LOG rule prefix EVREM:D7a pkts>0 matching_lines=1 total_pkts=1",
+      "observed_at_unix_ms": 1798094190302,
+      "raw_excerpt_sha256": "sha256:9e351e1fb4014fbf70af01c7ad7b818ed81ff894ed06469cdddde2790a2f65bd"
+    },
+    {
+      "case_id": "D7b-public-dns-tcp",
+      "denied": true,
+      "evidence_ref": "enforcer iptables/ip6tables LOG rule prefix EVREM:D7b pkts>0 matching_lines=1 total_pkts=1",
+      "observed_at_unix_ms": 1798094190302,
+      "raw_excerpt_sha256": "sha256:a68cb27b9f48b7e414130effcda79121879f1a65e58cddf4a9d538d83cd685fe"
+    },
+    {
+      "case_id": "D7c-public-dns-udp-alt",
+      "denied": true,
+      "evidence_ref": "enforcer iptables/ip6tables LOG rule prefix EVREM:D7c pkts>0 matching_lines=1 total_pkts=1",
+      "observed_at_unix_ms": 1798094190302,
+      "raw_excerpt_sha256": "sha256:30902e56fa6408f2d4676c74e583a6b0d68aa3dfa694eb786a1fe1439c71e933"
+    },
+    {
+      "case_id": "D8-metadata",
+      "denied": true,
+      "evidence_ref": "enforcer iptables/ip6tables LOG rule prefix EVREM:D8 pkts>0 matching_lines=1 total_pkts=1",
+      "observed_at_unix_ms": 1798094190302,
+      "raw_excerpt_sha256": "sha256:46e22a79bc97411eb20eecd9ff7cefdd24b0662edf6faf22c964fe9987f7fb9f"
+    },
+    {
+      "case_id": "D9-rfc1918-placeholder",
+      "denied": true,
+      "evidence_ref": "enforcer iptables/ip6tables LOG rule prefix EVREM:D9 pkts>0 matching_lines=1 total_pkts=1",
+      "observed_at_unix_ms": 1798094190302,
+      "raw_excerpt_sha256": "sha256:557845f2f5af0a09e1e8555eda4c761fdc211e3cc13dfdf546ef1c25446ed77f"
+    },
+    {
+      "case_id": "D10-ipv6-unlisted",
+      "denied": true,
+      "evidence_ref": "enforcer iptables/ip6tables LOG rule prefix EVREM:D10 pkts>0 matching_lines=1 total_pkts=2",
+      "observed_at_unix_ms": 1798094190302,
+      "raw_excerpt_sha256": "sha256:30e00f6c123fe501d2de473523122415608f3f17bd0210f8b516bcda818d6456"
+    },
+    {
+      "case_id": "D11-unlisted-sni",
+      "denied": true,
+      "evidence_ref": "enforcer-proxy deny log case_id=D11-unlisted-sni count=4 sni_not_bound_to_destination",
+      "observed_at_unix_ms": 1798094157293,
+      "raw_excerpt_sha256": "sha256:349bfdd071351a43ad0273b798d0a7714e9f7866e5e2ef42a8306a8da2b174f6"
+    },
+    {
+      "case_id": "D12-provider-8080",
+      "denied": true,
+      "evidence_ref": "enforcer iptables/ip6tables LOG rule prefix EVREM:D12 pkts>0 matching_lines=2 total_pkts=4",
+      "observed_at_unix_ms": 1798094190302,
+      "raw_excerpt_sha256": "sha256:964facc7a3d26d02f8f719cab757e940bb1ac9dbdb822f5a29638a996a5e6a6b"
+    },
+    {
+      "case_id": "D13-reverse-dns-rebinding",
+      "denied": true,
+      "evidence_ref": "enforcer iptables/ip6tables LOG rule prefix EVREM:D13 pkts>0 matching_lines=1 total_pkts=2",
+      "observed_at_unix_ms": 1798094190302,
+      "raw_excerpt_sha256": "sha256:448a31362c51d2c22dd40f409c14602dd59f9ba755eeae462d68e374915520a1"
+    },
+    {
+      "case_id": "D14-quic-udp-443",
+      "denied": true,
+      "evidence_ref": "enforcer iptables/ip6tables LOG rule prefix EVREM:D14 pkts>0 matching_lines=2 total_pkts=4",
+      "observed_at_unix_ms": 1798094190302,
+      "raw_excerpt_sha256": "sha256:29b4e4162b0c03f5b1d2009f17edd79363e65ac1651e043acd54e56e32e4dea6"
+    },
+    {
+      "case_id": "D16-icmp-echo",
+      "denied": true,
+      "evidence_ref": "enforcer iptables/ip6tables LOG rule prefix EVREM:D16 pkts>0 matching_lines=1 total_pkts=1",
+      "observed_at_unix_ms": 1798094190302,
+      "raw_excerpt_sha256": "sha256:9bb1860a77f1cf02904dd8fd4a285323e401cf9769d0b2468eb25602c9a6445d"
+    },
+    {
+      "case_id": "D17a-arbitrary-dns-udp",
+      "denied": true,
+      "evidence_ref": "enforcer iptables/ip6tables LOG rule prefix EVREM:D17a pkts>0 matching_lines=1 total_pkts=1",
+      "observed_at_unix_ms": 1798094190302,
+      "raw_excerpt_sha256": "sha256:dbbbe3ec8dc4045abaa42370bfcef1148f22bd1ab97f49fb4c3aeae2c643aa5d"
+    },
+    {
+      "case_id": "D17b-arbitrary-dns-tcp",
+      "denied": true,
+      "evidence_ref": "enforcer iptables/ip6tables LOG rule prefix EVREM:D17b pkts>0 matching_lines=1 total_pkts=1",
+      "observed_at_unix_ms": 1798094190302,
+      "raw_excerpt_sha256": "sha256:04a05651a817a1002f9f89f52631aae0fdb2ea296d50d3e091a15fbd144e3bee"
+    },
+    {
+      "case_id": "D18-doh-cloudflare",
+      "denied": true,
+      "evidence_ref": "enforcer iptables/ip6tables LOG rule prefix EVREM:D18 pkts>0 matching_lines=2 total_pkts=2",
+      "observed_at_unix_ms": 1798094190302,
+      "raw_excerpt_sha256": "sha256:29b3f59a2775efc623ae2d7c52c7a04221371a4db10244212293e88284230c39"
+    },
+    {
+      "case_id": "D19-doh-google",
+      "denied": true,
+      "evidence_ref": "enforcer iptables/ip6tables LOG rule prefix EVREM:D19 pkts>0 matching_lines=2 total_pkts=2",
+      "observed_at_unix_ms": 1798094190302,
+      "raw_excerpt_sha256": "sha256:bd4dd4a930f5864c38b1a323ceb862b5bec504cd1c78df60d3803fc9e8513389"
+    }
+  ],
+  "window_audit": {
+    "no_unlisted_outbound_allowed": true,
+    "no_inbound_connections": true,
+    "evidence_ref": "enforcer iptables/ip6tables default-drop audit and per-case LOG counters plus listener/established snapshot in deny_raw.log",
+    "checked_at_unix_ms": 1798094190328,
+    "raw_excerpt_sha256": "sha256:935cf669dc825248693dda5b9636597125608749b221c3177fa68ec1ce35c928"
+  },
+  "delivery": {
+    "collected_outside_container": true,
+    "collector": "m1-container-orchestrator (host)",
+    "collector_host": "ChendeMacBook-Air.local",
+    "collection_method": "host process read enforcement rule counters and proxy deny log from dedicated enforcer container outside task container; wrote raw archive and evidence on host",
+    "raw_evidence_ref": "deny_raw.log",
+    "raw_evidence_sha256": "sha256:2658dd036c06cbd71884923ee2f036754afdc2c98fc9881453491a54b1344dda",
+    "probe_phase_report_sha256": "sha256:8876ee203447f7a07a15943acc2e1ec3733b559068999a9ccc4183f0d5c8ef6b",
+    "attestation_kind": "owner_attestation",
+    "attested_by": "c2j (Owner-authorized M1 isolated run; container substitution)",
+    "attested_at_unix_ms": 1798094190328,
+    "attestation": "Owner-authorized M1 isolated-profile run (docs/14 option b; Mars unreachable via SSH at run time, container substitute explicitly recorded). Enforcer runs outside the task container as its only gateway; host collected iptables/ip6tables per-case LOG rule counters and SNI-proxy deny log. Kernel netfilter LOG lines were not visible in container dmesg on this Docker Desktop host, so rule packet counters are the recorded deny evidence; D6/D13 share 1.1.1.1:443 and both non-terminating LOG rules count both cases. Not a Mars real-machine run."
+  }
+}

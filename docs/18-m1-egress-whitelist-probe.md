@@ -1,7 +1,7 @@
 # EvoRemote M1 出口白名单实测方案（首 profile：`opencode-v1-m1-isolated`，rev 7 文档补正 + 20-r7 修订；脚本/config 保持 rev 6）
 
 - 日期：2026-12-24（**rev 7：20-r7（Owner 亲审）RequestChanges 文档补正；含 20-r1/20-r2/20-r3/20-r3-recheck/20-r4/20-r5/20-r6 修订**）
-- 状态：**纯方案 + 可执行脚本草案，供 Owner 审阅**；不接入产品、不修改 Runner/Controller/profile、不实施网络强制。Owner 过目后于 M1 实跑前接入部署。rev 7 仅文档补正，不改 `probe_egress.py` / `whitelist.m1-isolated.json`。
+- 状态：**rev 7 方案 + 可执行脚本草案**；设计轮未接入产品、不修改 Runner/Controller/profile、不实施网络强制。当前 M1 实跑已在隔离容器内按本方案执行并归档：阶段 1 `overall=pending_evidence`、阶段 2 `overall=pass`（exit 0，28 用例 = 4 allow/DNS + 24 deny），证据目录 `experiments/m1/results/egress/container/`，详见 [docs/19](19-m1-run-report.md) §2；**不是 Mars 真机实测**。rev 7 仅文档补正，不改 `probe_egress.py` / `whitelist.m1-isolated.json`。
 - 基线：`origin/main` `1eef50d`（docs/14 rev 3.2 `fb392f5`）；rev 7 基于 rev 6 文档补正；PR#20 保持 OPEN 待 Owner 追认（不合并）。**本分支/PR 的推送状态与远端引用不在文档写死，动态查询**：`git ls-remote origin refs/heads/c2j/m1-gates`、`gh pr view 20 --json headRefOid,state`。
 - 锚点：`docs/14-production-plan.md` §4 M1 安全门禁（**固定选项 b：隔离实验声明**）与 rev 3「出口白名单在首次实跑前实测」要求；docs/14 §2 缺口 5（环境契约/profile）；docs/10（Mars 网络与 provider 实测：`open.bigmodel.cn` / `zai-coding` / `glm-5.3-flash`）；docs/12（Mars 环境与 Secret Service）；docs/15/16（E2/E3 边界）；docs/17 rev 7（审批语义；待 Owner 追认清单见其 §10，本文证据/豁免口径对应 P3-3）。
 - 20-r1 复核全文：`https://github.com/c2j/EvoRemote/pull/20#issuecomment-7940575111`。rev 2 覆盖其中 Blocking #2/#3、Major #4/#5、Minor #7/#8 以及 docs/17 对应的其余项（逐项对照见 docs/17 §11）。

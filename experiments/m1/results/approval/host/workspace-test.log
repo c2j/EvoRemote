@@ -1,0 +1,290 @@
+   Compiling evoremote-controller v0.1.0 (/Users/c2j/orca/workspaces/EvoRemote/m1-run/crates/evoremote-controller)
+   Compiling evoremote-runner v0.1.0 (/Users/c2j/orca/workspaces/EvoRemote/m1-run/crates/evoremote-runner)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.16s
+     Running unittests src/lib.rs (target/debug/build/evoremote-controller/740c20799a5d38af/out/evoremote_controller-740c20799a5d38af)
+
+running 75 tests
+test approval::tests::option_selection_requires_exactly_one_known_allow_once_and_unique_ids ... ok
+test approval::tests::idempotency_domain_scopes_fingerprint_retention_and_no_overwrite ... ok
+test approval::tests::state_transition_tables_reject_illegal_edges_without_mutation ... ok
+test handback::tests::handback_rejects_inconsistent_authoritative_views ... ok
+test approval::tests::runtime_decision_matrix_distinguishes_disabled_undeclared_denied_revoked_fingerprint_pending ... ok
+test approval::tests::lease_begin_revoke_settle_exception_and_expiry_enforcement ... ok
+test approval::tests::timeout_escalation_creates_unknown_effect_review_and_settled_is_never_escalated ... ok
+test approval::tests::grant_redemption_priority_transitions_expired_and_rejects_conflicts ... ok
+test registry::tests::mutation_candidates_are_registered_but_not_open ... ok
+test reverse::tests::reverse_restore_refuses_symlink_destination_and_preserves_target ... ok
+test handback::tests::handback_acquires_local_ownership_and_rejects_old_remote_replays ... ok
+test reverse::tests::reverse_restore_rejects_tampered_and_unsafe_bundles_without_writing ... ok
+test handback::tests::handback_save_propagates_directory_sync_failure ... ok
+test session_portability::tests::duplicate_session_id_is_rejected_not_silently_overwritten ... ok
+test session_portability::tests::derivation_follows_message_order_and_absolute_target_paths ... ok
+test reverse::tests::baseline_save_propagates_directory_sync_failure ... ok
+test session_portability::tests::manifest_parse_enforces_denylist_prefix_on_entries ... ok
+test session_portability::tests::manifest_parse_enforces_size_entry_and_artifact_caps ... ok
+test session_portability::tests::manifest_parse_rejects_unknown_fields_bad_paths_and_bad_hashes ... ok
+test session_portability::tests::migration_derivation_strings_use_one_bucket_and_never_rewrite ... ok
+test reverse::tests::reverse_restore_conflict_keeps_local_changes_and_emits_prompt ... ok
+test session_portability::tests::migration_never_rewrites_urls_even_when_they_contain_the_source_root ... ok
+test session_portability::tests::migration_rejects_empty_relative_and_root_mappings ... ok
+test reverse::tests::baseline_save_failure_before_rename_preserves_previous_and_cleans_temp ... ok
+test session_portability::tests::migration_rewrites_with_path_segment_boundaries_only ... ok
+test session_portability::tests::migration_handles_tmp_alias_and_edit_payloads_stay_untouched ... ok
+test session_portability::tests::migration_marks_unmapped_and_no_artifact_references_explicitly ... ok
+test session_portability::tests::package_subpath_is_validated_from_parsed_package ... ok
+test session_portability::tests::package_caps_and_shape_are_enforced ... ok
+test session_portability::tests::manifest_records_paths_hashes_and_explicit_skips ... ok
+test session_portability::tests::migration_rewrites_mapped_roots_and_records_everything ... ok
+test reverse::tests::reverse_bundle_restore_verifies_hashes_and_writes_clean_workspace ... ok
+test reverse::tests::reverse_restore_three_way_applies_safe_changes_and_flags_both_modified ... ok
+test session_portability::tests::manifest_refuses_denylisted_and_oversized_entries_loudly ... ok
+test session_portability::tests::rebuild_enforces_policy_caps_and_denylist_on_direct_manifests ... ok
+test session_portability::tests::sha256_vectors_are_pinned ... ok
+test session_portability::tests::subpath_in_bounds_is_normalized_and_traversals_are_counted ... ok
+test session_portability::tests::subpath_multi_level_traversal_is_rejected ... ok
+test session_portability::tests::tokenizer_does_not_misread_hidden_or_dot_segments ... ok
+test session_portability::tests::tokenizer_handles_backtracking_extension_cases ... ok
+test session_portability::tests::tokenizer_matches_analyzer_classification ... ok
+test session_portability::tests::urls_are_recorded_but_not_path_references ... ok
+test session_portability::tests::rebuild_never_writes_outside_the_workspace ... ok
+test session_portability::tests::rebuild_refuses_content_that_does_not_match_the_manifest ... ok
+test reverse::tests::reverse_restore_rejects_baseline_scope_mismatch ... ok
+test session_portability::tests::rebuild_refuses_destination_file_symlink_to_existing_victim ... ok
+test session_portability::tests::rebuild_caps_apply ... ok
+test session_portability::tests::rebuild_containment_rejects_symlink_redirects_without_writing ... ok
+test session_portability::tests::rebuild_refuses_parent_dir_symlink_and_preserves_existing_external_file ... ok
+test session_portability::tests::rebuild_writes_hash_verified_files_and_marks_the_rest_missing ... ok
+test approval::tests::concurrent_begin_revoke_expire_settle_invariants_16_threads_1200_rounds ... ok
+test tests::flock_record_without_a_holder_is_replaced_without_a_pid_probe ... ok
+test tests::a_lost_lock_stays_lost_even_when_the_original_inode_returns ... ok
+test tests::an_external_lock_replacement_is_detected_like_a_deletion ... ok
+test tests::concurrent_second_instance_gets_conflict_and_confirmed_writes_survive ... ok
+test tests::lock_is_released_when_the_holder_is_killed ... ok
+test tests::owner_lock_holder_helper ... ignored, spawned by lock_is_released_when_the_holder_is_killed
+test tests::audit_log_is_capped_and_sequence_stays_monotonic ... ok
+test tests::failed_persist_leaves_memory_and_disk_unchanged ... ok
+test tests::external_lock_deletion_stops_the_stale_holder_and_keeps_the_new_owners_writes ... ok
+test tests::idempotent_replay_precedes_gate_and_fingerprint_is_internal ... ok
+test tests::stale_lock_is_taken_over_but_live_or_unreadable_locks_are_not ... ok
+test tests::commit_abort_and_generic_transition_share_one_table ... ok
+test tests::escalations_resolve_without_handing_back_a_released_source ... ok
+test tests::migration_ids_are_tenant_scoped_without_existence_oracle ... ok
+test tests::one_active_migration_per_execution_and_records_expire ... ok
+test tests::portability_gate_uses_controller_profiles_and_load_session_alone_is_insufficient ... ok
+test tests::rejected_transitions_are_audited_durably_and_per_tenant ... ok
+test tests::rejected_creates_are_audited ... ok
+test tests::stale_state_version_is_rejected_without_side_effects ... ok
+test tests::probe13_concurrent_acquire_never_yields_two_live_owners ... ok
+test tests::temp_writes_stay_in_private_scratch_and_files_are_owner_only ... ok
+test tests::state_survives_reopen_and_rejects_tampered_files ... ok
+test tests::validator_rejects_inconsistent_review_origin_and_audit_order ... ok
+test session_portability::tests::write_contained_rejects_concurrent_symlink_swap_stress ... ok
+
+test result: ok. 74 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 2.61s
+
+     Running tests/e2_controller.rs (target/debug/build/evoremote-controller/fa292d66daa2883f/out/e2_controller-fa292d66daa2883f)
+
+running 31 tests
+test authority_owner_lock_prevents_two_controllers ... ok
+test acceptance_3_unhanded_local_task_obeys_cancel_on_control_session_exit ... ok
+test acceptance_1_commit_pre_target_has_no_side_effects ... ok
+test auth_tenant_isolation_and_route_schema ... ok
+test approvals_reject_stale_expired_and_unknown_answers_and_are_audited ... ok
+test daemon_accepts_delayed_requests_without_inheriting_nonblocking ... ok
+test acceptance_2_desktop_exit_after_handoff_does_not_cancel_remote ... ok
+test acceptance_5_controller_restart_rejects_old_credentials_and_prevents_second_writer ... ok
+test failure_semantic_commit_reply_lost_resolves_by_authoritative_get_and_keeps_fence ... ok
+test failure_semantic_persistence_failure_rolls_back_and_blocks_explicitly ... ok
+test failure_semantic_multi_condition_concurrency_unique_result ... ok
+test credential_and_source_release_evidence_validation ... ok
+test failure_semantic_start_confirmation_lost_reconciles_by_attempt_identity ... ok
+test explicit_policy_denial_structured_disabled_distinguished_from_generic_task_disabled ... ok
+test package_v1_category_table_and_barrier_rules ... ok
+test legacy_state_with_recovery_credential_fields_loads_and_drops_them_on_rewrite ... ok
+test four_failure_semantics_produce_unique_deterministic_protocol_results ... ok
+test human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding ... ok
+test policy_tighten_widening_version_ordering_revocation_and_ready_abort ... ok
+test grant_ttl_scope_idempotency_restart_and_commit_redemption_rules ... ok
+test unknown_top_level_package_key_is_rejected_category_with_priority ... ok
+test profile_fail_closed_pending_queue_restart_and_approval_expiry ... ok
+test acceptance_4_controller_failure_freezes_runner_and_verifies_cancel_and_recovery ... ok
+test package_upload_and_validate_pipeline_categories_and_registry ... ok
+test upload_chunks_are_idempotent_bounded_and_conflict_checked ... ok
+test old_epoch_fence_chain_rejects_writes_and_guards_unfreeze ... ok
+test source_released_abort_is_rejected_by_transition_table_and_audited ... ok
+test source_unfreeze_is_denied_without_issued_recovery_credential_and_fence_stays ... ok
+test approval_policy_validation_digest_ttl_bounds_and_network_binding ... ok
+test runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout ... ok
+test failure_semantic_commit_abort_race_single_winner_and_audited_loser ... ok
+
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.76s
+
+     Running unittests src/lib.rs (target/debug/build/evoremote-protocol/3a5c137371004767/out/evoremote_protocol-3a5c137371004767)
+
+running 10 tests
+test tests::review_origin_is_tracked_across_escalations ... ok
+test tests::released_source_is_never_aborted_on_any_path ... ok
+test tests::digest_validation_rejects_tags_case_and_placeholders ... ok
+test tests::transition_table_is_exhaustively_pinned ... ok
+test tests::every_reachable_non_terminal_state_has_an_exit ... ok
+test tests::ids_reject_empty_oversized_and_unsafe_values ... ok
+test tests::wire_request_round_trips_with_state_version_and_idempotency_fields ... ok
+test tests::control_request_rejects_tenant_injection_bad_version_and_empty_ids ... ok
+test tests::event_envelope_round_trips_and_rejects_unknown_fields_and_versions ... ok
+test tests::handoff_body_rejects_evidence_tenant_and_unknown_fields ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/evoremote-runner/0f1200481f846a85/out/evoremote_runner-0f1200481f846a85)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/fake_acp_agent.rs (target/debug/build/evoremote-runner/c33dc30ac31ae90b/out/evoremote_fake_acp_agent-c33dc30ac31ae90b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/process_tree_fixture.rs (target/debug/build/evoremote-runner/944ae17bb0be944a/out/evoremote_process_tree_fixture-944ae17bb0be944a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/lock_probe.rs (target/debug/build/evoremote-runner/d16504fa39b3d3fc/out/evoremote_runner_lock_probe-d16504fa39b3d3fc)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/e2e.rs (target/debug/build/evoremote-runner/7ad6673907405f60/out/e2e-7ad6673907405f60)
+
+running 1 test
+test container_e2e_controller_handoff_runner_resume_execute_reverse_bundle ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.99s
+
+     Running tests/epoch_fence.rs (target/debug/build/evoremote-runner/b03f6ae5730515c9/out/epoch_fence-b03f6ae5730515c9)
+
+running 1 test
+test start_intent_epoch_fence_checks_are_enforced_directly_and_by_runner ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.10s
+
+     Running tests/freeze_reconcile.rs (target/debug/build/evoremote-runner/01fee2861eab7750/out/freeze_reconcile-01fee2861eab7750)
+
+running 2 tests
+test controller_lease_freeze_rejects_dispatch_latches_freeze_and_clears_on_reconcile ... ok
+test local_freeze_lease_blocks_dispatch_and_reconcile_requires_authoritative_epoch ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.77s
+
+     Running tests/lifecycle.rs (target/debug/build/evoremote-runner/fc22e448502fc284/out/lifecycle-fc22e448502fc284)
+
+running 6 tests
+test controller_client_register_issues_credential_and_rejects_bad_pairing ... ok
+test second_live_runner_on_same_state_dir_is_owner_conflict_and_lock_survives ... ok
+test wrong_identity_manifest_or_policy_is_rejected_and_audited ... ok
+test controller_cancel_request_is_acknowledged_and_exit_confirmed_by_runner ... ok
+test completed_attempt_replays_already_completed_without_new_effects_or_events ... ok
+test permission_modes_auto_approve_and_fail_closed_are_audited_and_enforced ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.76s
+
+     Running tests/m1_restart_probe.rs (target/debug/build/evoremote-runner/8b3d7cd5f8efe78f/out/m1_restart_probe-8b3d7cd5f8efe78f)
+
+running 5 tests
+test m1_restart_probe_container_replay ... ok
+test m1_restart_probe_child_runner ... ok
+test m1_restart_probe_container_setup ... ok
+test m1_restart_probe_child_controller ... ok
+test m1_restart_probe_controller_kill9_and_runner_process_restart ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.79s
+
+     Running tests/runtime_and_lock.rs (target/debug/build/evoremote-runner/730f2c75679392f8/out/runtime_and_lock-730f2c75679392f8)
+
+running 6 tests
+test runtime_transition_table_is_exhaustive_and_strict ... ok
+test transient_inherited_lock_from_forked_child_is_waited_out ... ok
+test persist_failure_latches_store_blocked_and_leaves_memory_and_disk_unchanged ... ok
+test transitions_are_persisted_audited_and_illegal_transitions_leave_state_unchanged ... ok
+test flock_is_released_by_kernel_on_owner_death_and_lock_file_is_retained ... ok
+test owner_lock_allows_at_most_one_writer_under_high_concurrency ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.47s
+
+     Running tests/runtime_faults.rs (target/debug/build/evoremote-runner/0cc2cae38eb3dcae/out/runtime_faults-0cc2cae38eb3dcae)
+
+running 5 tests
+test lost_agent_stdout_blocks_and_marks_inflight_terminal_unknown ... ok
+test agent_released_terminal_requires_review_and_is_never_completed ... ok
+test prompt_error_with_inflight_terminal_blocks_and_marks_unknown ... ok
+test agent_killed_terminal_requires_review_and_is_never_completed ... ok
+test acp_timeout_before_30s_terminal_wait_blocks_attempt_and_marks_effect_unknown ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.29s
+
+     Running tests/security_and_bounds.rs (target/debug/build/evoremote-runner/4aa8656157bcc492/out/security_and_bounds-4aa8656157bcc492)
+
+running 7 tests
+test controller_client_and_runner_require_loopback_unless_explicit_opt_in ... ok
+test state_and_event_limits_reject_oversized_or_deep_payloads_without_mutation ... ok
+test reconcile_validates_response_binding_before_clearing_local_freeze ... ok
+test state_total_size_limit_rejects_growth_before_disk_or_memory_mutation ... ok
+test acp_bounds_reject_oversized_line_deep_message_and_oversized_update ... ok
+test auto_approve_uses_explicit_permission_kind_and_rejects_spoof_or_unknown_kinds ... ok
+test acp_bounds_reject_update_and_notification_floods ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.89s
+
+     Running tests/stop_boundary.rs (target/debug/build/evoremote-runner/6be5c8001159da83/out/stop_boundary-6be5c8001159da83)
+
+running 4 tests
+test finish_rejects_symlink_in_workspace_and_succeeds_after_removal ... ok
+test finish_with_inflight_terminal_marks_unknown_blocks_and_never_completes ... ok
+test cancel_with_inflight_terminal_marks_unknown_and_reports_exit_unconfirmed ... ok
+test finish_rejects_external_workspace_writer_and_succeeds_after_writer_stops ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.81s
+
+     Running tests/terminal_tree.rs (target/debug/build/evoremote-runner/524f610ced877d07/out/terminal_tree-524f610ced877d07)
+
+running 3 tests
+test orphaned_process_tree_is_discovered_from_process_table_and_killed ... ok
+test terminal_wait_exit_output_limit_timeout_and_kill_are_enforced ... ok
+test terminal_kill_stops_group_and_escaped_descendants_with_evidence ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.17s
+
+     Running tests/unknown_effect.rs (target/debug/build/evoremote-runner/c06da56861b29573/out/unknown_effect-c06da56861b29573)
+
+running 3 tests
+test fs_unknown_effect_after_restart_requires_review_and_is_never_replayed ... ok
+test network_unknown_effect_after_restart_requires_review_and_is_never_replayed ... ok
+test terminal_unknown_effect_recovery_kills_orphaned_tree_and_records_stop_evidence ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
+
+   Doc-tests evoremote_controller
+
+running 2 tests
+test crates/evoremote-controller/src/lib.rs - Controller (line 365) - compile fail ... ok
+test crates/evoremote-controller/src/lib.rs - Controller (line 370) - compile fail ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+   Doc-tests evoremote_protocol
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests evoremote_runner
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

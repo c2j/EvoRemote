@@ -1,0 +1,1915 @@
+{
+  "schema_version": 1,
+  "incarnation": "inc-authority_c305ec91a99300ea9a2b382966b6cb0a-1",
+  "next_audit_sequence": 47,
+  "next_event_sequence": 24,
+  "migrations": [
+    {
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "migration_id": "rcp-mig",
+      "direction": "forward",
+      "phase": "resumed",
+      "review_origin": null,
+      "state_version": 8,
+      "source_owner": {
+        "kind": "local_runner",
+        "runner_id": "rcp-source",
+        "attempt_id": "rcp-src-attempt",
+        "execution_epoch": 1
+      },
+      "owner": {
+        "kind": "remote_runner",
+        "runner_id": "rcp-target",
+        "attempt_id": "rcp-tgt-attempt",
+        "execution_epoch": 2
+      },
+      "target_kind": "remote_runner",
+      "target_runner_id": "rcp-target",
+      "target_attempt_id": "rcp-tgt-attempt",
+      "platform_instance_id": "rcp-platform",
+      "image_digest": "sha256:be5acb2bd0eed1b3a090ccebc451e367a6d24c2dbc6972f45ca9860a6a182df5",
+      "policy_version": 7,
+      "manifest_digest": "sha256:91a23fd365168310e5c5b9b395f24c34bb795a107f03aaca8c9ee8b9e6e15d38",
+      "package_verified": true,
+      "upload_id": "upl_e1767f4f691659daa745ee4eb0c6ca92",
+      "ready_credential": {
+        "credential_version": 1,
+        "credential_id": "cred_35f6c7c6c6117935635bc0028b80926c",
+        "migration_id": "rcp-mig",
+        "task_id": "rcp-task",
+        "target_runner_id": "rcp-target",
+        "target_attempt_id": "rcp-tgt-attempt",
+        "platform_instance_id": "rcp-platform",
+        "manifest_digest": "sha256:91a23fd365168310e5c5b9b395f24c34bb795a107f03aaca8c9ee8b9e6e15d38",
+        "image_digest": "sha256:be5acb2bd0eed1b3a090ccebc451e367a6d24c2dbc6972f45ca9860a6a182df5",
+        "policy_version": 7,
+        "issued_epoch": 1,
+        "issued_at_unix_ms": 1700000000000,
+        "expires_at_unix_ms": 1700000300000,
+        "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78"
+      },
+      "source_release": {
+        "source_runner_id": "rcp-source",
+        "source_epoch": 1,
+        "manifest_digest": "sha256:91a23fd365168310e5c5b9b395f24c34bb795a107f03aaca8c9ee8b9e6e15d38",
+        "stop_proof_digest": "sha256:7da10afbee111ce065e653557580964b3be4244640203b6c16da3de2b833bf51",
+        "released_at_unix_ms": 1700000000000
+      },
+      "commit": {
+        "old_owner": {
+          "kind": "local_runner",
+          "runner_id": "rcp-source",
+          "attempt_id": "rcp-src-attempt",
+          "execution_epoch": 1
+        },
+        "new_owner": {
+          "kind": "remote_runner",
+          "runner_id": "rcp-target",
+          "attempt_id": "rcp-tgt-attempt",
+          "execution_epoch": 2
+        },
+        "old_epoch": 1,
+        "new_epoch": 2,
+        "committed_at_unix_ms": 1700000000000,
+        "credential_id": "cred_35f6c7c6c6117935635bc0028b80926c",
+        "start_intent_id": "intent_1e91fd12c7222bc0dfe1fa53e87e738a",
+        "manifest_digest": "sha256:91a23fd365168310e5c5b9b395f24c34bb795a107f03aaca8c9ee8b9e6e15d38",
+        "grant_id": "grant_46b4b0cbdbed1d8dab71aac551d978d7",
+        "grant_version": 1,
+        "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78"
+      },
+      "start_intent": {
+        "intent_id": "intent_1e91fd12c7222bc0dfe1fa53e87e738a",
+        "migration_id": "rcp-mig",
+        "task_id": "rcp-task",
+        "execution_id": "rcp-exec",
+        "runner_id": "rcp-target",
+        "attempt_id": "rcp-tgt-attempt",
+        "platform_instance_id": "rcp-platform",
+        "execution_epoch": 2,
+        "manifest_digest": "sha256:91a23fd365168310e5c5b9b395f24c34bb795a107f03aaca8c9ee8b9e6e15d38",
+        "issued_at_unix_ms": 1700000000000,
+        "state": "confirmed",
+        "claimed_at_unix_ms": 1700000000000,
+        "confirmed_at_unix_ms": 1700000000000
+      },
+      "needs_review_reason": null,
+      "created_at_unix_ms": 1700000000000,
+      "updated_at_unix_ms": 1700000000000
+    },
+    {
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "migration_id": "rv-rcp-mig",
+      "direction": "reverse",
+      "phase": "committed",
+      "review_origin": null,
+      "state_version": 7,
+      "source_owner": {
+        "kind": "remote_runner",
+        "runner_id": "rcp-target",
+        "attempt_id": "rcp-tgt-attempt",
+        "execution_epoch": 2
+      },
+      "owner": {
+        "kind": "local_runner",
+        "runner_id": "rv-rcp-desk-runner",
+        "attempt_id": "rv-rcp-desk-attempt",
+        "execution_epoch": 3
+      },
+      "target_kind": "local_runner",
+      "target_runner_id": "rv-rcp-desk-runner",
+      "target_attempt_id": "rv-rcp-desk-attempt",
+      "platform_instance_id": "rv-rcp-desk-platform",
+      "image_digest": "sha256:be5acb2bd0eed1b3a090ccebc451e367a6d24c2dbc6972f45ca9860a6a182df5",
+      "policy_version": 7,
+      "manifest_digest": "sha256:c54733e91862ee7f7948822f60537a05bf1fda054f46ea7fef2df387e3cf0076",
+      "package_verified": true,
+      "upload_id": "upl_886079738624ba03911a8d782bce5725",
+      "ready_credential": {
+        "credential_version": 1,
+        "credential_id": "cred_2d62f8b3db7d6d4bedd0534c0fbd5e31",
+        "migration_id": "rv-rcp-mig",
+        "task_id": "rcp-task",
+        "target_runner_id": "rv-rcp-desk-runner",
+        "target_attempt_id": "rv-rcp-desk-attempt",
+        "platform_instance_id": "rv-rcp-desk-platform",
+        "manifest_digest": "sha256:c54733e91862ee7f7948822f60537a05bf1fda054f46ea7fef2df387e3cf0076",
+        "image_digest": "sha256:be5acb2bd0eed1b3a090ccebc451e367a6d24c2dbc6972f45ca9860a6a182df5",
+        "policy_version": 7,
+        "issued_epoch": 2,
+        "issued_at_unix_ms": 1700000000000,
+        "expires_at_unix_ms": 1700000300000,
+        "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78"
+      },
+      "source_release": {
+        "source_runner_id": "rcp-target",
+        "source_epoch": 2,
+        "manifest_digest": "sha256:c54733e91862ee7f7948822f60537a05bf1fda054f46ea7fef2df387e3cf0076",
+        "stop_proof_digest": "sha256:1d8c2e3030ea6e336aca44357b42dc91e0cc0dbeca77d485090a3ae3e5995ae0",
+        "released_at_unix_ms": 1700000000000
+      },
+      "commit": {
+        "old_owner": {
+          "kind": "remote_runner",
+          "runner_id": "rcp-target",
+          "attempt_id": "rcp-tgt-attempt",
+          "execution_epoch": 2
+        },
+        "new_owner": {
+          "kind": "local_runner",
+          "runner_id": "rv-rcp-desk-runner",
+          "attempt_id": "rv-rcp-desk-attempt",
+          "execution_epoch": 3
+        },
+        "old_epoch": 2,
+        "new_epoch": 3,
+        "committed_at_unix_ms": 1700000000000,
+        "credential_id": "cred_2d62f8b3db7d6d4bedd0534c0fbd5e31",
+        "start_intent_id": "intent_bf87f5365f1f1b3536ec20c5df27aeec",
+        "manifest_digest": "sha256:c54733e91862ee7f7948822f60537a05bf1fda054f46ea7fef2df387e3cf0076",
+        "grant_id": "grant_559ca4926b2257537a38c4030020fc6c",
+        "grant_version": 1,
+        "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78"
+      },
+      "start_intent": {
+        "intent_id": "intent_bf87f5365f1f1b3536ec20c5df27aeec",
+        "migration_id": "rv-rcp-mig",
+        "task_id": "rcp-task",
+        "execution_id": "rcp-exec",
+        "runner_id": "rv-rcp-desk-runner",
+        "attempt_id": "rv-rcp-desk-attempt",
+        "platform_instance_id": "rv-rcp-desk-platform",
+        "execution_epoch": 3,
+        "manifest_digest": "sha256:c54733e91862ee7f7948822f60537a05bf1fda054f46ea7fef2df387e3cf0076",
+        "issued_at_unix_ms": 1700000000000,
+        "state": "issued",
+        "claimed_at_unix_ms": null,
+        "confirmed_at_unix_ms": null
+      },
+      "needs_review_reason": null,
+      "created_at_unix_ms": 1700000000000,
+      "updated_at_unix_ms": 1700000000000
+    }
+  ],
+  "uploads": [
+    {
+      "upload_id": "upl_e1767f4f691659daa745ee4eb0c6ca92",
+      "tenant_id": "tenant-a",
+      "migration_id": "rcp-mig",
+      "manifest_digest": "sha256:91a23fd365168310e5c5b9b395f24c34bb795a107f03aaca8c9ee8b9e6e15d38",
+      "total_size": 2114,
+      "chunks": [
+        {
+          "index": 0,
+          "offset": 0,
+          "len": 2114,
+          "digest": "sha256:91a23fd365168310e5c5b9b395f24c34bb795a107f03aaca8c9ee8b9e6e15d38"
+        }
+      ],
+      "completed": true,
+      "created_at_unix_ms": 1700000000000
+    },
+    {
+      "upload_id": "upl_886079738624ba03911a8d782bce5725",
+      "tenant_id": "tenant-a",
+      "migration_id": "rv-rcp-mig",
+      "manifest_digest": "sha256:c54733e91862ee7f7948822f60537a05bf1fda054f46ea7fef2df387e3cf0076",
+      "total_size": 2018,
+      "chunks": [
+        {
+          "index": 0,
+          "offset": 0,
+          "len": 2018,
+          "digest": "sha256:c54733e91862ee7f7948822f60537a05bf1fda054f46ea7fef2df387e3cf0076"
+        }
+      ],
+      "completed": true,
+      "created_at_unix_ms": 1700000000000
+    }
+  ],
+  "credentials": [
+    {
+      "tenant_id": "tenant-a",
+      "credential": {
+        "credential_version": 1,
+        "credential_id": "cred_35f6c7c6c6117935635bc0028b80926c",
+        "migration_id": "rcp-mig",
+        "task_id": "rcp-task",
+        "target_runner_id": "rcp-target",
+        "target_attempt_id": "rcp-tgt-attempt",
+        "platform_instance_id": "rcp-platform",
+        "manifest_digest": "sha256:91a23fd365168310e5c5b9b395f24c34bb795a107f03aaca8c9ee8b9e6e15d38",
+        "image_digest": "sha256:be5acb2bd0eed1b3a090ccebc451e367a6d24c2dbc6972f45ca9860a6a182df5",
+        "policy_version": 7,
+        "issued_epoch": 1,
+        "issued_at_unix_ms": 1700000000000,
+        "expires_at_unix_ms": 1700000300000,
+        "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78"
+      },
+      "consumed": true,
+      "consumed_at_unix_ms": 1700000000000
+    },
+    {
+      "tenant_id": "tenant-a",
+      "credential": {
+        "credential_version": 1,
+        "credential_id": "cred_2d62f8b3db7d6d4bedd0534c0fbd5e31",
+        "migration_id": "rv-rcp-mig",
+        "task_id": "rcp-task",
+        "target_runner_id": "rv-rcp-desk-runner",
+        "target_attempt_id": "rv-rcp-desk-attempt",
+        "platform_instance_id": "rv-rcp-desk-platform",
+        "manifest_digest": "sha256:c54733e91862ee7f7948822f60537a05bf1fda054f46ea7fef2df387e3cf0076",
+        "image_digest": "sha256:be5acb2bd0eed1b3a090ccebc451e367a6d24c2dbc6972f45ca9860a6a182df5",
+        "policy_version": 7,
+        "issued_epoch": 2,
+        "issued_at_unix_ms": 1700000000000,
+        "expires_at_unix_ms": 1700000300000,
+        "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78"
+      },
+      "consumed": true,
+      "consumed_at_unix_ms": 1700000000000
+    }
+  ],
+  "fences": [
+    {
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "migration_id": "rcp-mig",
+      "fenced_epoch": 1,
+      "new_epoch": 2,
+      "state": "active",
+      "reason": "superseded_by_new_epoch",
+      "created_at_unix_ms": 1700000000000,
+      "unfrozen_at_unix_ms": null
+    },
+    {
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "migration_id": "rv-rcp-mig",
+      "fenced_epoch": 2,
+      "new_epoch": 3,
+      "state": "active",
+      "reason": "superseded_by_new_epoch",
+      "created_at_unix_ms": 1700000000000,
+      "unfrozen_at_unix_ms": null
+    }
+  ],
+  "used_stop_proofs": [
+    "sha256:7da10afbee111ce065e653557580964b3be4244640203b6c16da3de2b833bf51",
+    "sha256:1d8c2e3030ea6e336aca44357b42dc91e0cc0dbeca77d485090a3ae3e5995ae0"
+  ],
+  "runner_credentials": [
+    {
+      "token_hash": "0780901de2fa4e859223844f57e7ec524ecd198e4752bac4a34ec2e0f59e3510",
+      "tenant_id": "tenant-a",
+      "runner_id": "rcp-target",
+      "incarnation": "inc-authority_c305ec91a99300ea9a2b382966b6cb0a-1",
+      "active": true,
+      "created_at_unix_ms": 1700000000000
+    }
+  ],
+  "runner_controls": [
+    {
+      "tenant_id": "tenant-a",
+      "runner_id": "rcp-target",
+      "incarnation": "inc-authority_c305ec91a99300ea9a2b382966b6cb0a-1",
+      "last_heartbeat_unix_ms": null,
+      "frozen_since_unix_ms": null,
+      "requires_reconcile": false
+    }
+  ],
+  "dispatches": [
+    {
+      "tenant_id": "tenant-a",
+      "runner_id": "rcp-target",
+      "task_id": "rcp-task",
+      "attempt_id": "rcp-tgt-attempt",
+      "execution_epoch": 2,
+      "operation_id": "op-2-1",
+      "class": "file_or_network",
+      "accepted_at_unix_ms": 1700000000000,
+      "disposition": "accepted_in_flight"
+    },
+    {
+      "tenant_id": "tenant-a",
+      "runner_id": "rcp-target",
+      "task_id": "rcp-task",
+      "attempt_id": "rcp-tgt-attempt",
+      "execution_epoch": 2,
+      "operation_id": "op-2-2",
+      "class": "terminal_command",
+      "accepted_at_unix_ms": 1700000000000,
+      "disposition": "accepted_in_flight"
+    }
+  ],
+  "task_cancels": [],
+  "approvals": [],
+  "control_sessions": [],
+  "events": [
+    {
+      "sequence": 1,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rcp-src-attempt",
+      "execution_epoch": 1,
+      "event_type": "migration_created",
+      "payload": {
+        "migration_id": "rcp-mig",
+        "phase": "preparing"
+      },
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 2,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rcp-src-attempt",
+      "execution_epoch": 1,
+      "event_type": "validated_ready",
+      "payload": {
+        "migration_id": "rcp-mig"
+      },
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 3,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rcp-src-attempt",
+      "execution_epoch": 1,
+      "event_type": "grant_issued",
+      "payload": {
+        "grant": {
+          "expires_at_unix_ms": 1700003600000,
+          "grant_id": "grant_46b4b0cbdbed1d8dab71aac551d978d7",
+          "grant_version": 1,
+          "issued_at_unix_ms": 1700000000000,
+          "issued_by": "user-a",
+          "migration_id": "rcp-mig",
+          "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78",
+          "policy_version": 7,
+          "redeemed_at_unix_ms": null,
+          "redeemed_attempt_id": null,
+          "redeemed_epoch": null,
+          "scope": [
+            {
+              "logical_path_prefix": null,
+              "tool_class": "terminal"
+            }
+          ],
+          "state": "issued",
+          "task_id": "rcp-task",
+          "tenant_id": "tenant-a",
+          "terminal_reason": null
+        },
+        "migration_id": "rcp-mig"
+      },
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 4,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rcp-src-attempt",
+      "execution_epoch": 1,
+      "event_type": "source_released",
+      "payload": {
+        "fenced_epoch": 1,
+        "migration_id": "rcp-mig"
+      },
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 5,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rcp-tgt-attempt",
+      "execution_epoch": 2,
+      "event_type": "grant_redeemed",
+      "payload": {
+        "attempt_id": "rcp-tgt-attempt",
+        "execution_epoch": 2,
+        "grant_id": "grant_46b4b0cbdbed1d8dab71aac551d978d7",
+        "grant_version": 1,
+        "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78"
+      },
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 6,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rcp-tgt-attempt",
+      "execution_epoch": 2,
+      "event_type": "execution_committed",
+      "payload": {
+        "migration_id": "rcp-mig",
+        "new_epoch": 2,
+        "old_epoch": 1,
+        "owner": {
+          "attempt_id": "rcp-tgt-attempt",
+          "execution_epoch": 2,
+          "kind": "remote_runner",
+          "runner_id": "rcp-target"
+        },
+        "start_intent_id": "intent_1e91fd12c7222bc0dfe1fa53e87e738a"
+      },
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 7,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rcp-tgt-attempt",
+      "execution_epoch": 2,
+      "event_type": "session_update",
+      "payload": {
+        "sessionId": "ses-rcp-one",
+        "update": {
+          "replayed": true,
+          "sessionUpdate": "session_replayed"
+        }
+      },
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 8,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rcp-tgt-attempt",
+      "execution_epoch": 2,
+      "event_type": "execution_resumed",
+      "payload": {
+        "intent_id": "intent_1e91fd12c7222bc0dfe1fa53e87e738a",
+        "migration_id": "rcp-mig"
+      },
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 9,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rcp-tgt-attempt",
+      "execution_epoch": 2,
+      "event_type": "attempt_started",
+      "payload": {
+        "attempt_id": "rcp-tgt-attempt",
+        "execution_epoch": 2,
+        "intent_id": "intent_1e91fd12c7222bc0dfe1fa53e87e738a",
+        "migration_id": "rcp-mig",
+        "platform_instance_id": "rcp-platform",
+        "session_id": "ses-rcp-one",
+        "workspace": "/probe/runner-state/workspaces/ws-a40d089635afe59d"
+      },
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 10,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rcp-tgt-attempt",
+      "execution_epoch": 2,
+      "event_type": "session_resumed",
+      "payload": {
+        "mode": "session/load",
+        "replayed": false,
+        "restore_mode": "package_import_plus_session_load",
+        "session_id": "ses-rcp-one",
+        "session_package_path": "/probe/runner-state/sessions/session-102479968e27083dd3c1b65f8022f56932c2ab58658b00cb0c28e6a64dbd9048.json"
+      },
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 11,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rcp-tgt-attempt",
+      "execution_epoch": 2,
+      "event_type": "restore_completed",
+      "payload": {
+        "artifact_hashes": {
+          "prebuilt.txt": "sha256:4cddd0942c6ce6309c824b423d4d8db570927853d6f8fb819be0af361fbe5427"
+        },
+        "missing": 0,
+        "rebuilt": 1,
+        "session_digest": "sha256:091bd1d31f2097d710c34ee0a0b8f996bd9e597679c62d60319eaa84a4be8a06",
+        "session_id": "ses-rcp-one",
+        "snapshot_files": [
+          "notes.txt"
+        ],
+        "workspace_digest": "sha256:72ff4ec08bf8032aac8e5ddf5d915068bb6058dd6a98c8008813b66e57b06f7c"
+      },
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 12,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rcp-tgt-attempt",
+      "execution_epoch": 2,
+      "event_type": "fs_write",
+      "payload": {
+        "bytes": 15,
+        "operation": "fs_write",
+        "operation_id": "op-2-1",
+        "path": "result.txt",
+        "sha256": "sha256:24f6f1f40b058e4d3f5dacb4dd0bceb7704255ae14fb7cf2dae4b9b402ca26f9"
+      },
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 13,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rcp-tgt-attempt",
+      "execution_epoch": 2,
+      "event_type": "terminal_spawned",
+      "payload": {
+        "command": "sh",
+        "operation_id": "op-2-2",
+        "pgid": 30,
+        "pid": 30,
+        "terminal_id": "term-86ecaed8-1"
+      },
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 14,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rcp-tgt-attempt",
+      "execution_epoch": 2,
+      "event_type": "terminal_exit",
+      "payload": {
+        "exit": {
+          "exit_code": 0
+        },
+        "operation_id": "op-2-2",
+        "terminal_id": "term-86ecaed8-1"
+      },
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 15,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rcp-tgt-attempt",
+      "execution_epoch": 2,
+      "event_type": "session_update",
+      "payload": {
+        "sessionId": "ses-rcp-one",
+        "update": {
+          "content": {
+            "text": "completed terminal_output=terminal-ok",
+            "type": "text"
+          },
+          "sessionUpdate": "agent_message_chunk"
+        }
+      },
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 16,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rcp-tgt-attempt",
+      "execution_epoch": 2,
+      "event_type": "session_prompt_completed",
+      "payload": {
+        "stop_reason": "end_turn",
+        "updates": 1
+      },
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 17,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rcp-tgt-attempt",
+      "execution_epoch": 2,
+      "event_type": "attempt_completed",
+      "payload": {
+        "result": {
+          "artifacts": {
+            "notes.txt": "sha256:edc1e15de120565fb596b82a19c8861e7d2555e3e92b28241038351af74fa26c",
+            "prebuilt.txt": "sha256:4cddd0942c6ce6309c824b423d4d8db570927853d6f8fb819be0af361fbe5427",
+            "result.txt": "sha256:2b75bd610ee3ba55c204f09014e6fc3c85f840ff2bcfec669d0df451f404feea"
+          },
+          "attempt_id": "rcp-tgt-attempt",
+          "completed_at_unix_ms": 1700000000000,
+          "execution_epoch": 2,
+          "session_id": "ses-rcp-one",
+          "workspace": "/probe/runner-state/workspaces/ws-a40d089635afe59d",
+          "workspace_digest": "sha256:577ce6c18d274d4a1d5d63f324d7d03f3f4c073869e7c55e0673eaaaef5a81a9"
+        },
+        "runtime_state": "stopped",
+        "terminal_stop_evidences": []
+      },
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 18,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rcp-tgt-attempt",
+      "execution_epoch": 2,
+      "event_type": "reverse_migration_created",
+      "payload": {
+        "migration_id": "rv-rcp-mig"
+      },
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 19,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rcp-tgt-attempt",
+      "execution_epoch": 2,
+      "event_type": "validated_ready",
+      "payload": {
+        "migration_id": "rv-rcp-mig"
+      },
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 20,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rcp-tgt-attempt",
+      "execution_epoch": 2,
+      "event_type": "grant_issued",
+      "payload": {
+        "grant": {
+          "expires_at_unix_ms": 1700003600000,
+          "grant_id": "grant_559ca4926b2257537a38c4030020fc6c",
+          "grant_version": 1,
+          "issued_at_unix_ms": 1700000000000,
+          "issued_by": "user-a",
+          "migration_id": "rv-rcp-mig",
+          "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78",
+          "policy_version": 7,
+          "redeemed_at_unix_ms": null,
+          "redeemed_attempt_id": null,
+          "redeemed_epoch": null,
+          "scope": [
+            {
+              "logical_path_prefix": null,
+              "tool_class": "terminal"
+            }
+          ],
+          "state": "issued",
+          "task_id": "rcp-task",
+          "tenant_id": "tenant-a",
+          "terminal_reason": null
+        },
+        "migration_id": "rv-rcp-mig"
+      },
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 21,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rcp-tgt-attempt",
+      "execution_epoch": 2,
+      "event_type": "source_released",
+      "payload": {
+        "fenced_epoch": 2,
+        "migration_id": "rv-rcp-mig"
+      },
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 22,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rv-rcp-desk-attempt",
+      "execution_epoch": 3,
+      "event_type": "grant_redeemed",
+      "payload": {
+        "attempt_id": "rv-rcp-desk-attempt",
+        "execution_epoch": 3,
+        "grant_id": "grant_559ca4926b2257537a38c4030020fc6c",
+        "grant_version": 1,
+        "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78"
+      },
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 23,
+      "stream_epoch": "stream_11affdd95bc5851d",
+      "tenant_id": "tenant-a",
+      "task_id": "rcp-task",
+      "execution_id": "rcp-exec",
+      "attempt_id": "rv-rcp-desk-attempt",
+      "execution_epoch": 3,
+      "event_type": "execution_committed",
+      "payload": {
+        "migration_id": "rv-rcp-mig",
+        "new_epoch": 3,
+        "old_epoch": 2,
+        "owner": {
+          "attempt_id": "rv-rcp-desk-attempt",
+          "execution_epoch": 3,
+          "kind": "local_runner",
+          "runner_id": "rv-rcp-desk-runner"
+        },
+        "start_intent_id": "intent_bf87f5365f1f1b3536ec20c5df27aeec"
+      },
+      "occurred_at_unix_ms": 1700000000000
+    }
+  ],
+  "idempotency": [
+    {
+      "tenant_id": "tenant-a",
+      "key": "create-rcp",
+      "operation": "create_migration",
+      "request_fingerprint": "create_migration:rcp-mig:{\"task_id\":\"rcp-task\",\"execution_id\":\"rcp-exec\",\"migration_id\":\"rcp-mig\",\"source_runner_id\":\"rcp-source\",\"source_attempt_id\":\"rcp-src-attempt\",\"source_epoch\":1,\"target_runner_id\":\"rcp-target\",\"target_attempt_id\":\"rcp-tgt-attempt\",\"platform_instance_id\":\"rcp-platform\",\"image_digest\":\"sha256:be5acb2bd0eed1b3a090ccebc451e367a6d24c2dbc6972f45ca9860a6a182df5\",\"policy_version\":7}",
+      "migration_id": "rcp-mig",
+      "response": {
+        "migration": {
+          "commit": null,
+          "created_at_unix_ms": 1700000000000,
+          "direction": "forward",
+          "execution_id": "rcp-exec",
+          "image_digest": "sha256:be5acb2bd0eed1b3a090ccebc451e367a6d24c2dbc6972f45ca9860a6a182df5",
+          "manifest_digest": null,
+          "migration_id": "rcp-mig",
+          "needs_review_reason": null,
+          "owner": {
+            "attempt_id": "rcp-src-attempt",
+            "execution_epoch": 1,
+            "kind": "local_runner",
+            "runner_id": "rcp-source"
+          },
+          "owner_epoch": 1,
+          "package_verified": false,
+          "phase": "preparing",
+          "platform_instance_id": "rcp-platform",
+          "policy_version": 7,
+          "ready_credential_id": null,
+          "recovery_credential_id": null,
+          "review_origin": null,
+          "source_owner": {
+            "attempt_id": "rcp-src-attempt",
+            "execution_epoch": 1,
+            "kind": "local_runner",
+            "runner_id": "rcp-source"
+          },
+          "source_release": null,
+          "start_intent": null,
+          "state_version": 1,
+          "target_attempt_id": "rcp-tgt-attempt",
+          "target_kind": "remote_runner",
+          "target_runner_id": "rcp-target",
+          "task_id": "rcp-task",
+          "tenant_id": "tenant-a",
+          "updated_at_unix_ms": 1700000000000
+        }
+      },
+      "created_at_unix_ms": 1700000000000
+    },
+    {
+      "tenant_id": "tenant-a",
+      "key": "release-rcp",
+      "operation": "source_release",
+      "request_fingerprint": "source_release:rcp-mig:{\"source_runner_id\":\"rcp-source\",\"source_epoch\":1,\"manifest_digest\":\"sha256:91a23fd365168310e5c5b9b395f24c34bb795a107f03aaca8c9ee8b9e6e15d38\",\"stop_proof_digest\":\"sha256:7da10afbee111ce065e653557580964b3be4244640203b6c16da3de2b833bf51\"}",
+      "migration_id": "rcp-mig",
+      "response": {
+        "migration": {
+          "commit": null,
+          "created_at_unix_ms": 1700000000000,
+          "direction": "forward",
+          "execution_id": "rcp-exec",
+          "image_digest": "sha256:be5acb2bd0eed1b3a090ccebc451e367a6d24c2dbc6972f45ca9860a6a182df5",
+          "manifest_digest": "sha256:91a23fd365168310e5c5b9b395f24c34bb795a107f03aaca8c9ee8b9e6e15d38",
+          "migration_id": "rcp-mig",
+          "needs_review_reason": null,
+          "owner": {
+            "attempt_id": "rcp-src-attempt",
+            "execution_epoch": 1,
+            "kind": "local_runner",
+            "runner_id": "rcp-source"
+          },
+          "owner_epoch": 1,
+          "package_verified": true,
+          "phase": "source_released",
+          "platform_instance_id": "rcp-platform",
+          "policy_version": 7,
+          "ready_credential_id": "cred_35f6c7c6c6117935635bc0028b80926c",
+          "recovery_credential_id": null,
+          "review_origin": null,
+          "source_owner": {
+            "attempt_id": "rcp-src-attempt",
+            "execution_epoch": 1,
+            "kind": "local_runner",
+            "runner_id": "rcp-source"
+          },
+          "source_release": {
+            "manifest_digest": "sha256:91a23fd365168310e5c5b9b395f24c34bb795a107f03aaca8c9ee8b9e6e15d38",
+            "released_at_unix_ms": 1700000000000,
+            "source_epoch": 1,
+            "source_runner_id": "rcp-source",
+            "stop_proof_digest": "sha256:7da10afbee111ce065e653557580964b3be4244640203b6c16da3de2b833bf51"
+          },
+          "start_intent": null,
+          "state_version": 6,
+          "target_attempt_id": "rcp-tgt-attempt",
+          "target_kind": "remote_runner",
+          "target_runner_id": "rcp-target",
+          "task_id": "rcp-task",
+          "tenant_id": "tenant-a",
+          "updated_at_unix_ms": 1700000000000
+        }
+      },
+      "created_at_unix_ms": 1700000000000
+    },
+    {
+      "tenant_id": "tenant-a",
+      "key": "commit-rcp",
+      "operation": "commit",
+      "request_fingerprint": "commit:rcp-mig:{\"ready_credential\":{\"credential_version\":1,\"credential_id\":\"cred_35f6c7c6c6117935635bc0028b80926c\",\"migration_id\":\"rcp-mig\",\"task_id\":\"rcp-task\",\"target_runner_id\":\"rcp-target\",\"target_attempt_id\":\"rcp-tgt-attempt\",\"platform_instance_id\":\"rcp-platform\",\"manifest_digest\":\"sha256:91a23fd365168310e5c5b9b395f24c34bb795a107f03aaca8c9ee8b9e6e15d38\",\"image_digest\":\"sha256:be5acb2bd0eed1b3a090ccebc451e367a6d24c2dbc6972f45ca9860a6a182df5\",\"policy_version\":7,\"issued_epoch\":1,\"issued_at_unix_ms\":1700000000000,\"expires_at_unix_ms\":1700000300000,\"policy_digest\":\"sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78\"},\"grant_id\":\"grant_46b4b0cbdbed1d8dab71aac551d978d7\",\"grant_version\":1}",
+      "migration_id": "rcp-mig",
+      "response": {
+        "migration": {
+          "commit": {
+            "committed_at_unix_ms": 1700000000000,
+            "credential_id": "cred_35f6c7c6c6117935635bc0028b80926c",
+            "grant_id": "grant_46b4b0cbdbed1d8dab71aac551d978d7",
+            "grant_version": 1,
+            "manifest_digest": "sha256:91a23fd365168310e5c5b9b395f24c34bb795a107f03aaca8c9ee8b9e6e15d38",
+            "new_epoch": 2,
+            "new_owner": {
+              "attempt_id": "rcp-tgt-attempt",
+              "execution_epoch": 2,
+              "kind": "remote_runner",
+              "runner_id": "rcp-target"
+            },
+            "old_epoch": 1,
+            "old_owner": {
+              "attempt_id": "rcp-src-attempt",
+              "execution_epoch": 1,
+              "kind": "local_runner",
+              "runner_id": "rcp-source"
+            },
+            "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78",
+            "start_intent_id": "intent_1e91fd12c7222bc0dfe1fa53e87e738a"
+          },
+          "created_at_unix_ms": 1700000000000,
+          "direction": "forward",
+          "execution_id": "rcp-exec",
+          "image_digest": "sha256:be5acb2bd0eed1b3a090ccebc451e367a6d24c2dbc6972f45ca9860a6a182df5",
+          "manifest_digest": "sha256:91a23fd365168310e5c5b9b395f24c34bb795a107f03aaca8c9ee8b9e6e15d38",
+          "migration_id": "rcp-mig",
+          "needs_review_reason": null,
+          "owner": {
+            "attempt_id": "rcp-tgt-attempt",
+            "execution_epoch": 2,
+            "kind": "remote_runner",
+            "runner_id": "rcp-target"
+          },
+          "owner_epoch": 2,
+          "package_verified": true,
+          "phase": "committed",
+          "platform_instance_id": "rcp-platform",
+          "policy_version": 7,
+          "ready_credential_id": "cred_35f6c7c6c6117935635bc0028b80926c",
+          "recovery_credential_id": null,
+          "review_origin": null,
+          "source_owner": {
+            "attempt_id": "rcp-src-attempt",
+            "execution_epoch": 1,
+            "kind": "local_runner",
+            "runner_id": "rcp-source"
+          },
+          "source_release": {
+            "manifest_digest": "sha256:91a23fd365168310e5c5b9b395f24c34bb795a107f03aaca8c9ee8b9e6e15d38",
+            "released_at_unix_ms": 1700000000000,
+            "source_epoch": 1,
+            "source_runner_id": "rcp-source",
+            "stop_proof_digest": "sha256:7da10afbee111ce065e653557580964b3be4244640203b6c16da3de2b833bf51"
+          },
+          "start_intent": {
+            "attempt_id": "rcp-tgt-attempt",
+            "claimed_at_unix_ms": null,
+            "confirmed_at_unix_ms": null,
+            "execution_epoch": 2,
+            "intent_id": "intent_1e91fd12c7222bc0dfe1fa53e87e738a",
+            "platform_instance_id": "rcp-platform",
+            "runner_id": "rcp-target",
+            "start_state": "issued"
+          },
+          "state_version": 7,
+          "target_attempt_id": "rcp-tgt-attempt",
+          "target_kind": "remote_runner",
+          "target_runner_id": "rcp-target",
+          "task_id": "rcp-task",
+          "tenant_id": "tenant-a",
+          "updated_at_unix_ms": 1700000000000
+        }
+      },
+      "created_at_unix_ms": 1700000000000
+    },
+    {
+      "tenant_id": "tenant-a",
+      "key": "reverse-create-rcp",
+      "operation": "reverse_migration",
+      "request_fingerprint": "reverse_migration:rcp-task:rv-rcp-mig:{\"migration_id\":\"rv-rcp-mig\",\"target_runner_id\":\"rv-rcp-desk-runner\",\"target_attempt_id\":\"rv-rcp-desk-attempt\",\"platform_instance_id\":\"rv-rcp-desk-platform\",\"image_digest\":\"sha256:be5acb2bd0eed1b3a090ccebc451e367a6d24c2dbc6972f45ca9860a6a182df5\",\"policy_version\":7}",
+      "migration_id": "rv-rcp-mig",
+      "response": {
+        "migration": {
+          "commit": null,
+          "created_at_unix_ms": 1700000000000,
+          "direction": "reverse",
+          "execution_id": "rcp-exec",
+          "image_digest": "sha256:be5acb2bd0eed1b3a090ccebc451e367a6d24c2dbc6972f45ca9860a6a182df5",
+          "manifest_digest": null,
+          "migration_id": "rv-rcp-mig",
+          "needs_review_reason": null,
+          "owner": {
+            "attempt_id": "rcp-tgt-attempt",
+            "execution_epoch": 2,
+            "kind": "remote_runner",
+            "runner_id": "rcp-target"
+          },
+          "owner_epoch": 2,
+          "package_verified": false,
+          "phase": "preparing",
+          "platform_instance_id": "rv-rcp-desk-platform",
+          "policy_version": 7,
+          "ready_credential_id": null,
+          "recovery_credential_id": null,
+          "review_origin": null,
+          "source_owner": {
+            "attempt_id": "rcp-tgt-attempt",
+            "execution_epoch": 2,
+            "kind": "remote_runner",
+            "runner_id": "rcp-target"
+          },
+          "source_release": null,
+          "start_intent": null,
+          "state_version": 1,
+          "target_attempt_id": "rv-rcp-desk-attempt",
+          "target_kind": "local_runner",
+          "target_runner_id": "rv-rcp-desk-runner",
+          "task_id": "rcp-task",
+          "tenant_id": "tenant-a",
+          "updated_at_unix_ms": 1700000000000
+        }
+      },
+      "created_at_unix_ms": 1700000000000
+    },
+    {
+      "tenant_id": "tenant-a",
+      "key": "reverse-release-rcp",
+      "operation": "source_release",
+      "request_fingerprint": "source_release:rv-rcp-mig:{\"source_runner_id\":\"rcp-target\",\"source_epoch\":2,\"manifest_digest\":\"sha256:c54733e91862ee7f7948822f60537a05bf1fda054f46ea7fef2df387e3cf0076\",\"stop_proof_digest\":\"sha256:1d8c2e3030ea6e336aca44357b42dc91e0cc0dbeca77d485090a3ae3e5995ae0\"}",
+      "migration_id": "rv-rcp-mig",
+      "response": {
+        "migration": {
+          "commit": null,
+          "created_at_unix_ms": 1700000000000,
+          "direction": "reverse",
+          "execution_id": "rcp-exec",
+          "image_digest": "sha256:be5acb2bd0eed1b3a090ccebc451e367a6d24c2dbc6972f45ca9860a6a182df5",
+          "manifest_digest": "sha256:c54733e91862ee7f7948822f60537a05bf1fda054f46ea7fef2df387e3cf0076",
+          "migration_id": "rv-rcp-mig",
+          "needs_review_reason": null,
+          "owner": {
+            "attempt_id": "rcp-tgt-attempt",
+            "execution_epoch": 2,
+            "kind": "remote_runner",
+            "runner_id": "rcp-target"
+          },
+          "owner_epoch": 2,
+          "package_verified": true,
+          "phase": "source_released",
+          "platform_instance_id": "rv-rcp-desk-platform",
+          "policy_version": 7,
+          "ready_credential_id": "cred_2d62f8b3db7d6d4bedd0534c0fbd5e31",
+          "recovery_credential_id": null,
+          "review_origin": null,
+          "source_owner": {
+            "attempt_id": "rcp-tgt-attempt",
+            "execution_epoch": 2,
+            "kind": "remote_runner",
+            "runner_id": "rcp-target"
+          },
+          "source_release": {
+            "manifest_digest": "sha256:c54733e91862ee7f7948822f60537a05bf1fda054f46ea7fef2df387e3cf0076",
+            "released_at_unix_ms": 1700000000000,
+            "source_epoch": 2,
+            "source_runner_id": "rcp-target",
+            "stop_proof_digest": "sha256:1d8c2e3030ea6e336aca44357b42dc91e0cc0dbeca77d485090a3ae3e5995ae0"
+          },
+          "start_intent": null,
+          "state_version": 6,
+          "target_attempt_id": "rv-rcp-desk-attempt",
+          "target_kind": "local_runner",
+          "target_runner_id": "rv-rcp-desk-runner",
+          "task_id": "rcp-task",
+          "tenant_id": "tenant-a",
+          "updated_at_unix_ms": 1700000000000
+        }
+      },
+      "created_at_unix_ms": 1700000000000
+    },
+    {
+      "tenant_id": "tenant-a",
+      "key": "reverse-commit-rcp",
+      "operation": "commit",
+      "request_fingerprint": "commit:rv-rcp-mig:{\"ready_credential\":{\"credential_version\":1,\"credential_id\":\"cred_2d62f8b3db7d6d4bedd0534c0fbd5e31\",\"migration_id\":\"rv-rcp-mig\",\"task_id\":\"rcp-task\",\"target_runner_id\":\"rv-rcp-desk-runner\",\"target_attempt_id\":\"rv-rcp-desk-attempt\",\"platform_instance_id\":\"rv-rcp-desk-platform\",\"manifest_digest\":\"sha256:c54733e91862ee7f7948822f60537a05bf1fda054f46ea7fef2df387e3cf0076\",\"image_digest\":\"sha256:be5acb2bd0eed1b3a090ccebc451e367a6d24c2dbc6972f45ca9860a6a182df5\",\"policy_version\":7,\"issued_epoch\":2,\"issued_at_unix_ms\":1700000000000,\"expires_at_unix_ms\":1700000300000,\"policy_digest\":\"sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78\"},\"grant_id\":\"grant_559ca4926b2257537a38c4030020fc6c\",\"grant_version\":1}",
+      "migration_id": "rv-rcp-mig",
+      "response": {
+        "migration": {
+          "commit": {
+            "committed_at_unix_ms": 1700000000000,
+            "credential_id": "cred_2d62f8b3db7d6d4bedd0534c0fbd5e31",
+            "grant_id": "grant_559ca4926b2257537a38c4030020fc6c",
+            "grant_version": 1,
+            "manifest_digest": "sha256:c54733e91862ee7f7948822f60537a05bf1fda054f46ea7fef2df387e3cf0076",
+            "new_epoch": 3,
+            "new_owner": {
+              "attempt_id": "rv-rcp-desk-attempt",
+              "execution_epoch": 3,
+              "kind": "local_runner",
+              "runner_id": "rv-rcp-desk-runner"
+            },
+            "old_epoch": 2,
+            "old_owner": {
+              "attempt_id": "rcp-tgt-attempt",
+              "execution_epoch": 2,
+              "kind": "remote_runner",
+              "runner_id": "rcp-target"
+            },
+            "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78",
+            "start_intent_id": "intent_bf87f5365f1f1b3536ec20c5df27aeec"
+          },
+          "created_at_unix_ms": 1700000000000,
+          "direction": "reverse",
+          "execution_id": "rcp-exec",
+          "image_digest": "sha256:be5acb2bd0eed1b3a090ccebc451e367a6d24c2dbc6972f45ca9860a6a182df5",
+          "manifest_digest": "sha256:c54733e91862ee7f7948822f60537a05bf1fda054f46ea7fef2df387e3cf0076",
+          "migration_id": "rv-rcp-mig",
+          "needs_review_reason": null,
+          "owner": {
+            "attempt_id": "rv-rcp-desk-attempt",
+            "execution_epoch": 3,
+            "kind": "local_runner",
+            "runner_id": "rv-rcp-desk-runner"
+          },
+          "owner_epoch": 3,
+          "package_verified": true,
+          "phase": "committed",
+          "platform_instance_id": "rv-rcp-desk-platform",
+          "policy_version": 7,
+          "ready_credential_id": "cred_2d62f8b3db7d6d4bedd0534c0fbd5e31",
+          "recovery_credential_id": null,
+          "review_origin": null,
+          "source_owner": {
+            "attempt_id": "rcp-tgt-attempt",
+            "execution_epoch": 2,
+            "kind": "remote_runner",
+            "runner_id": "rcp-target"
+          },
+          "source_release": {
+            "manifest_digest": "sha256:c54733e91862ee7f7948822f60537a05bf1fda054f46ea7fef2df387e3cf0076",
+            "released_at_unix_ms": 1700000000000,
+            "source_epoch": 2,
+            "source_runner_id": "rcp-target",
+            "stop_proof_digest": "sha256:1d8c2e3030ea6e336aca44357b42dc91e0cc0dbeca77d485090a3ae3e5995ae0"
+          },
+          "start_intent": {
+            "attempt_id": "rv-rcp-desk-attempt",
+            "claimed_at_unix_ms": null,
+            "confirmed_at_unix_ms": null,
+            "execution_epoch": 3,
+            "intent_id": "intent_bf87f5365f1f1b3536ec20c5df27aeec",
+            "platform_instance_id": "rv-rcp-desk-platform",
+            "runner_id": "rv-rcp-desk-runner",
+            "start_state": "issued"
+          },
+          "state_version": 7,
+          "target_attempt_id": "rv-rcp-desk-attempt",
+          "target_kind": "local_runner",
+          "target_runner_id": "rv-rcp-desk-runner",
+          "task_id": "rcp-task",
+          "tenant_id": "tenant-a",
+          "updated_at_unix_ms": 1700000000000
+        }
+      },
+      "created_at_unix_ms": 1700000000000
+    }
+  ],
+  "audits": [
+    {
+      "sequence": 1,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "create_migration",
+      "outcome": "applied",
+      "detail": "execution-right transaction created",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 2,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "create_upload",
+      "outcome": "applied",
+      "detail": "upload upl_e1767f4f691659daa745ee4eb0c6ca92 bound to manifest digest",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 3,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "put_chunk",
+      "outcome": "applied",
+      "detail": "chunk 0 stored",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 4,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "complete_upload",
+      "outcome": "applied",
+      "detail": "phase Preparing -> Quiescing: consistent snapshot barrier staged",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 5,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "complete_upload",
+      "outcome": "applied",
+      "detail": "phase Quiescing -> Exporting: package exported and staged",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 6,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "complete_upload",
+      "outcome": "applied",
+      "detail": "upload upl_e1767f4f691659daa745ee4eb0c6ca92 complete; package staged non-executable",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 7,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "validate",
+      "outcome": "applied",
+      "detail": "phase Exporting -> Validating: package validation started",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 8,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "validate",
+      "outcome": "applied",
+      "detail": "phase Validating -> Ready: package validated with bound credential",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 9,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "validate",
+      "outcome": "applied",
+      "detail": "package accepted; Ready credential issued",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 10,
+      "tenant_id": "tenant-a",
+      "actor": "rcp-target",
+      "task_id": null,
+      "migration_id": null,
+      "operation": "runner_registered",
+      "outcome": "applied",
+      "detail": "runner control credential issued",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 11,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "grant_issued",
+      "outcome": "applied",
+      "detail": "grant grant_46b4b0cbdbed1d8dab71aac551d978d7 v1 issued ttl=3600s policy_digest=sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 12,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "source_release",
+      "outcome": "applied",
+      "detail": "phase Ready -> SourceReleased: authenticated source stop proof accepted; persistent fence recorded",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 13,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "source_release",
+      "outcome": "applied",
+      "detail": "source-release evidence accepted",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 14,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "grant_redeemed",
+      "outcome": "applied",
+      "detail": "grant grant_46b4b0cbdbed1d8dab71aac551d978d7 v1 redeemed for attempt rcp-tgt-attempt epoch 2",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 15,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "commit",
+      "outcome": "applied",
+      "detail": "phase SourceReleased -> Committed: owner/epoch/attempt/platform binding/start intent persisted atomically",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 16,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "commit",
+      "outcome": "applied",
+      "detail": "execution right committed: epoch 1 -> 2",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 17,
+      "tenant_id": "tenant-a",
+      "actor": "rcp-target",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "claim_start",
+      "outcome": "applied",
+      "detail": "platform start claimed; confirmation still unknown until ack",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 18,
+      "tenant_id": "tenant-a",
+      "actor": "rcp-target",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "report_event",
+      "outcome": "applied",
+      "detail": "remote event accepted: session_update",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 19,
+      "tenant_id": "tenant-a",
+      "actor": "rcp-target",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "ack_start",
+      "outcome": "applied",
+      "detail": "phase Committed -> Resumed: target runner confirmed platform instance and agent resume",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 20,
+      "tenant_id": "tenant-a",
+      "actor": "rcp-target",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "ack_start",
+      "outcome": "applied",
+      "detail": "start confirmation recorded (agent resumed)",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 21,
+      "tenant_id": "tenant-a",
+      "actor": "rcp-target",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "report_event",
+      "outcome": "applied",
+      "detail": "remote event accepted: attempt_started",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 22,
+      "tenant_id": "tenant-a",
+      "actor": "rcp-target",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "report_event",
+      "outcome": "applied",
+      "detail": "remote event accepted: session_resumed",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 23,
+      "tenant_id": "tenant-a",
+      "actor": "rcp-target",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "report_event",
+      "outcome": "applied",
+      "detail": "remote event accepted: restore_completed",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 24,
+      "tenant_id": "tenant-a",
+      "actor": "rcp-target",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "dispatch",
+      "outcome": "applied",
+      "detail": "side-effect dispatch accepted: FileOrNetwork/op-2-1",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 25,
+      "tenant_id": "tenant-a",
+      "actor": "rcp-target",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "report_event",
+      "outcome": "applied",
+      "detail": "remote event accepted: fs_write",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 26,
+      "tenant_id": "tenant-a",
+      "actor": "rcp-target",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "dispatch",
+      "outcome": "applied",
+      "detail": "side-effect dispatch accepted: TerminalCommand/op-2-2",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 27,
+      "tenant_id": "tenant-a",
+      "actor": "rcp-target",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "report_event",
+      "outcome": "applied",
+      "detail": "remote event accepted: terminal_spawned",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 28,
+      "tenant_id": "tenant-a",
+      "actor": "rcp-target",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "report_event",
+      "outcome": "applied",
+      "detail": "remote event accepted: terminal_exit",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 29,
+      "tenant_id": "tenant-a",
+      "actor": "rcp-target",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "report_event",
+      "outcome": "applied",
+      "detail": "remote event accepted: session_update",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 30,
+      "tenant_id": "tenant-a",
+      "actor": "rcp-target",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "report_event",
+      "outcome": "applied",
+      "detail": "remote event accepted: session_prompt_completed",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 31,
+      "tenant_id": "tenant-a",
+      "actor": "rcp-target",
+      "task_id": "rcp-task",
+      "migration_id": "rcp-mig",
+      "operation": "report_event",
+      "outcome": "applied",
+      "detail": "remote event accepted: attempt_completed",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 32,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rv-rcp-mig",
+      "operation": "reverse_migration",
+      "outcome": "applied",
+      "detail": "reverse execution-right transaction created from latest state",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 33,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rv-rcp-mig",
+      "operation": "create_upload",
+      "outcome": "applied",
+      "detail": "upload upl_886079738624ba03911a8d782bce5725 bound to manifest digest",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 34,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rv-rcp-mig",
+      "operation": "put_chunk",
+      "outcome": "applied",
+      "detail": "chunk 0 stored",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 35,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rv-rcp-mig",
+      "operation": "complete_upload",
+      "outcome": "applied",
+      "detail": "phase Preparing -> Quiescing: consistent snapshot barrier staged",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 36,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rv-rcp-mig",
+      "operation": "complete_upload",
+      "outcome": "applied",
+      "detail": "phase Quiescing -> Exporting: package exported and staged",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 37,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rv-rcp-mig",
+      "operation": "complete_upload",
+      "outcome": "applied",
+      "detail": "upload upl_886079738624ba03911a8d782bce5725 complete; package staged non-executable",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 38,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rv-rcp-mig",
+      "operation": "validate",
+      "outcome": "applied",
+      "detail": "phase Exporting -> Validating: package validation started",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 39,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rv-rcp-mig",
+      "operation": "validate",
+      "outcome": "applied",
+      "detail": "phase Validating -> Ready: package validated with bound credential",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 40,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rv-rcp-mig",
+      "operation": "validate",
+      "outcome": "applied",
+      "detail": "package accepted; Ready credential issued",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 41,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rv-rcp-mig",
+      "operation": "grant_issued",
+      "outcome": "applied",
+      "detail": "grant grant_559ca4926b2257537a38c4030020fc6c v1 issued ttl=3600s policy_digest=sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 42,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rv-rcp-mig",
+      "operation": "source_release",
+      "outcome": "applied",
+      "detail": "phase Ready -> SourceReleased: authenticated source stop proof accepted; persistent fence recorded",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 43,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rv-rcp-mig",
+      "operation": "source_release",
+      "outcome": "applied",
+      "detail": "source-release evidence accepted",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 44,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rv-rcp-mig",
+      "operation": "grant_redeemed",
+      "outcome": "applied",
+      "detail": "grant grant_559ca4926b2257537a38c4030020fc6c v1 redeemed for attempt rv-rcp-desk-attempt epoch 3",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 45,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rv-rcp-mig",
+      "operation": "commit",
+      "outcome": "applied",
+      "detail": "phase SourceReleased -> Committed: owner/epoch/attempt/platform binding/start intent persisted atomically",
+      "occurred_at_unix_ms": 1700000000000
+    },
+    {
+      "sequence": 46,
+      "tenant_id": "tenant-a",
+      "actor": "user-a",
+      "task_id": "rcp-task",
+      "migration_id": "rv-rcp-mig",
+      "operation": "commit",
+      "outcome": "applied",
+      "detail": "execution right committed: epoch 2 -> 3",
+      "occurred_at_unix_ms": 1700000000000
+    }
+  ],
+  "approval_domain": {
+    "policies": [
+      {
+        "tenant_id": "tenant-a",
+        "task_id": "rcp-task",
+        "migration_id": "rcp-mig",
+        "policy_version": 7,
+        "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78",
+        "policy": {
+          "schema_version": 1,
+          "default_decision": "require_approval",
+          "tools": [
+            {
+              "tool_class": "terminal",
+              "logical_path_prefix": null,
+              "decision": "pre_grantable"
+            },
+            {
+              "tool_class": "browser",
+              "logical_path_prefix": null,
+              "decision": "requires_approval"
+            },
+            {
+              "tool_class": "network",
+              "logical_path_prefix": null,
+              "decision": "denied"
+            }
+          ],
+          "network": {
+            "egress_profile_id": "opencode-v1-m1-isolated",
+            "egress_policy_digest": "sha256:02f1905d3d225b4a0e9548bc21ffcd71cc560d3d02746f5a0fe810a3a51f5871"
+          },
+          "grant_policy": {
+            "max_ttl_seconds": 3600
+          },
+          "resources": {
+            "max_wall_clock_seconds": 3600,
+            "max_tool_calls": 100
+          }
+        },
+        "profile_supports_lease_begin": false,
+        "registered_at_unix_ms": 1700000000000
+      },
+      {
+        "tenant_id": "tenant-a",
+        "task_id": "rcp-task",
+        "migration_id": "rv-rcp-mig",
+        "policy_version": 7,
+        "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78",
+        "policy": {
+          "schema_version": 1,
+          "default_decision": "require_approval",
+          "tools": [
+            {
+              "tool_class": "terminal",
+              "logical_path_prefix": null,
+              "decision": "pre_grantable"
+            },
+            {
+              "tool_class": "browser",
+              "logical_path_prefix": null,
+              "decision": "requires_approval"
+            },
+            {
+              "tool_class": "network",
+              "logical_path_prefix": null,
+              "decision": "denied"
+            }
+          ],
+          "network": {
+            "egress_profile_id": "opencode-v1-m1-isolated",
+            "egress_policy_digest": "sha256:02f1905d3d225b4a0e9548bc21ffcd71cc560d3d02746f5a0fe810a3a51f5871"
+          },
+          "grant_policy": {
+            "max_ttl_seconds": 3600
+          },
+          "resources": {
+            "max_wall_clock_seconds": 3600,
+            "max_tool_calls": 100
+          }
+        },
+        "profile_supports_lease_begin": false,
+        "registered_at_unix_ms": 1700000000000
+      }
+    ],
+    "grants": [
+      {
+        "grant_id": "grant_46b4b0cbdbed1d8dab71aac551d978d7",
+        "tenant_id": "tenant-a",
+        "task_id": "rcp-task",
+        "migration_id": "rcp-mig",
+        "policy_version": 7,
+        "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78",
+        "grant_version": 1,
+        "scope": [
+          {
+            "tool_class": "terminal",
+            "logical_path_prefix": null
+          }
+        ],
+        "issued_by": "user-a",
+        "issued_at_unix_ms": 1700000000000,
+        "expires_at_unix_ms": 1700003600000,
+        "state": "redeemed",
+        "redeemed_attempt_id": "rcp-tgt-attempt",
+        "redeemed_epoch": 2,
+        "redeemed_at_unix_ms": 1700000000000,
+        "terminal_reason": null
+      },
+      {
+        "grant_id": "grant_559ca4926b2257537a38c4030020fc6c",
+        "tenant_id": "tenant-a",
+        "task_id": "rcp-task",
+        "migration_id": "rv-rcp-mig",
+        "policy_version": 7,
+        "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78",
+        "grant_version": 1,
+        "scope": [
+          {
+            "tool_class": "terminal",
+            "logical_path_prefix": null
+          }
+        ],
+        "issued_by": "user-a",
+        "issued_at_unix_ms": 1700000000000,
+        "expires_at_unix_ms": 1700003600000,
+        "state": "redeemed",
+        "redeemed_attempt_id": "rv-rcp-desk-attempt",
+        "redeemed_epoch": 3,
+        "redeemed_at_unix_ms": 1700000000000,
+        "terminal_reason": null
+      }
+    ],
+    "leases": [],
+    "attempt_fences": [],
+    "barriers": [],
+    "idempotency": [
+      {
+        "tenant_id": "tenant-a",
+        "principal_id": "user-a",
+        "operation": "grant_issue",
+        "resource_scope": "migration:rcp-mig",
+        "key": "grant-rcp",
+        "request_fingerprint": "sha256:53903d08c1e64432e887b8c680452efb182677affd0968ed474ec20e62bf6302",
+        "response": {
+          "grant": {
+            "expires_at_unix_ms": 1700003600000,
+            "grant_id": "grant_46b4b0cbdbed1d8dab71aac551d978d7",
+            "grant_version": 1,
+            "issued_at_unix_ms": 1700000000000,
+            "issued_by": "user-a",
+            "migration_id": "rcp-mig",
+            "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78",
+            "policy_version": 7,
+            "redeemed_at_unix_ms": null,
+            "redeemed_attempt_id": null,
+            "redeemed_epoch": null,
+            "scope": [
+              {
+                "logical_path_prefix": null,
+                "tool_class": "terminal"
+              }
+            ],
+            "state": "issued",
+            "task_id": "rcp-task",
+            "tenant_id": "tenant-a",
+            "terminal_reason": null
+          },
+          "replayed": false,
+          "status": "issued"
+        },
+        "created_at_unix_ms": 1700000000000
+      },
+      {
+        "tenant_id": "tenant-a",
+        "principal_id": "user-a",
+        "operation": "grant_issue",
+        "resource_scope": "migration:rv-rcp-mig",
+        "key": "grant-rcp-rv",
+        "request_fingerprint": "sha256:bacce4bfce852fda7aeeb6964801475cde590076be4e8e0edbbbe749fe7ca0b0",
+        "response": {
+          "grant": {
+            "expires_at_unix_ms": 1700003600000,
+            "grant_id": "grant_559ca4926b2257537a38c4030020fc6c",
+            "grant_version": 1,
+            "issued_at_unix_ms": 1700000000000,
+            "issued_by": "user-a",
+            "migration_id": "rv-rcp-mig",
+            "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78",
+            "policy_version": 7,
+            "redeemed_at_unix_ms": null,
+            "redeemed_attempt_id": null,
+            "redeemed_epoch": null,
+            "scope": [
+              {
+                "logical_path_prefix": null,
+                "tool_class": "terminal"
+              }
+            ],
+            "state": "issued",
+            "task_id": "rcp-task",
+            "tenant_id": "tenant-a",
+            "terminal_reason": null
+          },
+          "replayed": false,
+          "status": "issued"
+        },
+        "created_at_unix_ms": 1700000000000
+      }
+    ],
+    "egress_profiles": []
+  }
+}

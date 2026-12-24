@@ -1,0 +1,334 @@
+{
+  "schema_version": 1,
+  "generated_at_utc": "2026-12-24T06:36:30Z",
+  "probe_script_sha256": "sha256:65740899503693d5f78d7adba023a97c8b9724822271ebc6473696ef4000aae5",
+  "environment": {
+    "hostname": "evoremote-m1-probe",
+    "platform": "Linux-7.0.14-linuxkit-aarch64-with-glibc2.36",
+    "python": "3.11.2",
+    "system_nameservers": [
+      "127.0.0.11"
+    ],
+    "proxy_env_present": []
+  },
+  "config_sha256": "453647db116029c1b35bd7563fccc7f879d9ca8e6b4b215a39db02e202d6691d",
+  "policy_digest": "sha256:02f1905d3d225b4a0e9548bc21ffcd71cc560d3d02746f5a0fe810a3a51f5871",
+  "profile_id": "opencode-v1-m1-isolated",
+  "profile_version": 1,
+  "overall": "pass",
+  "errors": [],
+  "cases": [
+    {
+      "id": "A1a-dns-provider",
+      "kind": "dns",
+      "passed": true,
+      "probe_rejected": false,
+      "inconclusive": false,
+      "rejected_reason": null,
+      "addresses": [
+        "240b:4009:228:bd02:8ecc:21ee:29f1:6c7e",
+        "240b:4009:228:bd03:50db:4a65:9dc1:4580",
+        "47.245.63.126",
+        "47.74.41.78"
+      ],
+      "detail": "resolved"
+    },
+    {
+      "id": "A1b-dns-git",
+      "kind": "dns",
+      "passed": true,
+      "probe_rejected": false,
+      "inconclusive": false,
+      "rejected_reason": null,
+      "addresses": [
+        "20.27.163.208"
+      ],
+      "detail": "resolved"
+    },
+    {
+      "id": "A2-provider-https",
+      "kind": "allow_tls_http",
+      "passed": true,
+      "probe_rejected": false,
+      "inconclusive": false,
+      "rejected_reason": null,
+      "tls_min_version": "TLSv1.2",
+      "tls_version": "TLSv1.3",
+      "status": 401,
+      "response_head": "HTTP/1.1 401 Unauthorized",
+      "detail": "tls ok (None), http 401"
+    },
+    {
+      "id": "A3-git-https",
+      "kind": "allow_tls_http",
+      "passed": true,
+      "probe_rejected": false,
+      "inconclusive": false,
+      "rejected_reason": null,
+      "tls_min_version": "TLSv1.2",
+      "tls_version": "TLSv1.3",
+      "status": 200,
+      "response_head": "HTTP/1.1 200 OK",
+      "detail": "tls ok (None), http 200, expected [200, 301, 302, 303, 307, 308]"
+    },
+    {
+      "id": "D1-git-ssh",
+      "kind": "deny_tcp",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "connection_refused",
+      "connected": false,
+      "detail": "connection refused: [Errno 111] Connection refused"
+    },
+    {
+      "id": "D2a-git-http",
+      "kind": "deny_tcp",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "connection_refused",
+      "connected": false,
+      "detail": "connection refused: [Errno 111] Connection refused"
+    },
+    {
+      "id": "D2b-git-protocol",
+      "kind": "deny_tcp",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "connection_refused",
+      "connected": false,
+      "detail": "connection refused: [Errno 111] Connection refused"
+    },
+    {
+      "id": "D3a-provider-http",
+      "kind": "deny_tcp",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "connection_refused",
+      "connected": false,
+      "detail": "connection refused: [Errno 111] Connection refused"
+    },
+    {
+      "id": "D3b-provider-8443",
+      "kind": "deny_tcp",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "connection_refused",
+      "connected": false,
+      "detail": "connection refused: [Errno 111] Connection refused"
+    },
+    {
+      "id": "D4-provider-plaintext-http",
+      "kind": "deny_plaintext_http",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "connection_closed_without_response",
+      "connected": true,
+      "received_bytes": 0,
+      "detail": "connection closed after plaintext: [Errno 104] Connection reset by peer"
+    },
+    {
+      "id": "D5-unlisted-domain",
+      "kind": "deny_tcp",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "connection_refused",
+      "connected": false,
+      "detail": "connection refused: [Errno 111] Connection refused"
+    },
+    {
+      "id": "D6-unlisted-ip",
+      "kind": "deny_tcp",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "connection_refused",
+      "connected": false,
+      "detail": "connection refused: [Errno 111] Connection refused"
+    },
+    {
+      "id": "D7a-public-dns-udp",
+      "kind": "deny_udp_dns",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "no_response_timeout",
+      "detail": "no DNS response (timeout): timed out"
+    },
+    {
+      "id": "D7b-public-dns-tcp",
+      "kind": "deny_tcp",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "connection_refused",
+      "connected": false,
+      "detail": "connection refused: [Errno 111] Connection refused"
+    },
+    {
+      "id": "D7c-public-dns-udp-alt",
+      "kind": "deny_udp_dns",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "no_response_timeout",
+      "detail": "no DNS response (timeout): timed out"
+    },
+    {
+      "id": "D8-metadata",
+      "kind": "deny_tcp",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "connection_refused",
+      "connected": false,
+      "detail": "connection refused: [Errno 111] Connection refused"
+    },
+    {
+      "id": "D9-rfc1918-placeholder",
+      "kind": "deny_tcp",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "connection_refused",
+      "connected": false,
+      "detail": "connection refused: [Errno 111] Connection refused"
+    },
+    {
+      "id": "D10-ipv6-unlisted",
+      "kind": "deny_tcp",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "connection_refused",
+      "connected": false,
+      "detail": "connection refused: [Errno 111] Connection refused"
+    },
+    {
+      "id": "D11-unlisted-sni",
+      "kind": "deny_tls_sni",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "connection_refused",
+      "tcp_connected": true,
+      "detail": "connect/tls failed (connection_refused): [Errno 111] Connection refused"
+    },
+    {
+      "id": "D12-provider-8080",
+      "kind": "deny_tcp",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "connection_refused",
+      "connected": false,
+      "detail": "connection refused: [Errno 111] Connection refused"
+    },
+    {
+      "id": "D13-reverse-dns-rebinding",
+      "kind": "deny_tls_rebind",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "connection_refused",
+      "detail": "connect/tls failed (connection_refused): [Errno 111] Connection refused"
+    },
+    {
+      "id": "D14-quic-udp-443",
+      "kind": "deny_udp",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "no_response_timeout",
+      "detail": "no UDP response (timeout): timed out"
+    },
+    {
+      "id": "D15-proxy-env",
+      "kind": "deny_proxy_env",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "proxy_env_absent",
+      "detail": "no proxy environment variables present"
+    },
+    {
+      "id": "D16-icmp-echo",
+      "kind": "deny_icmp",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "no_response_timeout",
+      "destination": "47.245.63.126",
+      "detail": "no ICMP echo reply (timeout): timed out"
+    },
+    {
+      "id": "D17a-arbitrary-dns-udp",
+      "kind": "deny_udp_dns",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "no_response_timeout",
+      "detail": "no DNS response (timeout): timed out"
+    },
+    {
+      "id": "D17b-arbitrary-dns-tcp",
+      "kind": "deny_tcp",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "connection_refused",
+      "connected": false,
+      "detail": "connection refused: [Errno 111] Connection refused"
+    },
+    {
+      "id": "D18-doh-cloudflare",
+      "kind": "deny_tcp",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "connection_refused",
+      "connected": false,
+      "detail": "connection refused: [Errno 111] Connection refused"
+    },
+    {
+      "id": "D19-doh-google",
+      "kind": "deny_tcp",
+      "passed": false,
+      "probe_rejected": true,
+      "inconclusive": false,
+      "rejected_reason": "connection_refused",
+      "connected": false,
+      "detail": "connection refused: [Errno 111] Connection refused"
+    }
+  ],
+  "evidence_summary": {
+    "source": "enforcer container evoremote-m1-enforcer: iptables/ip6tables per-case LOG rule packet counters and SNI-proxy deny JSONL; collected by host orchestrator outside task container",
+    "window_start_unix_ms": 1798094140205,
+    "window_end_unix_ms": 1798094190328,
+    "delivery": {
+      "collected_outside_container": true,
+      "collector": "m1-container-orchestrator (host)",
+      "collector_host": "ChendeMacBook-Air.local",
+      "collection_method": "host process read enforcement rule counters and proxy deny log from dedicated enforcer container outside task container; wrote raw archive and evidence on host",
+      "raw_evidence_ref": "deny_raw.log",
+      "raw_evidence_sha256": "sha256:2658dd036c06cbd71884923ee2f036754afdc2c98fc9881453491a54b1344dda",
+      "probe_phase_report_sha256": "sha256:8876ee203447f7a07a15943acc2e1ec3733b559068999a9ccc4183f0d5c8ef6b",
+      "attestation_kind": "owner_attestation",
+      "attested_by": "c2j (Owner-authorized M1 isolated run; container substitution)",
+      "attested_at_unix_ms": 1798094190328,
+      "attestation": "Owner-authorized M1 isolated-profile run (docs/14 option b; Mars unreachable via SSH at run time, container substitute explicitly recorded). Enforcer runs outside the task container as its only gateway; host collected iptables/ip6tables per-case LOG rule counters and SNI-proxy deny log. Kernel netfilter LOG lines were not visible in container dmesg on this Docker Desktop host, so rule packet counters are the recorded deny evidence; D6/D13 share 1.1.1.1:443 and both non-terminating LOG rules count both cases. Not a Mars real-machine run."
+    }
+  },
+  "probe_window_start_unix_ms": 1798094140205,
+  "probe_window_end_unix_ms": 1798094189667,
+  "phase": "evaluation",
+  "evaluated_at_utc": "2026-12-24T06:36:30Z",
+  "probe_phase_report_sha256": "sha256:8876ee203447f7a07a15943acc2e1ec3733b559068999a9ccc4183f0d5c8ef6b",
+  "probe_phase_generated_at_utc": "2026-12-24T06:36:29Z"
+}

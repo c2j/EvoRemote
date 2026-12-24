@@ -1,0 +1,10 @@
+{
+  "collector_host": "ChendeMacBook-Air.local",
+  "task_hostname": "evoremote-m1-probe",
+  "probe_start": 1798094140205,
+  "probe_end": 1798094189667,
+  "evidence_window": [
+    1798094140205,
+    1798094190328
+  ]
+}

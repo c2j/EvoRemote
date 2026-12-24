@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "recorded_at": "2026-12-24",
+  "procedure": "For each mutation: apply patch to the working source, run the targeted approval test(s), record failing test logs, restore original source from backup, verify SHA-256 restored to original. All mutations were injected and reverted before commit; final source hashes below.",
+  "source_hashes": {
+    "crates/evoremote-controller/src/approval.rs": {
+      "original": "bcf7ec1115f8f1c8ef2c162bd4fe42a33962894962badd28c21bd7554ef82214",
+      "restored": "bcf7ec1115f8f1c8ef2c162bd4fe42a33962894962badd28c21bd7554ef82214"
+    },
+    "crates/evoremote-controller/src/execution.rs": {
+      "original": "024db3302f984aa894814edd52969e5eb490fbbf674227b5a123c73f9f4e9968",
+      "restored": "024db3302f984aa894814edd52969e5eb490fbbf674227b5a123c73f9f4e9968"
+    }
+  },
+  "mutations": [
+    {
+      "id": "m1",
+      "name": "settle requires current_fence (removes immutable lease.fence_token exception)",
+      "target_source": "crates/evoremote-controller/src/approval.rs",
+      "patch": "experiments/m1/results/mutations/m1-settle-current-fence.patch",
+      "patch_sha256": "0365e74b23073d9e20fea32f9d420a4be13a73a705d8d930924f09710e9097d6",
+      "target_tests": [
+        "approval::tests::lease_begin_revoke_settle_exception_and_expiry_enforcement",
+        "runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout"
+      ],
+      "logs": [
+        "experiments/m1/results/mutations/m1-unit-failure.log",
+        "experiments/m1/results/mutations/m1-integration-failure.log"
+      ],
+      "observed": "Unit test fails ApprovalError fence_mismatch (MUTATION: settle requires current_fence); integration test gets 409 fence_mismatch where 200 expected. Caught."
+    },
+    {
+      "id": "m2",
+      "name": "runtime decision matrix disables revoked-grant precedence",
+      "target_source": "crates/evoremote-controller/src/approval.rs",
+      "patch": "experiments/m1/results/mutations/m2-runtime-revoked-disabled.patch",
+      "patch_sha256": "4949a1d458ba9ac76e636ce7d9203902e2290777d5a2cf4b5ce391c52f47ccfd",
+      "target_tests": [
+        "approval::tests::runtime_decision_matrix_distinguishes_disabled_undeclared_denied_revoked_fingerprint_pending",
+        "runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout"
+      ],
+      "logs": [
+        "experiments/m1/results/mutations/m2-unit-failure.log",
+        "experiments/m1/results/mutations/m2-integration-failure.log"
+      ],
+      "observed": "Unit test left=('invalid', Some('fingerprint_changed')) vs right=('revoked', Some('revoked')); integration test expected 409 got 200 pending. Caught."
+    },
+    {
+      "id": "m3",
+      "name": "human answer stale_grant_version check disabled",
+      "target_source": "crates/evoremote-controller/src/execution.rs",
+      "patch": "experiments/m1/results/mutations/m3-answer-stale-grant-version-disabled.patch",
+      "patch_sha256": "b15921234602539bad20f7121d86abe84c7b03c17b9d7aa79b65a99623e1c7f1",
+      "target_tests": [
+        "human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding",
+        "approvals_reject_stale_expired_and_unknown_answers_and_are_audited"
+      ],
+      "logs": [
+        "experiments/m1/results/mutations/m3-integration-failure.log",
+        "experiments/m1/results/mutations/m3-legacy-failure.log"
+      ],
+      "observed": "Both integration tests expect 409 approval_rejected with reason stale_grant_version; mutated call returns 200 answering the stale request. Caught."
+    }
+  ],
+  "result": {
+    "mutations_total": 3,
+    "mutations_caught": 3,
+    "all_caught": true,
+    "requirement_minimum": 3
+  }
+}

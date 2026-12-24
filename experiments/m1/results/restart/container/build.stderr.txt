@@ -1,0 +1,67 @@
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded cfg-if v1.0.5
+  Downloaded cpufeatures v0.2.17
+  Downloaded version_check v0.9.5
+  Downloaded generic-array v0.14.7
+  Downloaded block-buffer v0.10.4
+  Downloaded crypto-common v0.1.7
+  Downloaded quote v1.0.47
+  Downloaded zmij v1.0.23
+  Downloaded itoa v1.0.19
+  Downloaded sha2 v0.10.9
+  Downloaded digest v0.10.7
+  Downloaded serde_core v1.0.230
+  Downloaded memchr v2.8.4
+  Downloaded serde_derive v1.0.230
+  Downloaded proc-macro2 v1.0.107
+  Downloaded unicode-ident v1.0.27
+  Downloaded serde v1.0.230
+  Downloaded serde_json v1.0.157
+  Downloaded typenum v1.20.1
+  Downloaded syn v3.0.10
+  Downloaded libc v0.2.191
+   Compiling proc-macro2 v1.0.107
+   Compiling version_check v0.9.5
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling typenum v1.20.1
+   Compiling serde_core v1.0.230
+   Compiling zmij v1.0.23
+   Compiling libc v0.2.191
+   Compiling serde v1.0.230
+   Compiling serde_json v1.0.157
+   Compiling itoa v1.0.19
+   Compiling generic-array v0.14.7
+   Compiling memchr v2.8.4
+   Compiling cfg-if v1.0.5
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling syn v3.0.10
+   Compiling digest v0.10.7
+   Compiling cpufeatures v0.2.17
+   Compiling sha2 v0.10.9
+   Compiling serde_derive v1.0.230
+   Compiling evoremote-protocol v0.1.0 (/src/crates/evoremote-protocol)
+   Compiling evoremote-controller v0.1.0 (/src/crates/evoremote-controller)
+   Compiling evoremote-runner v0.1.0 (/src/crates/evoremote-runner)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 15.58s
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling serde_core v1.0.230
+   Compiling libc v0.2.191
+   Compiling zmij v1.0.23
+   Compiling serde_json v1.0.157
+   Compiling serde v1.0.230
+   Compiling generic-array v0.14.7
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling digest v0.10.7
+   Compiling syn v3.0.10
+   Compiling cpufeatures v0.2.17
+   Compiling sha2 v0.10.9
+   Compiling serde_derive v1.0.230
+   Compiling evoremote-protocol v0.1.0 (/src/crates/evoremote-protocol)
+   Compiling evoremote-controller v0.1.0 (/src/crates/evoremote-controller)
+   Compiling evoremote-runner v0.1.0 (/src/crates/evoremote-runner)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.79s

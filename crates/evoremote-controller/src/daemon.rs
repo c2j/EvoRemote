@@ -37,11 +37,16 @@ pub const EXTERNAL_ROUTES: &[&str] = &[
     "POST /v1/migrations/{id}/source-release",
     "POST /v1/migrations/{id}/commit",
     "POST /v1/migrations/{id}/abort",
+    "POST /v1/migrations/{id}/grant",
+    "POST /v1/migrations/{id}/grant/revoke",
+    "POST /v1/migrations/{id}/grant/tighten",
     "GET /v1/tasks/{id}",
     "GET /v1/tasks/{id}/events",
     "POST /v1/tasks/{id}/messages",
     "POST /v1/tasks/{id}/cancel",
     "POST /v1/tasks/{id}/approvals/{approval}/answer",
+    "GET /v1/tasks/{id}/attempts/{attempt}/barrier",
+    "POST /v1/tasks/{id}/lease-timeout-sweep",
     "POST /v1/tasks/{id}/reverse-migrations",
     "POST /v1/control-sessions",
     "POST /v1/control-sessions/{id}/close",
@@ -58,6 +63,8 @@ pub const INTERNAL_RUNNER_ROUTES: &[&str] = &[
     "POST /internal/runners/{id}/events",
     "POST /internal/runners/{id}/cancel-status",
     "POST /internal/runners/{id}/approvals",
+    "POST /internal/runners/{id}/leases/{lease}/begin",
+    "POST /internal/runners/{id}/leases/{lease}/settle",
     "GET /internal/runners/{id}/freeze-report",
     "POST /internal/runners/{id}/source-unfreeze",
 ];
@@ -68,6 +75,7 @@ pub struct DaemonConfig {
     pub allow_non_loopback: bool,
     device_tokens: Vec<(String, DevicePrincipal)>,
     pairing_tokens: Vec<(String, TenantId)>,
+    egress_profiles: Vec<(String, String, String, bool)>,
     clock: Option<Clock>,
 }
 
@@ -79,6 +87,7 @@ impl DaemonConfig {
             allow_non_loopback: false,
             device_tokens: Vec::new(),
             pairing_tokens: Vec::new(),
+            egress_profiles: Vec::new(),
             clock: None,
         }
     }
@@ -109,6 +118,21 @@ impl DaemonConfig {
 
     pub fn add_pairing_token(&mut self, token: impl Into<String>, tenant_id: TenantId) {
         self.pairing_tokens.push((token.into(), tenant_id));
+    }
+
+    pub fn add_egress_profile(
+        &mut self,
+        profile_id: impl Into<String>,
+        policy_digest: impl Into<String>,
+        adapter: impl Into<String>,
+        lease_begin_supported: bool,
+    ) {
+        self.egress_profiles.push((
+            profile_id.into(),
+            policy_digest.into(),
+            adapter.into(),
+            lease_begin_supported,
+        ));
     }
 
     pub fn with_clock(mut self, clock: Clock) -> Self {
@@ -171,11 +195,14 @@ impl RunningDaemon {
         if !config.bind.ip().is_loopback() && !config.allow_non_loopback {
             return Err(DaemonError::NonLoopbackBindDenied);
         }
-        let authority = match config.clock {
+        let mut authority = match config.clock {
             Some(clock) => Authority::open_with_clock(config.data_path, clock),
             None => Authority::open(config.data_path),
         }
         .map_err(|error| DaemonError::Authority(error.to_string()))?;
+        for (profile_id, digest, adapter, supported) in &config.egress_profiles {
+            authority.register_egress_profile(profile_id, digest, adapter, *supported);
+        }
         let started_at_unix_ms = authority.now();
         let devices = config
             .device_tokens
@@ -771,6 +798,45 @@ fn route_inner(state: &AppState, request: &HttpRequest) -> Result<HttpResponse, 
                 )?;
                 return Ok(HttpResponse::json(200, &value));
             }
+            ("POST", ["grant"]) => {
+                let device = authenticate_device(&request.headers, &state.devices)?;
+                let envelope: ControlRequest<GrantIssueBody> = parse_control(&request.body)?;
+                check_any_migration_scope(&envelope, &migration_id)?;
+                let mut guard = state.authority.lock().unwrap();
+                let value = guard.issue_grant(
+                    &device,
+                    &migration_id,
+                    envelope.idempotency_key.as_ref(),
+                    envelope.body,
+                )?;
+                return Ok(HttpResponse::json(200, &value));
+            }
+            ("POST", ["grant", "revoke"]) => {
+                let device = authenticate_device(&request.headers, &state.devices)?;
+                let envelope: ControlRequest<GrantRevokeBody> = parse_control(&request.body)?;
+                check_any_migration_scope(&envelope, &migration_id)?;
+                let mut guard = state.authority.lock().unwrap();
+                let value = guard.revoke_grant(
+                    &device,
+                    &migration_id,
+                    envelope.idempotency_key.as_ref(),
+                    envelope.body,
+                )?;
+                return Ok(HttpResponse::json(200, &value));
+            }
+            ("POST", ["grant", "tighten"]) => {
+                let device = authenticate_device(&request.headers, &state.devices)?;
+                let envelope: ControlRequest<GrantTightenBody> = parse_control(&request.body)?;
+                check_any_migration_scope(&envelope, &migration_id)?;
+                let mut guard = state.authority.lock().unwrap();
+                let value = guard.tighten_grant_policy(
+                    &device,
+                    &migration_id,
+                    envelope.idempotency_key.as_ref(),
+                    envelope.body,
+                )?;
+                return Ok(HttpResponse::json(200, &value));
+            }
             _ => {}
         }
     }
@@ -890,7 +956,26 @@ fn route_inner(state: &AppState, request: &HttpRequest) -> Result<HttpResponse, 
                 let envelope: ControlRequest<AnswerApprovalBody> = parse_control(&request.body)?;
                 check_any_task_scope(&envelope, &task_id)?;
                 let mut guard = state.authority.lock().unwrap();
-                let value = guard.answer_approval(&device, &task_id, &approval_id, envelope.body)?;
+                let value = guard.answer_approval_with_key(
+                    &device,
+                    &task_id,
+                    &approval_id,
+                    envelope.body,
+                    envelope.idempotency_key.as_ref(),
+                )?;
+                return Ok(HttpResponse::json(200, &value));
+            }
+            ("GET", ["attempts", attempt, "barrier"]) => {
+                let device = authenticate_device(&request.headers, &state.devices)?;
+                let attempt_id: evoremote_protocol::AttemptId = parse_id(attempt)?;
+                let guard = state.authority.lock().unwrap();
+                let value = guard.attempt_barriers(&device, &task_id, &attempt_id)?;
+                return Ok(HttpResponse::json(200, &value));
+            }
+            ("POST", ["lease-timeout-sweep"]) => {
+                let device = authenticate_device(&request.headers, &state.devices)?;
+                let mut guard = state.authority.lock().unwrap();
+                let value = guard.sweep_lease_timeouts(&device, &task_id)?;
                 return Ok(HttpResponse::json(200, &value));
             }
             _ => {}
@@ -994,6 +1079,18 @@ fn route_inner(state: &AppState, request: &HttpRequest) -> Result<HttpResponse, 
                 ("POST", ["approvals"]) => {
                     let body: CreateApprovalBody = parse_internal(&request.body)?;
                     let value = guard.create_approval(&runner, body)?;
+                    return Ok(HttpResponse::json(200, &value));
+                }
+                ("POST", ["leases", lease_id, "begin"]) => {
+                    let body: LeaseBeginBody = parse_internal(&request.body)?;
+                    let lease_id = percent_decode(lease_id)?;
+                    let value = guard.begin_lease(&runner, &lease_id, body)?;
+                    return Ok(HttpResponse::json(200, &value));
+                }
+                ("POST", ["leases", lease_id, "settle"]) => {
+                    let body: LeaseSettleBody = parse_internal(&request.body)?;
+                    let lease_id = percent_decode(lease_id)?;
+                    let value = guard.settle_lease(&runner, &lease_id, body)?;
                     return Ok(HttpResponse::json(200, &value));
                 }
                 ("POST", ["source-unfreeze"]) => {

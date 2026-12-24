@@ -95,6 +95,12 @@ pub struct ReadyCredential {
     pub issued_epoch: u64,
     pub issued_at_unix_ms: u64,
     pub expires_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_digest: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +121,10 @@ pub struct RecoveryCredential {
 #[serde(deny_unknown_fields)]
 pub struct CommitBody {
     pub ready_credential: ReadyCredential,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_version: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,6 +255,50 @@ pub struct AnswerApprovalBody {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct GrantIssueBody {
+    pub scope: Vec<ApprovalScope>,
+    pub ttl_seconds: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantRevokeBody {
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantTightenBody {
+    pub approval_policy: serde_json::Value,
+    pub policy_version: u64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseBeginBody {
+    pub task_id: TaskId,
+    pub attempt_id: AttemptId,
+    pub execution_epoch: u64,
+    pub fence_token: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<crate::IdempotencyKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseSettleBody {
+    pub task_id: TaskId,
+    pub attempt_id: AttemptId,
+    pub execution_epoch: u64,
+    pub fence_token: u64,
+    pub settlement: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<crate::IdempotencyKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateApprovalBody {
     pub approval_id: crate::ApprovalId,
     pub task_id: TaskId,
@@ -255,6 +309,8 @@ pub struct CreateApprovalBody {
     pub description: String,
     pub options: Vec<ApprovalOption>,
     pub expires_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<crate::IdempotencyKey>,
 }
 
 // ---------------------------------------------------------------------------
@@ -309,6 +365,8 @@ pub struct PolicyCategory {
     pub digest: String,
     pub policy_version: u64,
     pub requested_host_invoke: Vec<HostInvokeRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_policy: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

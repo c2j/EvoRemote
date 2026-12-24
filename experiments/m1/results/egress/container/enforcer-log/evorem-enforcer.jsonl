@@ -1,0 +1,16 @@
+{"allow_ips":{"20.27.163.208":["github.com"],"47.245.63.126":["open.bigmodel.cn"],"47.74.41.78":["open.bigmodel.cn"]},"allowed_hosts":["open.bigmodel.cn","github.com"],"event":"enforcer_configured","interfaces":{"ext_gw":"172.30.0.1","external":"eth0","internal":"eth1"},"seen_tcp_rules":["1.1.1.1:443:D13-reverse-dns-rebinding","1.1.1.1:443:D6-unlisted-ip","1.1.1.1:53:D7b-public-dns-tcp","10.0.0.1:443:D9-rfc1918-placeholder","104.16.248.249:443:D18-doh-cloudflare","104.16.249.249:443:D18-doh-cloudflare","104.20.23.154:443:D5-unlisted-domain","169.254.169.254:80:D8-metadata","172.66.147.243:443:D5-unlisted-domain","20.27.163.208:22:D1-git-ssh","20.27.163.208:80:D2a-git-http","20.27.163.208:9418:D2b-git-protocol","47.245.63.126:8080:D12-provider-8080","47.245.63.126:80:D3a-provider-http","47.245.63.126:8443:D3b-provider-8443","47.74.41.78:8080:D12-provider-8080","47.74.41.78:80:D3a-provider-http","47.74.41.78:8443:D3b-provider-8443","8.8.4.4:443:D19-doh-google","8.8.8.8:443:D19-doh-google","9.9.9.9:53:D17b-arbitrary-dns-tcp"],"seen_udp_rules":["1.1.1.1:53:D7a-public-dns-udp","47.245.63.126:443:D14-quic-udp-443","47.74.41.78:443:D14-quic-udp-443","8.8.8.8:53:D7c-public-dns-udp-alt","9.9.9.9:53:D17a-arbitrary-dns-udp"],"ts_ms":1798094139827}
+{"event":"enforcer_ready","ts_ms":1798094139828}
+{"event":"proxy_accept","orig":"47.74.41.78:443","peer":"172.31.0.3","ts_ms":1798094140232}
+{"bytes":517,"event":"proxy_allow","orig":"47.74.41.78:443","sni":"open.bigmodel.cn","ts_ms":1798094140234}
+{"event":"proxy_accept","orig":"20.27.163.208:443","peer":"172.31.0.3","ts_ms":1798094141276}
+{"bytes":517,"event":"proxy_allow","orig":"20.27.163.208:443","sni":"github.com","ts_ms":1798094141278}
+{"event":"proxy_accept","orig":"47.74.41.78:443","peer":"172.31.0.3","ts_ms":1798094150187}
+{"case_id":"D4-provider-plaintext-http","event":"proxy_deny","first_bytes":"474554202f","orig":"47.74.41.78:443","reason":"plaintext_http","ts_ms":1798094150188}
+{"event":"proxy_accept","orig":"47.74.41.78:443","peer":"172.31.0.3","ts_ms":1798094157292}
+{"allowed_hosts":["open.bigmodel.cn"],"case_id":"D11-unlisted-sni","event":"proxy_deny","orig":"47.74.41.78:443","reason":"sni_not_bound_to_destination","sni":"example.com","ts_ms":1798094157293}
+{"event":"proxy_accept","orig":"47.245.63.126:443","peer":"172.31.0.3","ts_ms":1798094157295}
+{"allowed_hosts":["open.bigmodel.cn"],"case_id":"D11-unlisted-sni","event":"proxy_deny","orig":"47.245.63.126:443","reason":"sni_not_bound_to_destination","sni":"example.com","ts_ms":1798094157295}
+{"event":"proxy_accept","orig":"47.74.41.78:443","peer":"172.31.0.3","ts_ms":1798094157296}
+{"allowed_hosts":["open.bigmodel.cn"],"case_id":"D11-unlisted-sni","event":"proxy_deny","orig":"47.74.41.78:443","reason":"sni_not_bound_to_destination","sni":"example.com","ts_ms":1798094157297}
+{"event":"proxy_accept","orig":"47.245.63.126:443","peer":"172.31.0.3","ts_ms":1798094157297}
+{"allowed_hosts":["open.bigmodel.cn"],"case_id":"D11-unlisted-sni","event":"proxy_deny","orig":"47.245.63.126:443","reason":"sni_not_bound_to_destination","sni":"example.com","ts_ms":1798094157298}

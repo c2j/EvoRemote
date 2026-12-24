@@ -1,0 +1,24 @@
+   Compiling evoremote-controller v0.1.0 (/Users/c2j/orca/workspaces/EvoRemote/m1-run/crates/evoremote-controller)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.00s
+     Running tests/e2_controller.rs (target/debug/build/evoremote-controller/fa292d66daa2883f/out/e2_controller-fa292d66daa2883f)
+
+running 1 test
+test human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding ... FAILED
+
+failures:
+
+---- human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding stdout ----
+
+thread 'human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding' (9037819) panicked at crates/evoremote-controller/tests/e2_controller.rs:160:9:
+assertion `left == right` failed: unexpected status 200 body={"answered":true,"approval_id":"am-reject","decision_kind":"human_answered","lease":{"approval_id":"am-reject","attempt_id":"am-tgt-attempt","begun_at_unix_ms":null,"decision_kind":"human_answered","execution_epoch":2,"expires_at_unix_ms":1700000060000,"fence_token":1,"grant_id":"grant_0bb5058dbf727447d4e5f462a0194b0f","grant_version":1,"issued_at_unix_ms":1700000000000,"lease_id":"lease_fde9f84442704403a9f2a0e23484b513","lease_scope":{"logical_path_prefix":null,"tool_class":"browser"},"migration_id":"am-mig","option_fingerprint":"sha256:7749c0ee57cd99398572b9e0114cf993aaf17e83771a4345a0bcaf5795417e11","option_id":"approve","outstanding_timeout_at_unix_ms":null,"policy_digest":"sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78","policy_version":7,"revoke_requested_at_unix_ms":null,"settled_at_unix_ms":null,"settlement":null,"state":"issued","task_id":"am-task","tenant_id":"tenant-a","unknown_effect_review_id":null},"option_id":"approve","replayed":false,"state":"approved"}
+  left: 200
+ right: 409
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 30 filtered out; finished in 0.33s
+
+error: test failed, to rerun pass `-p evoremote-controller --test e2_controller`

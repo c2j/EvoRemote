@@ -117,6 +117,21 @@ impl TestEnv {
     fn start(&self) -> RunningDaemon {
         RunningDaemon::start(self.config()).expect("start daemon")
     }
+
+    fn lease_config(&self) -> DaemonConfig {
+        let mut config = self.config();
+        config.add_egress_profile(
+            evoremote_controller::approval::M1_EGRESS_PROFILE_ID,
+            evoremote_controller::approval::M1_EGRESS_POLICY_DIGEST,
+            "test-lease-adapter",
+            true,
+        );
+        config
+    }
+
+    fn start_lease(&self) -> RunningDaemon {
+        RunningDaemon::start(self.lease_config()).expect("start daemon")
+    }
 }
 
 impl Drop for TestEnv {
@@ -296,6 +311,33 @@ fn internal_get(addr: SocketAddr, runner_token: &str, path: &str) -> Resp {
 // (legal defaults), explicit tool_call segment and aligned barrier.
 // ---------------------------------------------------------------------------
 
+fn sample_approval_policy() -> Value {
+    json!({
+        "schema_version": 1,
+        "default_decision": "require_approval",
+        "tools": [
+            {"tool_class": "terminal", "logical_path_prefix": null, "decision": "pre_grantable"},
+            {"tool_class": "browser", "logical_path_prefix": null, "decision": "requires_approval"},
+            {"tool_class": "network", "logical_path_prefix": null, "decision": "denied"}
+        ],
+        "network": {
+            "egress_profile_id": "opencode-v1-m1-isolated",
+            "egress_policy_digest": "sha256:02f1905d3d225b4a0e9548bc21ffcd71cc560d3d02746f5a0fe810a3a51f5871"
+        },
+        "grant_policy": {"max_ttl_seconds": 3600},
+        "resources": {"max_wall_clock_seconds": 3600, "max_tool_calls": 100}
+    })
+}
+
+fn sample_policy_digest() -> String {
+    let value = sample_approval_policy();
+    let policy = evoremote_controller::approval::parse_bounded_policy(
+        &serde_json::to_vec(&value).unwrap(),
+    )
+    .expect("sample approval policy valid");
+    evoremote_controller::approval::policy_digest(&policy).expect("sample policy digest")
+}
+
 fn sample_package() -> Value {
     let capture = "capture-1";
     let workspace_digest = digest("workspace-1");
@@ -332,9 +374,10 @@ fn sample_package() -> Value {
         },
         "policy": {
             "authority": AUTHORITY_POLICY,
-            "digest": digest("policy-1"),
+            "digest": sample_policy_digest(),
             "policy_version": POLICY_VERSION,
-            "requested_host_invoke": []
+            "requested_host_invoke": [],
+            "approval_policy": sample_approval_policy()
         },
         "events": {
             "authority": AUTHORITY_EVENTS,
@@ -380,6 +423,8 @@ struct ReadyFlow {
     ready_credential: Value,
     target_token: String,
     package_bytes: Vec<u8>,
+    grant_id: String,
+    grant_version: u64,
 }
 
 fn create_migration(
@@ -500,6 +545,31 @@ fn validate_migration(addr: SocketAddr, token: &str, migration_id: &str) -> Resp
     )
 }
 
+fn issue_grant_req(
+    addr: SocketAddr,
+    token: &str,
+    task_id: &str,
+    migration_id: &str,
+    prefix: &str,
+) -> Resp {
+    post_control(
+        addr,
+        token,
+        &format!("/v1/migrations/{migration_id}/grant"),
+        control_envelope(
+            json!({
+                "scope": [{"tool_class": "terminal", "logical_path_prefix": null}],
+                "ttl_seconds": 3600
+            }),
+            Some(&format!("grant-{prefix}")),
+            Some(task_id),
+            Some(migration_id),
+            None,
+            None,
+        ),
+    )
+}
+
 fn ready_flow(
     addr: SocketAddr,
     token: &str,
@@ -522,6 +592,21 @@ fn ready_flow(
     );
     let credential = validated.json["ready_credential"].clone();
     assert!(credential.is_object(), "missing ready credential: {}", validated.text);
+    let grant = issue_grant_req(
+        addr,
+        token,
+        &format!("{prefix}-task"),
+        &migration_id,
+        prefix,
+    );
+    grant.assert_ok();
+    let grant_id = grant.json["grant"]["grant_id"]
+        .as_str()
+        .expect("grant id")
+        .to_owned();
+    let grant_version = grant.json["grant"]["grant_version"]
+        .as_u64()
+        .expect("grant version");
     let target_runner_id = format!("{prefix}-target");
     let target_token = register_runner(addr, pairing_token, &target_runner_id);
     ReadyFlow {
@@ -540,6 +625,8 @@ fn ready_flow(
         ready_credential: credential,
         target_token,
         package_bytes: bytes,
+        grant_id,
+        grant_version,
     }
 }
 
@@ -591,7 +678,11 @@ fn commit_req(
         token,
         &format!("/v1/migrations/{}/commit", flow.migration_id),
         control_envelope(
-            json!({"ready_credential": credential}),
+            json!({
+                "ready_credential": credential,
+                "grant_id": flow.grant_id,
+                "grant_version": flow.grant_version
+            }),
             Some(idempotency_key),
             None,
             None,
@@ -923,6 +1014,21 @@ fn prepare_reverse_flow(
     validated.assert_ok();
     let ready_credential = validated.json["ready_credential"].clone();
     assert!(ready_credential.is_object(), "{}", validated.text);
+    let grant = issue_grant_req(
+        addr,
+        token,
+        &forward.task_id,
+        &migration_id,
+        prefix,
+    );
+    grant.assert_ok();
+    let grant_id = grant.json["grant"]["grant_id"]
+        .as_str()
+        .expect("grant id")
+        .to_owned();
+    let grant_version = grant.json["grant"]["grant_version"]
+        .as_u64()
+        .expect("grant version");
     let target_token = register_runner(addr, pairing_token, &target_runner_id);
     ReadyFlow {
         prefix: prefix.to_owned(),
@@ -940,8 +1046,12 @@ fn prepare_reverse_flow(
         ready_credential,
         target_token,
         package_bytes: bytes,
+        grant_id,
+        grant_version,
     }
 }
+
+static APPROVAL_KEY_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn create_approval_req(
     addr: SocketAddr,
@@ -954,6 +1064,10 @@ fn create_approval_req(
     grant_version: u64,
     expires_at_unix_ms: u64,
 ) -> Resp {
+    let key = format!(
+        "create-{approval_id}-{}",
+        APPROVAL_KEY_COUNTER.fetch_add(1, Ordering::SeqCst)
+    );
     internal_post(
         addr,
         runner_token,
@@ -964,13 +1078,14 @@ fn create_approval_req(
             "attempt_id": attempt_id,
             "execution_epoch": epoch,
             "grant_version": grant_version,
-            "scope": {"tool_class": "terminal", "logical_path_prefix": null},
+            "scope": {"tool_class": "browser", "logical_path_prefix": null},
             "description": "install package",
             "options": [
-                {"option_id": "approve", "label": "Approve"},
-                {"option_id": "reject", "label": "Reject"},
+                {"option_id": "approve", "label": "Approve", "kind": "allow_once"},
+                {"option_id": "reject", "label": "Reject", "kind": "reject_once"},
             ],
             "expires_at_unix_ms": expires_at_unix_ms,
+            "idempotency_key": key,
         }),
     )
 }
@@ -985,6 +1100,10 @@ fn answer_approval_req(
     attempt_id: &str,
     grant_version: u64,
 ) -> Resp {
+    let key = format!(
+        "answer-{approval_id}-{}",
+        APPROVAL_KEY_COUNTER.fetch_add(1, Ordering::SeqCst)
+    );
     post_control(
         addr,
         token,
@@ -996,7 +1115,7 @@ fn answer_approval_req(
                 "attempt_id": attempt_id,
                 "grant_version": grant_version,
             }),
-            None,
+            Some(&key),
             Some(task_id),
             None,
             None,
@@ -2008,6 +2127,8 @@ impl ReadyFlow {
             ready_credential: self.ready_credential.clone(),
             target_token: self.target_token.clone(),
             package_bytes: self.package_bytes.clone(),
+            grant_id: self.grant_id.clone(),
+            grant_version: self.grant_version,
         }
     }
 }
@@ -3119,17 +3240,17 @@ fn approvals_reject_stale_expired_and_unknown_answers_and_are_audited() {
         "appr-1",
         2,
         &flow.target_attempt_id,
-        3,
+        flow.grant_version,
         now + 60_000,
     );
     created.assert_ok();
     assert_eq!(created.json["status"], "pending");
 
     let cases = [
-        ("stale_epoch", 1, flow.target_attempt_id.as_str(), 3, "approve"),
-        ("stale_attempt", 2, "other-attempt", 3, "approve"),
-        ("stale_grant_version", 2, flow.target_attempt_id.as_str(), 2, "approve"),
-        ("unknown_option", 2, flow.target_attempt_id.as_str(), 3, "maybe"),
+        ("stale_epoch", 1, flow.target_attempt_id.as_str(), flow.grant_version, "approve"),
+        ("stale_attempt", 2, "other-attempt", flow.grant_version, "approve"),
+        ("stale_grant_version", 2, flow.target_attempt_id.as_str(), flow.grant_version + 1, "approve"),
+        ("unknown_option", 2, flow.target_attempt_id.as_str(), flow.grant_version, "maybe"),
     ];
     for (reason, epoch, attempt, grant_version, option) in cases {
         let rejected = answer_approval_req(
@@ -3164,7 +3285,7 @@ fn approvals_reject_stale_expired_and_unknown_answers_and_are_audited() {
         "approve",
         2,
         &flow.target_attempt_id,
-        3,
+        flow.grant_version,
     );
     answered.assert_ok();
     assert_eq!(answered.json["answered"], true);
@@ -3177,7 +3298,7 @@ fn approvals_reject_stale_expired_and_unknown_answers_and_are_audited() {
         "reject",
         2,
         &flow.target_attempt_id,
-        3,
+        flow.grant_version,
     );
     answered_again.assert_error(409, "approval_rejected");
     assert_eq!(answered_again.json["details"]["reason"], "already_answered");
@@ -3190,7 +3311,7 @@ fn approvals_reject_stale_expired_and_unknown_answers_and_are_audited() {
         "appr-2",
         2,
         &flow.target_attempt_id,
-        1,
+        flow.grant_version,
         env.now() + 100,
     );
     expiring.assert_ok();
@@ -3203,7 +3324,7 @@ fn approvals_reject_stale_expired_and_unknown_answers_and_are_audited() {
         "approve",
         2,
         &flow.target_attempt_id,
-        1,
+        flow.grant_version,
     );
     expired.assert_error(409, "approval_rejected");
     assert_eq!(expired.json["details"]["reason"], "expired");
@@ -4738,4 +4859,2195 @@ fn daemon_accepts_delayed_requests_without_inheriting_nonblocking() {
         response.starts_with("HTTP/1.1 200 "),
         "delayed request must succeed after accept normalization, got: {response}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// M1 approval semantics (docs/17) regression coverage
+// ---------------------------------------------------------------------------
+
+fn state_json(env: &TestEnv) -> Value {
+    serde_json::from_slice(&std::fs::read(env.data_path()).expect("read authority state"))
+        .expect("authority state json")
+}
+
+fn digest_policy(value: &Value) -> String {
+    let parsed = evoremote_controller::approval::parse_bounded_policy(
+        &serde_json::to_vec(value).expect("policy json"),
+    )
+    .expect("valid policy for digest");
+    evoremote_controller::approval::policy_digest(&parsed).expect("policy digest")
+}
+
+fn package_with_policy(policy: &Value) -> Value {
+    let mut package = sample_package();
+    package["policy"]["approval_policy"] = policy.clone();
+    package["policy"]["digest"] = json!(digest_policy(policy));
+    package
+}
+
+fn package_with_invalid_policy(policy: &Value) -> Value {
+    let mut package = sample_package();
+    package["policy"]["approval_policy"] = policy.clone();
+    package
+}
+
+fn validate_bytes_for(env: &TestEnv, addr: SocketAddr, prefix: &str, bytes: &[u8]) -> Resp {
+    let create = create_migration(addr, &env.token, prefix, &image_digest(), POLICY_VERSION);
+    create.assert_ok();
+    let migration_id = format!("{prefix}-mig");
+    let (complete, _, _) = upload_and_complete(addr, &env.token, &migration_id, bytes);
+    complete.assert_ok();
+    validate_migration(addr, &env.token, &migration_id)
+}
+
+fn validate_package_for(env: &TestEnv, addr: SocketAddr, prefix: &str, package: &Value) -> Resp {
+    validate_bytes_for(env, addr, prefix, &package_bytes(package))
+}
+
+fn grant_issue_custom(
+    addr: SocketAddr,
+    token: &str,
+    task_id: &str,
+    migration_id: &str,
+    scope: Value,
+    ttl_seconds: u64,
+    key: &str,
+) -> Resp {
+    post_control(
+        addr,
+        token,
+        &format!("/v1/migrations/{migration_id}/grant"),
+        control_envelope(
+            json!({"scope": scope, "ttl_seconds": ttl_seconds}),
+            Some(key),
+            Some(task_id),
+            Some(migration_id),
+            None,
+            None,
+        ),
+    )
+}
+
+fn grant_revoke_req(
+    addr: SocketAddr,
+    token: &str,
+    task_id: &str,
+    migration_id: &str,
+    reason: &str,
+    key: &str,
+) -> Resp {
+    post_control(
+        addr,
+        token,
+        &format!("/v1/migrations/{migration_id}/grant/revoke"),
+        control_envelope(
+            json!({"reason": reason}),
+            Some(key),
+            Some(task_id),
+            Some(migration_id),
+            None,
+            None,
+        ),
+    )
+}
+
+fn grant_tighten_req(
+    addr: SocketAddr,
+    token: &str,
+    task_id: &str,
+    migration_id: &str,
+    policy: Value,
+    policy_version: u64,
+    reason: &str,
+    key: &str,
+) -> Resp {
+    post_control(
+        addr,
+        token,
+        &format!("/v1/migrations/{migration_id}/grant/tighten"),
+        control_envelope(
+            json!({
+                "approval_policy": policy,
+                "policy_version": policy_version,
+                "reason": reason
+            }),
+            Some(key),
+            Some(task_id),
+            Some(migration_id),
+            None,
+            None,
+        ),
+    )
+}
+
+fn create_approval_custom(
+    addr: SocketAddr,
+    runner_token: &str,
+    runner_id: &str,
+    flow: &ReadyFlow,
+    approval_id: &str,
+    scope: Value,
+    options: Value,
+    expires_at_unix_ms: u64,
+    key: Option<&str>,
+) -> Resp {
+    let mut body = json!({
+        "approval_id": approval_id,
+        "task_id": flow.task_id,
+        "attempt_id": flow.target_attempt_id,
+        "execution_epoch": 2,
+        "grant_version": flow.grant_version,
+        "scope": scope,
+        "description": format!("request {approval_id}"),
+        "options": options,
+        "expires_at_unix_ms": expires_at_unix_ms,
+    });
+    if let Some(key) = key {
+        body["idempotency_key"] = json!(key);
+    }
+    internal_post(
+        addr,
+        runner_token,
+        &format!("/internal/runners/{runner_id}/approvals"),
+        body,
+    )
+}
+
+fn answer_approval_key(
+    addr: SocketAddr,
+    token: &str,
+    task_id: &str,
+    approval_id: &str,
+    option_id: &str,
+    epoch: u64,
+    attempt_id: &str,
+    grant_version: u64,
+    key: &str,
+) -> Resp {
+    post_control(
+        addr,
+        token,
+        &format!("/v1/tasks/{task_id}/approvals/{approval_id}/answer"),
+        control_envelope(
+            json!({
+                "option_id": option_id,
+                "execution_epoch": epoch,
+                "attempt_id": attempt_id,
+                "grant_version": grant_version,
+            }),
+            Some(key),
+            Some(task_id),
+            None,
+            None,
+            None,
+        ),
+    )
+}
+
+fn lease_begin_req(
+    addr: SocketAddr,
+    runner_token: &str,
+    runner_id: &str,
+    lease_id: &str,
+    flow: &ReadyFlow,
+    fence_token: u64,
+    key: Option<&str>,
+) -> Resp {
+    let mut body = json!({
+        "task_id": flow.task_id,
+        "attempt_id": flow.target_attempt_id,
+        "execution_epoch": 2,
+        "fence_token": fence_token,
+    });
+    if let Some(key) = key {
+        body["idempotency_key"] = json!(key);
+    }
+    internal_post(
+        addr,
+        runner_token,
+        &format!("/internal/runners/{runner_id}/leases/{lease_id}/begin"),
+        body,
+    )
+}
+
+fn lease_settle_req(
+    addr: SocketAddr,
+    runner_token: &str,
+    runner_id: &str,
+    lease_id: &str,
+    flow: &ReadyFlow,
+    fence_token: u64,
+    settlement: &str,
+    key: Option<&str>,
+) -> Resp {
+    let mut body = json!({
+        "task_id": flow.task_id,
+        "attempt_id": flow.target_attempt_id,
+        "execution_epoch": 2,
+        "fence_token": fence_token,
+        "settlement": settlement,
+    });
+    if let Some(key) = key {
+        body["idempotency_key"] = json!(key);
+    }
+    internal_post(
+        addr,
+        runner_token,
+        &format!("/internal/runners/{runner_id}/leases/{lease_id}/settle"),
+        body,
+    )
+}
+
+fn barrier_get(addr: SocketAddr, token: &str, task_id: &str, attempt_id: &str) -> Resp {
+    http_request(
+        addr,
+        "GET",
+        &format!("/v1/tasks/{task_id}/attempts/{attempt_id}/barrier"),
+        Some(token),
+        &[],
+        &[],
+    )
+}
+
+fn lease_sweep_req(addr: SocketAddr, token: &str, task_id: &str) -> Resp {
+    http_json(
+        addr,
+        "POST",
+        &format!("/v1/tasks/{task_id}/lease-timeout-sweep"),
+        Some(token),
+        json!({}),
+    )
+}
+
+fn task_events(addr: SocketAddr, token: &str, task_id: &str) -> Vec<Value> {
+    let response = http_request(
+        addr,
+        "GET",
+        &format!("/v1/tasks/{task_id}/events"),
+        Some(token),
+        &[],
+        &[],
+    );
+    response.assert_ok();
+    response.json["events"].as_array().cloned().unwrap_or_default()
+}
+
+#[test]
+fn approval_policy_validation_digest_ttl_bounds_and_network_binding() {
+    let env = TestEnv::new("policy");
+    let daemon = env.start_lease();
+    let addr = daemon.addr();
+
+    // Valid M1 package with a registered lease-capable profile.
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "pv-ok");
+    assert_eq!(flow.ready_credential["policy_version"], POLICY_VERSION);
+    assert_eq!(
+        flow.ready_credential["policy_digest"],
+        sample_policy_digest().as_str()
+    );
+
+    // A1: tampered approval_policy with the old digest is rejected structurally.
+    let mut tampered = sample_approval_policy();
+    tampered["tools"][0]["decision"] = json!("requires_approval");
+    let mut bad_digest = sample_package();
+    bad_digest["policy"]["approval_policy"] = tampered;
+    let rejected = validate_package_for(&env, addr, "pv-digest", &bad_digest);
+    rejected.assert_error(422, "package_rejected");
+    assert_eq!(rejected.json["details"]["kind"], "invalid_category_content");
+    assert_eq!(rejected.json["details"]["category"], "policy");
+    assert_eq!(rejected.json["details"]["detail"], "digest_mismatch");
+    assert!(audit_has(addr, &env.token, "validate", "rejected:package_rejected"));
+
+    // A1: missing approval_policy, unknown field, unknown enum.
+    let mut missing = sample_package();
+    missing["policy"].as_object_mut().unwrap().remove("approval_policy");
+    let rejected = validate_package_for(&env, addr, "pv-missing", &missing);
+    rejected.assert_error(422, "package_rejected");
+    assert_eq!(rejected.json["details"]["category"], "policy");
+    assert_eq!(rejected.json["details"]["detail"], "missing_approval_policy");
+
+    let mut unknown_field = sample_approval_policy();
+    unknown_field["future_rule"] = json!(true);
+    let rejected = validate_package_for(&env, addr, "pv-unknown", &package_with_invalid_policy(&unknown_field));
+    rejected.assert_error(422, "package_rejected");
+    assert_eq!(rejected.json["details"]["category"], "policy");
+
+    let mut unknown_enum = sample_approval_policy();
+    unknown_enum["default_decision"] = json!("auto_approve");
+    let rejected = validate_package_for(&env, addr, "pv-enum", &package_with_invalid_policy(&unknown_enum));
+    rejected.assert_error(422, "package_rejected");
+    assert_eq!(rejected.json["details"]["category"], "policy");
+
+    // A5: duplicate JSON keys are rejected at parse time.
+    let raw = serde_json::to_string(&sample_package()).unwrap();
+    let duplicate = raw.replacen(
+        "\"max_ttl_seconds\":3600",
+        "\"max_ttl_seconds\":3600,\"max_ttl_seconds\":3600",
+        1,
+    );
+    assert_ne!(raw, duplicate);
+    let rejected = validate_bytes_for(&env, addr, "pv-dup", duplicate.as_bytes());
+    rejected.assert_error(422, "package_rejected");
+    assert_eq!(rejected.json["details"]["kind"], "malformed_package");
+
+    // A4: TTL missing, zero, negative, non-integer and > 28800 all classify as
+    // grant_policy_invalid (missing/negative/non-int caught before schema parse).
+    for (prefix, policy) in [
+        ("pv-ttl-missing", {
+            let mut policy = sample_approval_policy();
+            policy["grant_policy"].as_object_mut().unwrap().remove("max_ttl_seconds");
+            policy
+        }),
+        ("pv-ttl-zero", {
+            let mut policy = sample_approval_policy();
+            policy["grant_policy"]["max_ttl_seconds"] = json!(0);
+            policy
+        }),
+        ("pv-ttl-negative", {
+            let mut policy = sample_approval_policy();
+            policy["grant_policy"]["max_ttl_seconds"] = json!(-1);
+            policy
+        }),
+        ("pv-ttl-string", {
+            let mut policy = sample_approval_policy();
+            policy["grant_policy"]["max_ttl_seconds"] = json!("3600");
+            policy
+        }),
+        ("pv-ttl-high", {
+            let mut policy = sample_approval_policy();
+            policy["grant_policy"]["max_ttl_seconds"] = json!(28801);
+            policy
+        }),
+    ] {
+        let rejected = validate_package_for(&env, addr, prefix, &package_with_invalid_policy(&policy));
+        rejected.assert_error(422, "package_rejected");
+        assert_eq!(rejected.json["details"]["category"], "policy", "{prefix}: {}", rejected.text);
+        assert_eq!(rejected.json["details"]["detail"], "grant_policy_invalid", "{prefix}");
+    }
+
+    // A5: byte, depth and node bounds on approval_policy.
+    let mut huge_policy = sample_approval_policy();
+    huge_policy["padding"] = json!("x".repeat(1024 * 1024 + 64));
+    let mut huge_package = sample_package();
+    huge_package["policy"]["approval_policy"] = huge_policy;
+    huge_package["policy"]["digest"] = json!(sample_policy_digest());
+    let rejected = validate_package_for(&env, addr, "pv-bytes", &huge_package);
+    rejected.assert_error(422, "package_rejected");
+    assert_eq!(rejected.json["details"]["detail"], "bounds_exceeded", "{}", rejected.text);
+
+    let mut deep = json!(0);
+    for _ in 0..34 {
+        deep = json!([deep]);
+    }
+    let mut deep_policy = sample_approval_policy();
+    deep_policy["padding_depth"] = deep;
+    let rejected = validate_package_for(&env, addr, "pv-depth", &package_with_invalid_policy(&deep_policy));
+    rejected.assert_error(422, "package_rejected");
+    assert_eq!(rejected.json["details"]["detail"], "bounds_exceeded", "{}", rejected.text);
+
+    let mut wide_policy = sample_approval_policy();
+    wide_policy["padding_nodes"] = json!(vec![0u64; 50_001]);
+    let rejected = validate_package_for(&env, addr, "pv-nodes", &package_with_invalid_policy(&wide_policy));
+    rejected.assert_error(422, "package_rejected");
+    assert_eq!(rejected.json["details"]["detail"], "bounds_exceeded", "{}", rejected.text);
+
+    // A3: network profile must be registered and its digest must match.
+    let mut unknown_profile = sample_approval_policy();
+    unknown_profile["network"]["egress_profile_id"] = json!("unregistered-profile");
+    let rejected = validate_package_for(&env, addr, "pv-net-id", &package_with_policy(&unknown_profile));
+    rejected.assert_error(422, "package_rejected");
+    assert_eq!(rejected.json["details"]["detail"], "network_binding_invalid");
+
+    let mut wrong_egress_digest = sample_approval_policy();
+    wrong_egress_digest["network"]["egress_policy_digest"] = json!(digest("other-egress"));
+    let rejected = validate_package_for(&env, addr, "pv-net-dig", &package_with_policy(&wrong_egress_digest));
+    rejected.assert_error(422, "package_rejected");
+    assert_eq!(rejected.json["details"]["detail"], "network_binding_invalid");
+}
+
+#[test]
+fn grant_ttl_scope_idempotency_restart_and_commit_redemption_rules() {
+    let env = TestEnv::new("grant");
+    let daemon = env.start_lease();
+    let addr = daemon.addr();
+
+    // Valid terminal grant at the exact TTL bound (3600) was issued by ready_flow.
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "gr");
+    assert_eq!(flow.grant_version, 1);
+
+    // TTL beyond min(max_ttl_seconds, 28800) is rejected and audited.
+    let too_long = grant_issue_custom(
+        addr,
+        &env.token,
+        &flow.task_id,
+        &flow.migration_id,
+        json!([{"tool_class": "terminal", "logical_path_prefix": null}]),
+        3601,
+        "grant-too-long",
+    );
+    too_long.assert_error(409, "grant_ttl_exceeds_bound");
+    assert_eq!(too_long.json["details"]["max_ttl_seconds"], 3600);
+    assert!(audit_has(addr, &env.token, "grant_issue", "rejected:grant_ttl_exceeds_bound"));
+
+    // B1: scope subset pre_grantable only.
+    let requires = grant_issue_custom(
+        addr,
+        &env.token,
+        &flow.task_id,
+        &flow.migration_id,
+        json!([{"tool_class": "browser", "logical_path_prefix": null}]),
+        60,
+        "grant-browser",
+    );
+    requires.assert_error(409, "undeclared");
+    assert_eq!(requires.json["details"]["reason"], "undeclared");
+    let denied = grant_issue_custom(
+        addr,
+        &env.token,
+        &flow.task_id,
+        &flow.migration_id,
+        json!([{"tool_class": "network", "logical_path_prefix": null}]),
+        60,
+        "grant-network",
+    );
+    denied.assert_error(409, "disabled");
+    assert_eq!(denied.json["details"]["reason"], "disabled");
+    let undeclared = grant_issue_custom(
+        addr,
+        &env.token,
+        &flow.task_id,
+        &flow.migration_id,
+        json!([{"tool_class": "fs_write", "logical_path_prefix": "workspace/"} ]),
+        60,
+        "grant-undeclared",
+    );
+    undeclared.assert_error(409, "undeclared");
+    assert_eq!(undeclared.json["details"]["reason"], "undeclared");
+
+    // B5: same key + same body replays the persisted response with no new audit.
+    let before_audit = get_audit(addr, &env.token).len();
+    let replay = issue_grant_req(addr, &env.token, &flow.task_id, &flow.migration_id, "gr");
+    replay.assert_ok();
+    assert_eq!(replay.json["grant"]["grant_id"], flow.grant_id.as_str());
+    assert_eq!(replay.json["grant"]["grant_version"], 1);
+    let after_audit = get_audit(addr, &env.token).len();
+    assert_eq!(before_audit, after_audit, "idempotent replay must not add audit records");
+
+    // B5: same key + different fingerprint conflicts and is audited.
+    let conflict = grant_issue_custom(
+        addr,
+        &env.token,
+        &flow.task_id,
+        &flow.migration_id,
+        json!([{"tool_class": "terminal", "logical_path_prefix": null}]),
+        3599,
+        "grant-gr",
+    );
+    conflict.assert_error(409, "idempotency_conflict");
+    assert!(audit_has(addr, &env.token, "grant_issue", "rejected:idempotency_conflict"));
+
+    // B5: replay survives a Controller restart (persisted idempotency domain).
+    daemon.shutdown();
+    let restarted = env.start_lease();
+    let addr = restarted.addr();
+    let replay_after = issue_grant_req(addr, &env.token, &flow.task_id, &flow.migration_id, "gr");
+    replay_after.assert_ok();
+    assert_eq!(replay_after.json["grant"]["grant_id"], flow.grant_id.as_str());
+    assert!(audit_has(addr, &env.token, "grant_issued", "applied"));
+
+    // B4: commit with a foreign grant id / stale version is rejected and audited.
+    release_ready_flow(addr, &env.token, &flow);
+    let mut forged_flow = flow.clone_for_thread();
+    forged_flow.grant_id = "grant_forged".to_owned();
+    let foreign = commit_req(
+        addr,
+        &env.token,
+        &forged_flow,
+        &flow.ready_credential,
+        "commit-foreign-grant",
+        None,
+    );
+    foreign.assert_error(409, "grant_redeem_rejected");
+    assert_eq!(foreign.json["details"]["reason"], "grant_missing");
+    assert!(audit_has(addr, &env.token, "grant_redeem_rejected", "rejected:grant_redeem_rejected"));
+    let mut stale_flow = flow.clone_for_thread();
+    stale_flow.grant_version = flow.grant_version + 1;
+    let stale = commit_req(
+        addr,
+        &env.token,
+        &stale_flow,
+        &flow.ready_credential,
+        "commit-stale-grant-version",
+        None,
+    );
+    stale.assert_error(409, "grant_redeem_rejected");
+    assert_eq!(stale.json["details"]["reason"], "stale_grant_version");
+
+    // Valid commit redeems the grant binding target attempt/epoch atomically.
+    let commit = commit_req(
+        addr,
+        &env.token,
+        &flow,
+        &flow.ready_credential,
+        "commit-gr",
+        None,
+    );
+    commit.assert_ok();
+    assert_eq!(commit.json["migration"]["phase"], "committed");
+    let state = state_json(&env);
+    let grant = state["approval_domain"]["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|grant| grant["grant_id"] == flow.grant_id.as_str())
+        .expect("grant persisted");
+    assert_eq!(grant["state"], "redeemed");
+    assert_eq!(grant["redeemed_attempt_id"], flow.target_attempt_id.as_str());
+    assert_eq!(grant["redeemed_epoch"], 2);
+
+    // B3: commit after explicit revocation -> grant_revoked, no partial commit.
+    let revoked_flow = default_ready_flow(addr, &env.token, &env.pairing_token, "gr-rev");
+    let revoked = grant_revoke_req(
+        addr,
+        &env.token,
+        &revoked_flow.task_id,
+        &revoked_flow.migration_id,
+        "owner_revoked",
+        "revoke-gr-rev",
+    );
+    revoked.assert_ok();
+    assert_eq!(revoked.json["revoked"], true);
+    release_ready_flow(addr, &env.token, &revoked_flow);
+    let denied_commit = commit_req(
+        addr,
+        &env.token,
+        &revoked_flow,
+        &revoked_flow.ready_credential,
+        "commit-gr-rev",
+        None,
+    );
+    denied_commit.assert_error(409, "grant_redeem_rejected");
+    assert_eq!(denied_commit.json["details"]["reason"], "grant_revoked");
+    assert_eq!(
+        get_migration(addr, &env.token, &revoked_flow.migration_id).json["migration"]["phase"],
+        "source_released"
+    );
+
+    // B3: short-TTL grant expires before the Ready credential and is rejected
+    // with issued->expired persisted; a second commit also rejects.
+    let exp_flow = default_ready_flow(addr, &env.token, &env.pairing_token, "gr-exp");
+    let revoke_old = grant_revoke_req(
+        addr,
+        &env.token,
+        &exp_flow.task_id,
+        &exp_flow.migration_id,
+        "rotate",
+        "revoke-gr-exp-old",
+    );
+    revoke_old.assert_ok();
+    let short_grant = grant_issue_custom(
+        addr,
+        &env.token,
+        &exp_flow.task_id,
+        &exp_flow.migration_id,
+        json!([{"tool_class": "terminal", "logical_path_prefix": null}]),
+        100,
+        "grant-gr-exp-short",
+    );
+    short_grant.assert_ok();
+    let mut exp_flow = exp_flow;
+    exp_flow.grant_id = short_grant.json["grant"]["grant_id"].as_str().unwrap().to_owned();
+    exp_flow.grant_version = short_grant.json["grant"]["grant_version"].as_u64().unwrap();
+    assert_eq!(exp_flow.grant_version, 2);
+    release_ready_flow(addr, &env.token, &exp_flow);
+    env.advance(100_001);
+    let expired = commit_req(
+        addr,
+        &env.token,
+        &exp_flow,
+        &exp_flow.ready_credential,
+        "commit-gr-exp",
+        None,
+    );
+    expired.assert_error(409, "grant_redeem_rejected");
+    assert_eq!(expired.json["details"]["reason"], "grant_expired");
+    let state = state_json(&env);
+    let grant = state["approval_domain"]["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|grant| grant["grant_id"] == exp_flow.grant_id.as_str())
+        .expect("short grant persisted");
+    assert_eq!(grant["state"], "expired");
+    assert_eq!(
+        get_migration(addr, &env.token, &exp_flow.migration_id).json["migration"]["phase"],
+        "source_released"
+    );
+}
+
+fn terminal_scope() -> Value {
+    json!([{"tool_class": "terminal", "logical_path_prefix": null}])
+}
+
+fn browser_scope() -> Value {
+    json!([{"tool_class": "browser", "logical_path_prefix": null}])
+}
+
+fn auto_options() -> Value {
+    json!([
+        {"option_id": "approve", "label": "Approve once", "kind": "allow_once"},
+        {"option_id": "reject", "label": "Reject", "kind": "reject_once"}
+    ])
+}
+
+fn approval_state(env: &TestEnv, approval_id: &str) -> Option<Value> {
+    state_json(env)["approvals"]
+        .as_array()
+        .and_then(|records| records.iter().find(|record| record["approval_id"] == approval_id))
+        .cloned()
+}
+
+fn lease_state(env: &TestEnv, lease_id: &str) -> Option<Value> {
+    state_json(env)["approval_domain"]["leases"]
+        .as_array()
+        .and_then(|leases| leases.iter().find(|lease| lease["lease_id"] == lease_id))
+        .cloned()
+}
+
+fn events_of<'a>(events: &'a [Value], event_type: &str) -> Vec<&'a Value> {
+    events
+        .iter()
+        .filter(|event| event["type"] == event_type)
+        .collect()
+}
+
+#[test]
+fn profile_fail_closed_pending_queue_restart_and_approval_expiry() {
+    let env = TestEnv::new("failclosed");
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "fc");
+    commit_released_flow(addr, &env.token, &flow);
+    activate_target(addr, &flow);
+
+    // C4: built-in profile lacks lease.begin support; auto path stays closed
+    // and the request is queued with an explicit audit, never locally approved.
+    let pending = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "fc-auto-pending",
+        terminal_scope()[0].clone(),
+        auto_options(),
+        env.now() + 60_000,
+        Some("fc-auto-create"),
+    );
+    pending.assert_ok();
+    assert_eq!(pending.json["status"], "pending");
+    assert_eq!(pending.json["state"], "pending");
+    assert!(pending.json["lease"].is_null());
+    assert_eq!(
+        pending.json["details"]["audit_reason"],
+        "lease_begin_unsupported",
+        "{}",
+        pending.text
+    );
+    assert!(audit_has(addr, &env.token, "lease_begin_unsupported", "applied"));
+    assert_eq!(
+        approval_state(&env, "fc-auto-pending").unwrap()["state"],
+        "pending"
+    );
+
+    // Human allow still issues a lease, but begin fails closed on the same
+    // profile and the rejection is audited.
+    let answer = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "fc-auto-pending",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "fc-auto-answer",
+    );
+    answer.assert_ok();
+    assert_eq!(answer.json["decision_kind"], "human_answered");
+    let lease_id = answer.json["lease"]["lease_id"].as_str().unwrap().to_owned();
+    assert_eq!(answer.json["lease"]["state"], "issued");
+    let begin = lease_begin_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &lease_id,
+        &flow,
+        1,
+        Some("fc-begin"),
+    );
+    begin.assert_error(409, "lease_begin_unsupported");
+    assert!(audit_has(addr, &env.token, "lease_begin", "rejected:lease_begin_unsupported"));
+    assert_eq!(lease_state(&env, &lease_id).unwrap()["state"], "issued");
+
+    // D1: out-of-pre-grant scope (browser requires_approval) queues pending and
+    // survives a Controller restart; only after restart is it answered.
+    let queued = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "fc-queue",
+        browser_scope()[0].clone(),
+        auto_options(),
+        env.now() + 120_000,
+        Some("fc-queue-create"),
+    );
+    queued.assert_ok();
+    assert_eq!(queued.json["status"], "pending");
+    let events = task_events(addr, &env.token, &flow.task_id);
+    let requested = events_of(&events, "approval_requested");
+    assert!(requested.iter().any(|event| event["payload"]["approval_id"] == "fc-queue"));
+    assert!(requested
+        .iter()
+        .any(|event| event["payload"]["gate_state"] == "pending"));
+    assert!(state_json(&env)["dispatches"].as_array().is_none_or(Vec::is_empty));
+
+    daemon.shutdown();
+    let restarted = env.start();
+    let addr = restarted.addr();
+    let mut flow = flow.clone_for_thread();
+    flow.target_token = register_runner(addr, &env.pairing_token, &flow.target_runner_id);
+    assert_eq!(approval_state(&env, "fc-queue").unwrap()["state"], "pending");
+    let answered_after_restart = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "fc-queue",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "fc-queue-answer",
+    );
+    answered_after_restart.assert_ok();
+    assert_eq!(answered_after_restart.json["state"], "approved");
+    assert!(answered_after_restart.json["lease"]["lease_id"].is_string());
+
+    // D2: pending approval expiry is triggered by human answer path (expired).
+    let expiring = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "fc-expire",
+        browser_scope()[0].clone(),
+        auto_options(),
+        env.now() + 500,
+        Some("fc-expire-create"),
+    );
+    expiring.assert_ok();
+    env.advance(501);
+    let late = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "fc-expire",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "fc-expire-answer",
+    );
+    late.assert_error(409, "approval_rejected");
+    assert_eq!(late.json["details"]["reason"], "expired");
+    assert_eq!(approval_state(&env, "fc-expire").unwrap()["state"], "expired");
+    assert!(audit_has(addr, &env.token, "answer_approval", "rejected:approval_rejected"));
+
+    // D2: sweep atomically closes overdue pending records without auto approval.
+    let sweep_pending = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "fc-sweep",
+        browser_scope()[0].clone(),
+        auto_options(),
+        env.now() + 500,
+        Some("fc-sweep-create"),
+    );
+    sweep_pending.assert_ok();
+    env.advance(501);
+    let sweep = lease_sweep_req(addr, &env.token, &flow.task_id);
+    sweep.assert_ok();
+    let expired_approvals = sweep.json["expired_approvals"].as_array().unwrap();
+    assert!(expired_approvals.iter().any(|id| id == "fc-sweep"));
+    assert_eq!(approval_state(&env, "fc-sweep").unwrap()["state"], "expired");
+    assert_eq!(
+        approval_state(&env, "fc-sweep").unwrap()["decision_kind"],
+        "expired"
+    );
+    let events = task_events(addr, &env.token, &flow.task_id);
+    let expired_event = events_of(&events, "approval_expired")
+        .into_iter()
+        .find(|event| event["payload"]["approval_id"] == "fc-sweep")
+        .expect("approval_expired event");
+    assert_eq!(expired_event["payload"]["decision"], "cancelled");
+    assert_eq!(expired_event["payload"]["reason"], "expired");
+    assert!(audit_has(addr, &env.token, "approval_expired", "applied"));
+    assert!(lease_state(&env, "fc-sweep").is_none());
+}
+
+#[test]
+fn runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout() {
+    let env = TestEnv::new("runtime");
+    let daemon = env.start_lease();
+    let addr = daemon.addr();
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "rt");
+    commit_released_flow(addr, &env.token, &flow);
+    activate_target(addr, &flow);
+
+    // C1: in-grant terminal request is auto-approved with zero human input.
+    let auto = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "rt-auto",
+        terminal_scope()[0].clone(),
+        auto_options(),
+        env.now() + 60_000,
+        Some("rt-auto-key"),
+    );
+    auto.assert_ok();
+    assert_eq!(auto.json["status"], "approved", "{}", auto.text);
+    assert_eq!(auto.json["state"], "approved");
+    assert_eq!(auto.json["decision_kind"], "auto_approved");
+    assert_eq!(auto.json["option_id"], "approve");
+    assert_eq!(auto.json["replayed"], false);
+    let lease = &auto.json["lease"];
+    let lease_id = lease["lease_id"].as_str().unwrap().to_owned();
+    assert_eq!(lease["state"], "issued");
+    assert_eq!(lease["fence_token"], 1);
+    assert_eq!(lease["decision_kind"], "auto_approved");
+    assert_eq!(lease["option_id"], "approve");
+    assert_eq!(lease["grant_id"], flow.grant_id.as_str());
+    assert_eq!(lease["grant_version"], flow.grant_version);
+    assert_eq!(lease["attempt_id"], flow.target_attempt_id.as_str());
+    assert_eq!(lease["execution_epoch"], 2);
+    assert_eq!(lease["policy_version"], POLICY_VERSION);
+    assert_eq!(lease["policy_digest"], sample_policy_digest().as_str());
+    assert!(audit_has(addr, &env.token, "auto_approved", "applied"));
+    assert!(audit_has(addr, &env.token, "lease_issued", "applied"));
+    let events = task_events(addr, &env.token, &flow.task_id);
+    for event_type in [
+        "grant_redeemed",
+        "approval_requested",
+        "auto_approved",
+        "approval_answered",
+    ] {
+        assert!(
+            !events_of(&events, event_type).is_empty(),
+            "missing {event_type} event chain"
+        );
+    }
+
+    // B5: same key + same content replays without new audit records.
+    let audit_before = get_audit(addr, &env.token).len();
+    let events_before = events.len();
+    let replay = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "rt-auto",
+        terminal_scope()[0].clone(),
+        auto_options(),
+        env.now() + 60_000,
+        Some("rt-auto-key"),
+    );
+    replay.assert_ok();
+    assert_eq!(replay.json, auto.json, "replay must return original response");
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(task_events(addr, &env.token, &flow.task_id).len(), events_before);
+    // B5: same key + different content conflicts and is audited.
+    let conflict = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "rt-auto",
+        terminal_scope()[0].clone(),
+        json!([{"option_id": "approve", "label": "Approve once", "kind": "allow_once"}]),
+        env.now() + 60_000,
+        Some("rt-auto-key"),
+    );
+    conflict.assert_error(409, "idempotency_conflict");
+    assert!(audit_has(addr, &env.token, "approval_create", "rejected:idempotency_conflict"));
+
+    // C2: exact provider-kind ambiguity never auto-approves.
+    let ambiguity_cases = [
+        (
+            "rt-opt-no-allow",
+            json!([
+                {"option_id": "always", "label": "Always", "kind": "allow_always"},
+                {"option_id": "reject", "label": "Reject", "kind": "reject_once"}
+            ]),
+            "auto_grant_no_allow_once",
+        ),
+        (
+            "rt-opt-two-allow",
+            json!([
+                {"option_id": "a", "label": "Allow A", "kind": "allow_once"},
+                {"option_id": "b", "label": "Allow B", "kind": "allow_once"},
+                {"option_id": "reject", "label": "Reject", "kind": "reject_once"}
+            ]),
+            "multiple_allow_once",
+        ),
+        (
+            "rt-opt-dup",
+            json!([
+                {"option_id": "same", "label": "Allow", "kind": "allow_once"},
+                {"option_id": "same", "label": "Reject", "kind": "reject_once"}
+            ]),
+            "duplicate_option_id",
+        ),
+        (
+            "rt-opt-unknown",
+            json!([
+                {"option_id": "a", "label": "Allow", "kind": "allow_all"},
+                {"option_id": "reject", "label": "Reject", "kind": "reject_once"}
+            ]),
+            "unknown_permission_kind",
+        ),
+        (
+            "rt-opt-missing",
+            json!([
+                {"option_id": "a", "label": "Allow"},
+                {"option_id": "reject", "label": "Reject", "kind": "reject_once"}
+            ]),
+            "unknown_permission_kind",
+        ),
+    ];
+    for (approval_id, options, reason) in ambiguity_cases {
+        let response = create_approval_custom(
+            addr,
+            &flow.target_token,
+            &flow.target_runner_id,
+            &flow,
+            approval_id,
+            terminal_scope()[0].clone(),
+            options.clone(),
+            env.now() + 60_000,
+            Some(&format!("{approval_id}-key")),
+        );
+        response.assert_ok();
+        assert_eq!(response.json["status"], "pending", "{approval_id}");
+        assert!(response.json["lease"].is_null(), "{approval_id}");
+        assert_eq!(
+            response.json["details"]["audit_reason"], reason,
+            "{approval_id}: {}",
+            response.text
+        );
+        let record = approval_state(&env, approval_id).expect("approval persisted");
+        assert_eq!(record["state"], "pending");
+        assert_eq!(record["options"], options, "E2 options preserved verbatim");
+        assert!(record["answered_option"].is_null());
+    }
+
+    // E2: reject/allow_always coexist with exactly one non-empty allow_once -> auto.
+    let mixed = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "rt-opt-mixed",
+        terminal_scope()[0].clone(),
+        json!([
+            {"option_id": "always", "label": "Always", "kind": "allow_always"},
+            {"option_id": "yes", "label": "Yes", "kind": "allow_once"},
+            {"option_id": "no", "label": "No", "kind": "reject_always"}
+        ]),
+        env.now() + 60_000,
+        Some("rt-opt-mixed-key"),
+    );
+    mixed.assert_ok();
+    assert_eq!(mixed.json["status"], "approved");
+    assert_eq!(mixed.json["option_id"], "yes");
+    let mixed_lease_id = mixed.json["lease"]["lease_id"].as_str().unwrap().to_owned();
+    assert_eq!(mixed.json["lease"]["fence_token"], 1);
+
+    // Begin the first auto lease -> active.
+    let begin = lease_begin_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &lease_id,
+        &flow,
+        1,
+        Some("rt-begin-1"),
+    );
+    begin.assert_ok();
+    assert_eq!(begin.json["status"], "active");
+    assert_eq!(begin.json["replayed"], false);
+    assert_eq!(begin.json["lease"]["state"], "active");
+    assert_eq!(begin.json["lease"]["fence_token"], 1);
+    assert!(audit_has(addr, &env.token, "lease_begun", "applied"));
+    assert!(!events_of(&task_events(addr, &env.token, &flow.task_id), "lease_begun").is_empty());
+
+    // Replay begin idempotently; second begin for active lease rejected.
+    let begin_audit = get_audit(addr, &env.token).len();
+    let begin_replay = lease_begin_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &lease_id,
+        &flow,
+        1,
+        Some("rt-begin-1"),
+    );
+    begin_replay.assert_ok();
+    assert_eq!(begin_replay.json, begin.json);
+    assert_eq!(get_audit(addr, &env.token).len(), begin_audit);
+    let begin_again = lease_begin_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &lease_id,
+        &flow,
+        1,
+        Some("rt-begin-again"),
+    );
+    begin_again.assert_error(409, "lease_not_issued");
+    assert!(audit_has(addr, &env.token, "lease_begin", "rejected:lease_not_issued"));
+
+    // Wrong fence settle rejected and audited before the valid settle.
+    let wrong_fence = lease_settle_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &lease_id,
+        &flow,
+        2,
+        "applied",
+        Some("rt-settle-wrong-fence"),
+    );
+    wrong_fence.assert_error(409, "fence_mismatch");
+    assert!(audit_has(addr, &env.token, "lease_settle", "rejected:fence_mismatch"));
+
+    // C3/G3: revoke while lease active -> barrier draining, not drained.
+    let revoke = grant_revoke_req(
+        addr,
+        &env.token,
+        &flow.task_id,
+        &flow.migration_id,
+        "owner_revoked",
+        "rt-revoke",
+    );
+    revoke.assert_ok();
+    assert_eq!(revoke.json["revoked"], true);
+    assert_eq!(revoke.json["drained"], false);
+    assert_eq!(revoke.json["revocation_pending"], true);
+    let barrier = revoke.json["barriers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|barrier| barrier["state"] == "draining")
+        .expect("draining barrier")
+        .clone();
+    assert_eq!(barrier["pending_lease_ids"], json!([lease_id.as_str()]));
+    assert_eq!(barrier["fence_at_trigger"], 2);
+    let barrier_view = barrier_get(addr, &env.token, &flow.task_id, &flow.target_attempt_id);
+    barrier_view.assert_ok();
+    assert_eq!(barrier_view.json["current_fence"], 2);
+    assert_eq!(barrier_view.json["barriers"][0]["state"], "draining");
+    assert_eq!(barrier_view.json["barriers"][0]["pending_lease_ids"], json!([lease_id.as_str()]));
+
+    // After revocation: old/new grant requests are rejected as revoked; issued
+    // leases revoked before begin cannot begin.
+    let after_revoke = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "rt-after-revoke",
+        terminal_scope()[0].clone(),
+        auto_options(),
+        env.now() + 60_000,
+        Some("rt-after-revoke-key"),
+    );
+    after_revoke.assert_error(409, "revoked");
+    assert_eq!(after_revoke.json["details"]["state"], "revoked");
+    assert_eq!(after_revoke.json["details"]["reason"], "revoked");
+    assert!(audit_has(addr, &env.token, "create_approval", "rejected:revoked"));
+    let revoked_begin = lease_begin_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &mixed_lease_id,
+        &flow,
+        1,
+        Some("rt-begin-revoked"),
+    );
+    revoked_begin.assert_error(409, "lease_revoked");
+    assert!(audit_has(addr, &env.token, "lease_begin", "rejected:lease_revoked"));
+    assert_eq!(lease_state(&env, &mixed_lease_id).unwrap()["state"], "revoked");
+
+    // Answering a pre-revoke pending approval is rejected revoked and closed.
+    let stale_answer = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "rt-opt-no-allow",
+        "always",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "rt-answer-revoked",
+    );
+    stale_answer.assert_error(409, "approval_rejected");
+    assert_eq!(stale_answer.json["details"]["reason"], "revoked");
+    assert_eq!(approval_state(&env, "rt-opt-no-allow").unwrap()["state"], "revoked");
+    assert_eq!(
+        approval_state(&env, "rt-opt-no-allow").unwrap()["decision_kind"],
+        "rejected"
+    );
+    assert!(audit_has(addr, &env.token, "answer_approval", "rejected:approval_rejected"));
+
+    // C3/G2: active lease settles with immutable lease.fence_token even though
+    // current_fence advanced to 2; barrier drains.
+    let settle = lease_settle_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &lease_id,
+        &flow,
+        1,
+        "applied",
+        Some("rt-settle-1"),
+    );
+    settle.assert_ok();
+    assert_eq!(settle.json["status"], "settled");
+    assert_eq!(settle.json["settlement"], "applied");
+    assert_eq!(settle.json["lease"]["state"], "settled");
+    assert_eq!(settle.json["lease"]["fence_token"], 1);
+    assert_eq!(settle.json["lease"]["settlement"], "applied");
+    assert_eq!(settle.json["drained"], true);
+    assert_eq!(settle.json["revocation_pending"], false);
+    assert_eq!(settle.json["barriers"][0]["state"], "drained");
+    assert!(audit_has(addr, &env.token, "lease_settled", "applied"));
+    let barrier_after = barrier_get(addr, &env.token, &flow.task_id, &flow.target_attempt_id);
+    barrier_after.assert_ok();
+    assert_eq!(barrier_after.json["barriers"][0]["state"], "drained");
+    assert_eq!(barrier_after.json["barriers"][0]["pending_lease_ids"], json!([]));
+
+    // Idempotent replay, conflicting replay and duplicate settle semantics.
+    let settle_audit = get_audit(addr, &env.token).len();
+    let settle_replay = lease_settle_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &lease_id,
+        &flow,
+        1,
+        "applied",
+        Some("rt-settle-1"),
+    );
+    settle_replay.assert_ok();
+    assert_eq!(settle_replay.json, settle.json);
+    assert_eq!(get_audit(addr, &env.token).len(), settle_audit);
+    let settle_conflict = lease_settle_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &lease_id,
+        &flow,
+        1,
+        "not_applied",
+        Some("rt-settle-1"),
+    );
+    settle_conflict.assert_error(409, "idempotency_conflict");
+    let settle_other = lease_settle_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &lease_id,
+        &flow,
+        1,
+        "not_applied",
+        Some("rt-settle-other"),
+    );
+    settle_other.assert_error(409, "settlement_conflict");
+    assert!(audit_has(addr, &env.token, "lease_settle", "rejected:settlement_conflict"));
+    let settle_same_new_key = lease_settle_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &lease_id,
+        &flow,
+        1,
+        "applied",
+        Some("rt-settle-same-new-key"),
+    );
+    settle_same_new_key.assert_ok();
+    assert_eq!(settle_same_new_key.json["lease"]["state"], "settled");
+
+    // G3/G4: active lease timeout escalates to unknown-effect review and
+    // barrier unknown_effect_escalated; lease is never marked unexecuted.
+    let timeout_flow = default_ready_flow(addr, &env.token, &env.pairing_token, "rt-to");
+    commit_released_flow(addr, &env.token, &timeout_flow);
+    activate_target(addr, &timeout_flow);
+    let timeout_auto = create_approval_custom(
+        addr,
+        &timeout_flow.target_token,
+        &timeout_flow.target_runner_id,
+        &timeout_flow,
+        "rt-to-auto",
+        terminal_scope()[0].clone(),
+        auto_options(),
+        env.now() + 60_000,
+        Some("rt-to-auto-key"),
+    );
+    timeout_auto.assert_ok();
+    let timeout_lease = timeout_auto.json["lease"]["lease_id"].as_str().unwrap().to_owned();
+    let timeout_begin = lease_begin_req(
+        addr,
+        &timeout_flow.target_token,
+        &timeout_flow.target_runner_id,
+        &timeout_lease,
+        &timeout_flow,
+        1,
+        Some("rt-to-begin"),
+    );
+    timeout_begin.assert_ok();
+    let timeout_revoke = grant_revoke_req(
+        addr,
+        &env.token,
+        &timeout_flow.task_id,
+        &timeout_flow.migration_id,
+        "timeout_test",
+        "rt-to-revoke",
+    );
+    timeout_revoke.assert_ok();
+    assert_eq!(timeout_revoke.json["revocation_pending"], true);
+    env.advance(evoremote_controller::approval::LEASE_DEFAULT_TTL_MS + 1);
+    let sweep = lease_sweep_req(addr, &env.token, &timeout_flow.task_id);
+    sweep.assert_ok();
+    let review_ids = sweep.json["review_ids"].as_array().unwrap();
+    assert_eq!(review_ids, &vec![json!(format!("uer_{timeout_lease}"))]);
+    assert_eq!(
+        sweep.json["barriers"][0]["state"],
+        "unknown_effect_escalated",
+        "{}",
+        sweep.text
+    );
+    assert_eq!(
+        sweep.json["barriers"][0]["unknown_effect_review_ids"],
+        json!([format!("uer_{timeout_lease}")])
+    );
+    let expired_lease = lease_state(&env, &timeout_lease).unwrap();
+    assert_eq!(expired_lease["state"], "expired");
+    assert_eq!(
+        expired_lease["unknown_effect_review_id"],
+        format!("uer_{timeout_lease}").as_str()
+    );
+    assert_eq!(
+        expired_lease["settlement"],
+        Value::Null,
+        "timeout never marks the effect as not applied"
+    );
+    assert!(audit_has(addr, &env.token, "lease_timeout_unknown_effect", "applied"));
+    let settle_expired = lease_settle_req(
+        addr,
+        &timeout_flow.target_token,
+        &timeout_flow.target_runner_id,
+        &timeout_lease,
+        &timeout_flow,
+        1,
+        "not_applied",
+        Some("rt-to-settle-after-timeout"),
+    );
+    settle_expired.assert_error(409, "lease_not_active");
+
+    // G4: issued lease TTL expiry before begin is persisted and rejected.
+    let exp_flow = default_ready_flow(addr, &env.token, &env.pairing_token, "rt-exp");
+    commit_released_flow(addr, &env.token, &exp_flow);
+    activate_target(addr, &exp_flow);
+    let exp_auto = create_approval_custom(
+        addr,
+        &exp_flow.target_token,
+        &exp_flow.target_runner_id,
+        &exp_flow,
+        "rt-exp-auto",
+        terminal_scope()[0].clone(),
+        auto_options(),
+        env.now() + 60_000,
+        Some("rt-exp-auto-key"),
+    );
+    exp_auto.assert_ok();
+    let exp_lease_id = exp_auto.json["lease"]["lease_id"].as_str().unwrap().to_owned();
+    env.advance(evoremote_controller::approval::LEASE_DEFAULT_TTL_MS + 1);
+    let exp_sweep = lease_sweep_req(addr, &env.token, &exp_flow.task_id);
+    exp_sweep.assert_ok();
+    assert_eq!(exp_sweep.json["expired_leases"], json!([exp_lease_id.as_str()]));
+    let exp_begin = lease_begin_req(
+        addr,
+        &exp_flow.target_token,
+        &exp_flow.target_runner_id,
+        &exp_lease_id,
+        &exp_flow,
+        1,
+        Some("rt-exp-begin"),
+    );
+    exp_begin.assert_error(409, "lease_expired");
+    assert!(audit_has(addr, &env.token, "lease_begin", "rejected:lease_expired"));
+    assert_eq!(lease_state(&env, &exp_lease_id).unwrap()["state"], "expired");
+}
+
+#[test]
+fn policy_tighten_widening_version_ordering_revocation_and_ready_abort() {
+    let env = TestEnv::new("tighten");
+    let daemon = env.start_lease();
+    let addr = daemon.addr();
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "tg");
+    commit_released_flow(addr, &env.token, &flow);
+    activate_target(addr, &flow);
+
+    let pending = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "tg-pending",
+        browser_scope()[0].clone(),
+        auto_options(),
+        env.now() + 120_000,
+        Some("tg-pending-key"),
+    );
+    pending.assert_ok();
+    assert_eq!(pending.json["status"], "pending");
+
+    // A2: relaxing a declared rule is policy_widening (HTTP 422, audited).
+    let mut widened = sample_approval_policy();
+    widened["tools"][1]["decision"] = json!("pre_grantable");
+    let widening = grant_tighten_req(
+        addr,
+        &env.token,
+        &flow.task_id,
+        &flow.migration_id,
+        widened,
+        8,
+        "try_widen",
+        "tg-widen",
+    );
+    widening.assert_error(422, "invalid_category_content");
+    assert_eq!(widening.json["details"]["detail"], "policy_widening");
+    assert!(audit_has(
+        addr,
+        &env.token,
+        "policy_tighten",
+        "rejected:invalid_category_content"
+    ));
+
+    // A2: old policy version cannot be submitted even for a valid tightening.
+    let mut restricted = sample_approval_policy();
+    restricted["tools"][1]["decision"] = json!("denied");
+    let old_version = grant_tighten_req(
+        addr,
+        &env.token,
+        &flow.task_id,
+        &flow.migration_id,
+        restricted.clone(),
+        7,
+        "old_version",
+        "tg-old-version",
+    );
+    old_version.assert_error(409, "policy_version_invalid");
+    assert!(audit_has(
+        addr,
+        &env.token,
+        "policy_tighten",
+        "rejected:policy_version_invalid"
+    ));
+
+    // E3: valid tighten persists new version/digest and atomically revokes
+    // the redeemed grant, advancing the fence and creating a drained barrier.
+    let tightened = grant_tighten_req(
+        addr,
+        &env.token,
+        &flow.task_id,
+        &flow.migration_id,
+        restricted.clone(),
+        8,
+        "owner_tightened",
+        "tg-ok",
+    );
+    tightened.assert_ok();
+    assert_eq!(tightened.json["tightened"], true);
+    assert_eq!(tightened.json["policy_version"], 8);
+    let new_digest = tightened.json["policy_digest"].as_str().unwrap().to_owned();
+    assert_ne!(new_digest, sample_policy_digest());
+    assert_eq!(tightened.json["drained"], true);
+    assert_eq!(tightened.json["revocation_pending"], false);
+    assert_eq!(tightened.json["barriers"][0]["state"], "drained");
+    assert_eq!(tightened.json["barriers"][0]["fence_at_trigger"], 2);
+    assert!(audit_has(addr, &env.token, "policy_tightened", "applied"));
+    let state = state_json(&env);
+    let grant = state["approval_domain"]["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|grant| grant["grant_id"] == flow.grant_id.as_str())
+        .expect("grant persisted");
+    assert_eq!(grant["state"], "revoked");
+    assert_eq!(grant["terminal_reason"], "policy_superseded");
+    let policies = state["approval_domain"]["policies"].as_array().unwrap();
+    let latest = policies.iter().rev().next().expect("policy");
+    assert_eq!(latest["policy_version"], 8);
+    assert_eq!(latest["policy_digest"], new_digest.as_str());
+
+    // E3: old pending answer is rejected against the new policy/grant state.
+    let old_answer = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "tg-pending",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "tg-pending-answer",
+    );
+    old_answer.assert_error(409, "approval_rejected");
+    assert!(
+        matches!(
+            old_answer.json["details"]["reason"].as_str(),
+            Some("revoked") | Some("fingerprint_changed")
+        ),
+        "{}",
+        old_answer.text
+    );
+    assert!(audit_has(
+        addr,
+        &env.token,
+        "answer_approval",
+        "rejected:approval_rejected"
+    ));
+    let new_request = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "tg-after",
+        terminal_scope()[0].clone(),
+        auto_options(),
+        env.now() + 60_000,
+        Some("tg-after-key"),
+    );
+    new_request.assert_error(409, "revoked");
+    assert_eq!(new_request.json["details"]["state"], "revoked");
+
+    // E3/abort: abort in Ready revokes the issued grant with migration_aborted.
+    let abort_flow = default_ready_flow(addr, &env.token, &env.pairing_token, "tg-abort");
+    let abort = post_control(
+        addr,
+        &env.token,
+        &format!("/v1/migrations/{}/abort", abort_flow.migration_id),
+        control(json!({}), Some("tg-abort-key")),
+    );
+    abort.assert_ok();
+    assert_eq!(abort.json["migration"]["phase"], "aborted");
+    assert_eq!(abort.json["drained"], true);
+    let state = state_json(&env);
+    let grant = state["approval_domain"]["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|grant| grant["grant_id"] == abort_flow.grant_id.as_str())
+        .expect("aborted grant");
+    assert_eq!(grant["state"], "revoked");
+    assert_eq!(grant["terminal_reason"], "migration_aborted");
+}
+
+#[test]
+fn human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding() {
+    let env = TestEnv::new("answer-matrix");
+    let mut config = env.lease_config();
+    config.add_device_token(
+        "device-token-b",
+        id::<TenantId>("tenant-b"),
+        id("device-b"),
+        id("user-b"),
+    );
+    let daemon = RunningDaemon::start(config).expect("start daemon");
+    let addr = daemon.addr();
+
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "am");
+    commit_released_flow(addr, &env.token, &flow);
+    activate_target(addr, &flow);
+
+    let reject_pending = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "am-reject",
+        browser_scope()[0].clone(),
+        auto_options(),
+        env.now() + 120_000,
+        Some("am-reject-create"),
+    );
+    reject_pending.assert_ok();
+    assert_eq!(reject_pending.json["status"], "pending");
+    let allow_pending = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "am-allow",
+        browser_scope()[0].clone(),
+        auto_options(),
+        env.now() + 120_000,
+        Some("am-allow-create"),
+    );
+    allow_pending.assert_ok();
+    assert_eq!(allow_pending.json["status"], "pending");
+
+    // E1/G6: human answers validate priority reasons and never mutate the
+    // pending record on rejection.
+    for (reason, epoch, attempt, grant_version, option) in [
+        ("stale_epoch", 1, flow.target_attempt_id.as_str(), flow.grant_version, "approve"),
+        ("stale_attempt", 2, "other-attempt", flow.grant_version, "approve"),
+        ("stale_grant_version", 2, flow.target_attempt_id.as_str(), flow.grant_version + 1, "approve"),
+        ("unknown_option", 2, flow.target_attempt_id.as_str(), flow.grant_version, "maybe"),
+    ] {
+        let response = answer_approval_key(
+            addr,
+            &env.token,
+            &flow.task_id,
+            "am-reject",
+            option,
+            epoch,
+            attempt,
+            grant_version,
+            &format!("am-bad-{reason}"),
+        );
+        response.assert_error(409, "approval_rejected");
+        assert_eq!(response.json["details"]["reason"], reason, "{}", response.text);
+        assert!(audit_has(
+            addr,
+            &env.token,
+            "answer_approval",
+            "rejected:approval_rejected"
+        ));
+        let record = approval_state(&env, "am-reject").expect("pending record");
+        assert_eq!(record["state"], "pending", "{reason}");
+        assert!(record["answered_option"].is_null(), "{reason}");
+    }
+
+    // Policy-backed answers require an idempotency key.
+    let keyless = post_control(
+        addr,
+        &env.token,
+        &format!("/v1/tasks/{}/approvals/am-reject/answer", flow.task_id),
+        control_envelope(
+            json!({
+                "option_id": "reject",
+                "execution_epoch": 2,
+                "attempt_id": flow.target_attempt_id,
+                "grant_version": flow.grant_version,
+            }),
+            None,
+            Some(&flow.task_id),
+            None,
+            None,
+            None,
+        ),
+    );
+    keyless.assert_error(400, "bad_request");
+    assert!(audit_has(addr, &env.token, "answer_approval", "rejected:bad_request"));
+
+    // E1/no-oracle: cross-tenant calls on every new surface return the same
+    // 404 code/status as a nonexistent id and do not leak tenant-a state.
+    let events_before_cross = task_events(addr, &env.token, &flow.task_id).len();
+    let cross_answer = answer_approval_key(
+        addr,
+        "device-token-b",
+        &flow.task_id,
+        "am-allow",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "cross-answer",
+    );
+    let missing_answer = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "no-such-approval",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "missing-answer",
+    );
+    cross_answer.assert_error(404, "approval_not_found");
+    missing_answer.assert_error(404, "approval_not_found");
+    assert_eq!(cross_answer.status, missing_answer.status);
+
+    let cross_barrier = barrier_get(addr, "device-token-b", &flow.task_id, &flow.target_attempt_id);
+    let missing_barrier = barrier_get(addr, &env.token, "no-such-task", &flow.target_attempt_id);
+    cross_barrier.assert_error(404, "task_not_found");
+    missing_barrier.assert_error(404, "task_not_found");
+
+    let cross_sweep = lease_sweep_req(addr, "device-token-b", &flow.task_id);
+    let missing_sweep = lease_sweep_req(addr, &env.token, "no-such-task");
+    cross_sweep.assert_error(404, "task_not_found");
+    missing_sweep.assert_error(404, "task_not_found");
+
+    let cross_issue = grant_issue_custom(
+        addr,
+        "device-token-b",
+        &flow.task_id,
+        &flow.migration_id,
+        terminal_scope(),
+        60,
+        "cross-grant-issue",
+    );
+    let missing_issue = post_control(
+        addr,
+        &env.token,
+        "/v1/migrations/no-such-migration/grant",
+        control_envelope(
+            json!({"scope": terminal_scope(), "ttl_seconds": 60}),
+            Some("missing-grant-issue"),
+            Some(&flow.task_id),
+            Some("no-such-migration"),
+            None,
+            None,
+        ),
+    );
+    cross_issue.assert_error(404, "migration_not_found");
+    missing_issue.assert_error(404, "migration_not_found");
+
+    let cross_revoke = grant_revoke_req(
+        addr,
+        "device-token-b",
+        &flow.task_id,
+        &flow.migration_id,
+        "cross",
+        "cross-grant-revoke",
+    );
+    let missing_revoke = post_control(
+        addr,
+        &env.token,
+        "/v1/migrations/no-such-migration/grant/revoke",
+        control_envelope(
+            json!({"reason": "cross"}),
+            Some("missing-grant-revoke"),
+            Some(&flow.task_id),
+            Some("no-such-migration"),
+            None,
+            None,
+        ),
+    );
+    cross_revoke.assert_error(404, "migration_not_found");
+    missing_revoke.assert_error(404, "migration_not_found");
+
+    let cross_tighten = grant_tighten_req(
+        addr,
+        "device-token-b",
+        &flow.task_id,
+        &flow.migration_id,
+        sample_approval_policy(),
+        8,
+        "cross",
+        "cross-grant-tighten",
+    );
+    let missing_tighten = post_control(
+        addr,
+        &env.token,
+        "/v1/migrations/no-such-migration/grant/tighten",
+        control_envelope(
+            json!({
+                "approval_policy": sample_approval_policy(),
+                "policy_version": 8,
+                "reason": "cross"
+            }),
+            Some("missing-grant-tighten"),
+            Some(&flow.task_id),
+            Some("no-such-migration"),
+            None,
+            None,
+        ),
+    );
+    cross_tighten.assert_error(404, "migration_not_found");
+    missing_tighten.assert_error(404, "migration_not_found");
+    assert_eq!(approval_state(&env, "am-allow").unwrap()["state"], "pending");
+    assert_eq!(task_events(addr, &env.token, &flow.task_id).len(), events_before_cross);
+
+    // Reject option: accepted answer, state approved for the answer itself,
+    // no lease issued, no side effect.
+    let rejected = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "am-reject",
+        "reject",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "am-reject-answer",
+    );
+    rejected.assert_ok();
+    assert_eq!(rejected.json["answered"], true);
+    assert_eq!(rejected.json["option_id"], "reject");
+    assert_eq!(rejected.json["state"], "approved");
+    assert_eq!(rejected.json["decision_kind"], "human_answered");
+    assert!(rejected.json["lease"].is_null(), "reject option must not issue a lease");
+    let reject_record = approval_state(&env, "am-reject").unwrap();
+    assert_eq!(reject_record["state"], "approved");
+    assert_eq!(reject_record["answered_option"], "reject");
+    assert!(reject_record["answered_at_unix_ms"].is_number());
+    assert!(state_json(&env)["approval_domain"]["leases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|lease| lease["approval_id"] != "am-reject"));
+    let events = task_events(addr, &env.token, &flow.task_id);
+    let reject_event = events_of(&events, "approval_answered")
+        .into_iter()
+        .find(|event| event["payload"]["approval_id"] == "am-reject")
+        .expect("reject approval_answered event");
+    assert_eq!(reject_event["payload"]["option_id"], "reject");
+    assert!(reject_event["payload"]["lease_id"].is_null());
+    let audit = get_audit(addr, &env.token);
+    assert!(audit.iter().any(|record| {
+        record["operation"] == "answer_approval"
+            && record["outcome"] == "applied"
+            && record["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("no lease issued"))
+    }));
+    assert!(!audit.iter().any(|record| {
+        record["operation"] == "lease_issued"
+            && record["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("human_answered"))
+    }));
+
+    // Idempotent answer replay returns the exact response with no new audit or
+    // events; same key with different content conflicts; a new key repeats
+    // already_answered.
+    let audit_before_replay = get_audit(addr, &env.token).len();
+    let events_before_replay = task_events(addr, &env.token, &flow.task_id).len();
+    let replay = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "am-reject",
+        "reject",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "am-reject-answer",
+    );
+    replay.assert_ok();
+    assert_eq!(replay.json, rejected.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before_replay);
+    assert_eq!(
+        task_events(addr, &env.token, &flow.task_id).len(),
+        events_before_replay
+    );
+    let answer_conflict = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "am-reject",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "am-reject-answer",
+    );
+    answer_conflict.assert_error(409, "idempotency_conflict");
+    assert!(audit_has(
+        addr,
+        &env.token,
+        "approval_answer",
+        "rejected:idempotency_conflict"
+    ));
+    let answered_again = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "am-reject",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "am-reject-answer-2",
+    );
+    answered_again.assert_error(409, "approval_rejected");
+    assert_eq!(answered_again.json["details"]["reason"], "already_answered");
+    assert_eq!(approval_state(&env, "am-reject").unwrap()["answered_option"], "reject");
+
+    // G6: human allow answer issues an issued lease bound to the option,
+    // attempt/epoch, fence, grant and policy digest; begin is required before
+    // settle and drains cleanly.
+    let allowed = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "am-allow",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "am-allow-answer",
+    );
+    allowed.assert_ok();
+    assert_eq!(allowed.json["answered"], true);
+    assert_eq!(allowed.json["state"], "approved");
+    assert_eq!(allowed.json["decision_kind"], "human_answered");
+    assert_eq!(allowed.json["option_id"], "approve");
+    assert_eq!(allowed.json["replayed"], false);
+    let lease = &allowed.json["lease"];
+    let human_lease_id = lease["lease_id"].as_str().unwrap().to_owned();
+    assert_eq!(lease["state"], "issued");
+    assert_eq!(lease["decision_kind"], "human_answered");
+    assert_eq!(lease["option_id"], "approve");
+    assert!(
+        lease["option_fingerprint"].as_str().is_some_and(|fp| fp.starts_with("sha256:")),
+        "{}",
+        allowed.text
+    );
+    assert_eq!(lease["fence_token"], 1);
+    assert_eq!(lease["task_id"], flow.task_id.as_str());
+    assert_eq!(lease["attempt_id"], flow.target_attempt_id.as_str());
+    assert_eq!(lease["execution_epoch"], 2);
+    assert_eq!(lease["grant_id"], flow.grant_id.as_str());
+    assert_eq!(lease["grant_version"], flow.grant_version);
+    assert_eq!(lease["policy_version"], POLICY_VERSION);
+    assert_eq!(lease["policy_digest"], sample_policy_digest().as_str());
+    assert_eq!(lease["lease_scope"], browser_scope()[0]);
+    assert!(audit_has(addr, &env.token, "lease_issued", "applied"));
+    let allow_record = approval_state(&env, "am-allow").unwrap();
+    assert_eq!(allow_record["state"], "approved");
+    assert_eq!(allow_record["decision_kind"], "human_answered");
+    assert_eq!(allow_record["answered_option"], "approve");
+
+    // Idempotent replay of human allow must not issue a second lease.
+    let leases_after_allow = state_json(&env)["approval_domain"]["leases"]
+        .as_array()
+        .unwrap()
+        .len();
+    let allow_replay = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "am-allow",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "am-allow-answer",
+    );
+    allow_replay.assert_ok();
+    assert_eq!(allow_replay.json, allowed.json);
+    assert_eq!(
+        state_json(&env)["approval_domain"]["leases"]
+            .as_array()
+            .unwrap()
+            .len(),
+        leases_after_allow
+    );
+
+    let begin = lease_begin_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &human_lease_id,
+        &flow,
+        1,
+        Some("am-allow-begin"),
+    );
+    begin.assert_ok();
+    assert_eq!(begin.json["status"], "active");
+    assert_eq!(begin.json["lease"]["state"], "active");
+    assert_eq!(begin.json["lease"]["decision_kind"], "human_answered");
+    let settle = lease_settle_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &human_lease_id,
+        &flow,
+        1,
+        "applied",
+        Some("am-allow-settle"),
+    );
+    settle.assert_ok();
+    assert_eq!(settle.json["status"], "settled");
+    assert_eq!(settle.json["settlement"], "applied");
+    assert_eq!(settle.json["lease"]["state"], "settled");
+    assert_eq!(settle.json["lease"]["settlement"], "applied");
+    assert_eq!(settle.json["lease"]["fence_token"], 1);
+    assert_eq!(settle.json["drained"], true);
+    assert_eq!(settle.json["revocation_pending"], false);
+    assert_eq!(settle.json["barriers"], json!([]));
+    assert!(audit_has(addr, &env.token, "lease_settled", "applied"));
+    assert_eq!(lease_state(&env, &human_lease_id).unwrap()["state"], "settled");
+}
+
+#[test]
+fn explicit_policy_denial_structured_disabled_distinguished_from_generic_task_disabled() {
+    let env = TestEnv::new("denial");
+    let daemon = env.start_lease();
+    let addr = daemon.addr();
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "dn");
+    commit_released_flow(addr, &env.token, &flow);
+    activate_target(addr, &flow);
+
+    // E4: explicit denied policy rule -> top-level disabled with structured
+    // policy_denied details, persisted and audited.
+    let denied = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "dn-network",
+        json!({"tool_class": "network", "logical_path_prefix": null}),
+        auto_options(),
+        env.now() + 60_000,
+        Some("dn-network-key"),
+    );
+    denied.assert_error(409, "disabled");
+    assert_eq!(denied.json["code"], "disabled");
+    let details = &denied.json["details"];
+    assert_eq!(details["policy_denied"], true, "{}", denied.text);
+    assert_eq!(details["denial_kind"], "policy_denied");
+    assert_eq!(details["approval_id"], "dn-network");
+    assert_eq!(details["state"], "disabled");
+    assert_eq!(details["reason"], "disabled");
+    assert_eq!(details["matched_rule"]["tool_class"], "network");
+    assert!(details["matched_rule"]["logical_path_prefix"].is_null());
+    assert_eq!(details["policy_version"], POLICY_VERSION);
+    assert_eq!(details["policy_digest"], sample_policy_digest().as_str());
+    let denied_record = approval_state(&env, "dn-network").expect("denied record persisted");
+    assert_eq!(denied_record["state"], "disabled");
+    assert_eq!(denied_record["decision_kind"], "rejected");
+    assert_eq!(denied_record["policy_denied"], true);
+    assert_eq!(denied_record["denial_kind"], "policy_denied");
+    assert_eq!(denied_record["details"]["matched_rule"]["tool_class"], "network");
+    assert!(denied_record["details"]["policy_digest"].is_string());
+    assert!(state_json(&env)["approval_domain"]["leases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|lease| lease["approval_id"] != "dn-network"));
+    let events = task_events(addr, &env.token, &flow.task_id);
+    let denied_event = events_of(&events, "approval_requested")
+        .into_iter()
+        .find(|event| event["payload"]["approval_id"] == "dn-network")
+        .expect("denied approval_requested event");
+    assert_eq!(denied_event["payload"]["gate_state"], "disabled");
+    assert_eq!(denied_event["payload"]["gate_reason"], "disabled");
+    assert_eq!(denied_event["payload"]["details"]["policy_denied"], true);
+    assert_eq!(denied_event["payload"]["details"]["denial_kind"], "policy_denied");
+    assert!(get_audit(addr, &env.token).iter().any(|record| {
+        record["operation"] == "create_approval"
+            && record["outcome"] == "rejected:disabled"
+            && record["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("policy_denied=true")
+                    && detail.contains("denial_kind=policy_denied"))
+    }));
+
+    // Answering an explicit-denied record stays structured disabled.
+    let denied_answer = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "dn-network",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "dn-network-answer",
+    );
+    denied_answer.assert_error(409, "disabled");
+    assert_eq!(denied_answer.json["details"]["reason"], "disabled");
+    assert_eq!(denied_answer.json["details"]["policy_denied"], true);
+    assert_eq!(denied_answer.json["details"]["denial_kind"], "policy_denied");
+    assert!(audit_has(
+        addr,
+        &env.token,
+        "answer_approval",
+        "rejected:disabled"
+    ));
+
+    // Condition 2: undeclared scope is machine-distinct from policy_denied and
+    // from generic disabled.
+    let undeclared = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "dn-undeclared",
+        json!({"tool_class": "fs_write", "logical_path_prefix": "workspace/"}),
+        auto_options(),
+        env.now() + 60_000,
+        Some("dn-undeclared-key"),
+    );
+    undeclared.assert_error(409, "undeclared");
+    assert_eq!(undeclared.json["details"]["policy_denied"], false);
+    assert_eq!(undeclared.json["details"]["denial_kind"], "undeclared");
+    assert_eq!(approval_state(&env, "dn-undeclared").unwrap()["state"], "undeclared");
+    assert_eq!(
+        approval_state(&env, "dn-undeclared").unwrap()["decision_kind"],
+        "rejected"
+    );
+
+    // Condition 1: generic task disable -> disabled with policy_denied=false,
+    // denial_kind=disabled, distinguishable from explicit policy denial.
+    let disabled_flow = default_ready_flow(addr, &env.token, &env.pairing_token, "dn-gd");
+    commit_released_flow(addr, &env.token, &disabled_flow);
+    activate_target(addr, &disabled_flow);
+    let cancel = post_control(
+        addr,
+        &env.token,
+        &format!("/v1/tasks/{}/cancel", disabled_flow.task_id),
+        control(json!({"reason": "generic disable"}), Some("dn-cancel")),
+    );
+    cancel.assert_ok();
+    let generic_disabled = create_approval_custom(
+        addr,
+        &disabled_flow.target_token,
+        &disabled_flow.target_runner_id,
+        &disabled_flow,
+        "dn-disabled",
+        terminal_scope()[0].clone(),
+        auto_options(),
+        env.now() + 60_000,
+        Some("dn-disabled-key"),
+    );
+    generic_disabled.assert_error(409, "disabled");
+    assert_eq!(generic_disabled.json["code"], "disabled");
+    let details = &generic_disabled.json["details"];
+    assert_eq!(details["policy_denied"], false, "{}", generic_disabled.text);
+    assert_eq!(details["denial_kind"], "disabled");
+    assert_eq!(details["approval_id"], "dn-disabled");
+    assert_eq!(details["state"], "disabled");
+    assert_eq!(details["reason"], "disabled");
+    assert!(details.get("matched_rule").is_none());
+    let generic_record = approval_state(&env, "dn-disabled").expect("disabled record persisted");
+    assert_eq!(generic_record["state"], "disabled");
+    assert_eq!(generic_record["policy_denied"], false);
+    assert_eq!(generic_record["denial_kind"], "disabled");
+    assert_eq!(generic_record["decision_kind"], "rejected");
+    assert!(get_audit(addr, &env.token).iter().any(|record| {
+        record["operation"] == "create_approval"
+            && record["outcome"] == "rejected:disabled"
+            && record["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("policy_denied=false")
+                    && detail.contains("denial_kind=disabled"))
+    }));
+    assert_ne!(
+        denied.json["details"]["denial_kind"],
+        generic_disabled.json["details"]["denial_kind"]
+    );
+
+    // F1: approval bodies reject unknown secret fields structurally, do not
+    // echo secret marker values, and approval DTO/events/audit contain none of
+    // the configured credentials.
+    let secret_marker = "synthetic-approval-secret-4c1e";
+    let extra = json!({
+        "approval_id": "dn-secret",
+        "task_id": disabled_flow.task_id,
+        "attempt_id": disabled_flow.target_attempt_id,
+        "execution_epoch": 2,
+        "grant_version": disabled_flow.grant_version,
+        "scope": terminal_scope()[0],
+        "description": "request with unknown field",
+        "options": auto_options(),
+        "expires_at_unix_ms": env.now() + 60_000,
+        "idempotency_key": "dn-secret-key",
+        "secret_marker": secret_marker,
+    });
+    let rejected_secret = internal_post(
+        addr,
+        &disabled_flow.target_token,
+        &format!("/internal/runners/{}/approvals", disabled_flow.target_runner_id),
+        extra.clone(),
+    );
+    rejected_secret.assert_error(400, "bad_request");
+    assert!(!rejected_secret.text.contains(secret_marker));
+    let audit_text = serde_json::to_string(&get_audit(addr, &env.token)).unwrap();
+    assert!(!audit_text.contains(secret_marker));
+    assert!(approval_state(&env, "dn-secret").is_none());
+
+    let events_text = serde_json::to_string(&task_events(addr, &env.token, &flow.task_id)).unwrap();
+    let audit_text = serde_json::to_string(&get_audit(addr, &env.token)).unwrap();
+    let record_text = serde_json::to_string(&denied_record).unwrap();
+    let ready_credential = flow.ready_credential["credential_id"]
+        .as_str()
+        .expect("ready credential id");
+    for secret in [
+        env.token.as_str(),
+        env.pairing_token.as_str(),
+        flow.target_token.as_str(),
+        ready_credential,
+    ] {
+        assert!(!denied.text.contains(secret), "approval error leaked credential");
+        assert!(!record_text.contains(secret), "approval record leaked credential");
+        assert!(!events_text.contains(secret), "approval events leaked credential");
+        assert!(!audit_text.contains(secret), "approval audit leaked credential");
+    }
+
+    // F2: explicit-denied and queued requests never record a C-condition
+    // auto-approval/lease chain; the only applied auto_approved audit belongs
+    // to a genuine in-grant auto request on a separate flow.
+    let auto_flow = default_ready_flow(addr, &env.token, &env.pairing_token, "dn-auto");
+    commit_released_flow(addr, &env.token, &auto_flow);
+    activate_target(addr, &auto_flow);
+    let auto = create_approval_custom(
+        addr,
+        &auto_flow.target_token,
+        &auto_flow.target_runner_id,
+        &auto_flow,
+        "dn-auto-ok",
+        terminal_scope()[0].clone(),
+        auto_options(),
+        env.now() + 60_000,
+        Some("dn-auto-key"),
+    );
+    auto.assert_ok();
+    assert_eq!(auto.json["status"], "approved");
+    assert_eq!(auto.json["decision_kind"], "auto_approved");
+    assert_eq!(auto.json["lease"]["state"], "issued");
+    let auto_audit = get_audit(addr, &env.token);
+    let auto_applied = auto_audit
+        .iter()
+        .filter(|record| {
+            record["operation"] == "auto_approved" && record["outcome"] == "applied"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(auto_applied.len(), 1, "only the in-grant request auto-approved");
+    assert!(auto_applied[0]["detail"]
+        .as_str()
+        .is_some_and(|detail| detail.contains("dn-auto-ok")));
+    let auto_events = task_events(addr, &env.token, &auto_flow.task_id);
+    for event_type in [
+        "grant_redeemed",
+        "approval_requested",
+        "auto_approved",
+        "approval_answered",
+    ] {
+        assert!(
+            !events_of(&auto_events, event_type).is_empty(),
+            "missing {event_type} event chain"
+        );
+    }
+    assert!(events_of(&task_events(addr, &env.token, &disabled_flow.task_id), "auto_approved").is_empty());
 }

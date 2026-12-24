@@ -1,0 +1,24 @@
+   Compiling evoremote-controller v0.1.0 (/Users/c2j/orca/workspaces/EvoRemote/m1-run/crates/evoremote-controller)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.64s
+     Running unittests src/lib.rs (target/debug/build/evoremote-controller/740c20799a5d38af/out/evoremote_controller-740c20799a5d38af)
+
+running 1 test
+test approval::tests::runtime_decision_matrix_distinguishes_disabled_undeclared_denied_revoked_fingerprint_pending ... FAILED
+
+failures:
+
+---- approval::tests::runtime_decision_matrix_distinguishes_disabled_undeclared_denied_revoked_fingerprint_pending stdout ----
+
+thread 'approval::tests::runtime_decision_matrix_distinguishes_disabled_undeclared_denied_revoked_fingerprint_pending' (9036569) panicked at crates/evoremote-controller/src/approval.rs:2395:9:
+assertion `left == right` failed
+  left: ("invalid", Some("fingerprint_changed"))
+ right: ("revoked", Some("revoked"))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    approval::tests::runtime_decision_matrix_distinguishes_disabled_undeclared_denied_revoked_fingerprint_pending
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 74 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p evoremote-controller --lib`

@@ -181,6 +181,8 @@ fn container_e2e_controller_handoff_runner_resume_execute_reverse_bundle() {
     } else {
         reverse_validate.json["ready_credential"].clone()
     };
+    let (reverse_grant_id, reverse_grant_version) =
+        issue_grant_req(addr, &flow.task_id, "rv-e2e-mig", "rv-e2e");
     let release = post_control(
         addr,
         DEVICE_TOKEN,
@@ -202,7 +204,11 @@ fn container_e2e_controller_handoff_runner_resume_execute_reverse_bundle() {
         DEVICE_TOKEN,
         &format!("/v1/migrations/rv-e2e-mig/commit"),
         control_envelope(
-            serde_json::json!({"ready_credential": reverse_credential}),
+            serde_json::json!({
+                "ready_credential": reverse_credential,
+                "grant_id": reverse_grant_id,
+                "grant_version": reverse_grant_version
+            }),
             Some("commit-rv-e2e"),
             None,
             None,

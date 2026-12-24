@@ -1,0 +1,9 @@
+{
+  "phase1_overall": "pending_evidence",
+  "phase2_overall": "pass",
+  "phase2_exit_code": 0,
+  "errors": [],
+  "probe_phase_sha256": "sha256:8876ee203447f7a07a15943acc2e1ec3733b559068999a9ccc4183f0d5c8ef6b",
+  "deny_raw_sha256": "sha256:2658dd036c06cbd71884923ee2f036754afdc2c98fc9881453491a54b1344dda",
+  "summary_denied_count_delta": 44
+}

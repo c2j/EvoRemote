@@ -1,0 +1,5 @@
+FROM evoremote-rust:bookworm
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends iptables iproute2 procps \
+    && rm -rf /var/lib/apt/lists/* \
+    && (getent passwd 1000 >/dev/null || useradd -u 1000 -m -s /bin/bash probe)
