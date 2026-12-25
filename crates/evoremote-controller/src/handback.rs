@@ -18,6 +18,7 @@
 //!   replayed/consumed remote credentials are rejected with `epoch_fenced` /
 //!   `credential_replayed` — the dual direction of the E2 fence mechanism.
 
+use crate::session_portability::sha256_hex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
@@ -26,6 +27,8 @@ use std::path::{Path, PathBuf};
 pub const LOCAL_OWNERSHIP_SCHEMA_VERSION: u32 = 1;
 pub const LOCAL_OWNERSHIP_DIR: &str = "reverse-handback";
 pub const LOCAL_OWNERSHIP_FILE: &str = "local-ownership.json";
+pub const LOCAL_OWNERSHIP_TASKS_DIR: &str = "ownership";
+pub const LOCAL_OWNERSHIP_LOCKS_DIR: &str = "locks";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HandbackError {
@@ -34,7 +37,7 @@ pub struct HandbackError {
 }
 
 impl HandbackError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -354,23 +357,74 @@ impl LocalOwnership {
         Ok(())
     }
 
+    fn task_key(task_id: &str) -> Result<String, HandbackError> {
+        if task_id.is_empty() || task_id.len() > 256 {
+            return Err(malformed("ownership store task id is empty or above 256 bytes"));
+        }
+        Ok(sha256_hex(task_id.as_bytes()))
+    }
+
+    pub fn ownership_tasks_dir(state_dir: &Path) -> PathBuf {
+        state_dir
+            .join(LOCAL_OWNERSHIP_DIR)
+            .join(LOCAL_OWNERSHIP_TASKS_DIR)
+    }
+
+    pub fn ownership_path_for_task(
+        state_dir: &Path,
+        task_id: &str,
+    ) -> Result<PathBuf, HandbackError> {
+        Ok(Self::ownership_tasks_dir(state_dir).join(format!(
+            "task-{}.json",
+            Self::task_key(task_id)?
+        )))
+    }
+
     pub fn save(&self, state_dir: &Path) -> Result<(), HandbackError> {
         self.save_with(state_dir, sync_directory)
+    }
+
+    /// Per-task ownership store used by multi-task handback coordination.
+    pub fn save_for_task(&self, state_dir: &Path) -> Result<(), HandbackError> {
+        let target = Self::ownership_path_for_task(state_dir, &self.task_id)?;
+        self.save_to_with(&target, || Ok(()), sync_directory)
     }
 
     fn save_with<S>(&self, state_dir: &Path, sync_dir: S) -> Result<(), HandbackError>
     where
         S: FnOnce(&Path) -> Result<(), HandbackError>,
     {
+        self.save_to_with(&Self::ownership_path(state_dir), || Ok(()), sync_dir)
+    }
+
+    fn save_to_with<B, S>(
+        &self,
+        target: &Path,
+        before_rename: B,
+        sync_dir: S,
+    ) -> Result<(), HandbackError>
+    where
+        B: FnOnce() -> Result<(), HandbackError>,
+        S: FnOnce(&Path) -> Result<(), HandbackError>,
+    {
         self.validate()?;
-        let dir = state_dir.join(LOCAL_OWNERSHIP_DIR);
-        crate::create_private_dir(&dir).map_err(|error| {
+        let dir = target.parent().filter(|path| !path.as_os_str().is_empty()).ok_or_else(|| {
+            HandbackError::new(
+                "io",
+                format!("ownership target {} has no parent directory", target.display()),
+            )
+        })?;
+        crate::create_private_dir(dir).map_err(|error| {
             HandbackError::new("io", format!("create {}: {error}", dir.display()))
         })?;
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|error| malformed(format!("encode local ownership: {error}")))?;
+        let file_name = target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| LOCAL_OWNERSHIP_FILE.to_owned());
         let tmp = dir.join(format!(
-            ".{LOCAL_OWNERSHIP_FILE}.{}.tmp",
+            ".{file_name}.{}.tmp",
             crate::random_token("ownership")
         ));
         let result = (|| {
@@ -390,9 +444,10 @@ impl LocalOwnership {
                 .map_err(|error| HandbackError::new("io", format!("write ownership: {error}")))?;
             file.sync_all()
                 .map_err(|error| HandbackError::new("io", format!("sync ownership: {error}")))?;
-            std::fs::rename(&tmp, Self::ownership_path(state_dir))
+            before_rename()?;
+            std::fs::rename(&tmp, target)
                 .map_err(|error| HandbackError::new("io", format!("rename ownership: {error}")))?;
-            sync_dir(&dir)?;
+            sync_dir(dir)?;
             Ok(())
         })();
         if result.is_err() {
@@ -402,8 +457,30 @@ impl LocalOwnership {
     }
 
     pub fn load(state_dir: &Path) -> Result<Option<Self>, HandbackError> {
-        let path = Self::ownership_path(state_dir);
-        let bytes = match std::fs::read(&path) {
+        Self::load_from_path(&Self::ownership_path(state_dir))
+    }
+
+    pub fn load_for_task(state_dir: &Path, task_id: &str) -> Result<Option<Self>, HandbackError> {
+        let path = Self::ownership_path_for_task(state_dir, task_id)?;
+        let loaded = Self::load_from_path(&path)?;
+        if let Some(record) = &loaded {
+            if record.task_id != task_id {
+                return Err(HandbackError::new(
+                    "local_ownership_corrupt",
+                    format!(
+                        "local ownership {} is bound to task {:?}, expected {:?}",
+                        path.display(),
+                        record.task_id,
+                        task_id
+                    ),
+                ));
+            }
+        }
+        Ok(loaded)
+    }
+
+    fn load_from_path(path: &Path) -> Result<Option<Self>, HandbackError> {
+        let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
@@ -421,6 +498,37 @@ impl LocalOwnership {
         })?;
         ownership.validate()?;
         Ok(Some(ownership))
+    }
+
+    /// Lists every per-task ownership record in deterministic task-id order.
+    pub fn list_task_ownerships(state_dir: &Path) -> Result<Vec<Self>, HandbackError> {
+        let dir = Self::ownership_tasks_dir(state_dir);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(HandbackError::new(
+                    "io",
+                    format!("read_dir {}: {error}", dir.display()),
+                ));
+            }
+        };
+        let mut records = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                HandbackError::new("io", format!("read_dir {}: {error}", dir.display()))
+            })?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("task-") || !name.ends_with(".json") {
+                continue;
+            }
+            if let Some(record) = Self::load_from_path(&entry.path())? {
+                records.push(record);
+            }
+        }
+        records.sort_by(|left, right| left.task_id.cmp(&right.task_id));
+        Ok(records)
     }
 
     pub fn is_epoch_fenced(&self, epoch: u64) -> bool {
@@ -509,6 +617,55 @@ impl LocalOwnership {
             "remote_write_denied",
             "execution ownership is local; remote credentials are rejected",
         ))
+    }
+}
+
+/// Held exclusive flock for a per-task or per-workspace handback guard. The
+/// lock file is intentionally never unlinked: removing an flocked path would
+/// let a second opener lock a new inode and reintroduce a double owner.
+#[derive(Debug)]
+pub struct HandbackLock {
+    _file: std::fs::File,
+}
+
+/// Acquires a non-blocking exclusive flock for `key` (for example
+/// `task:<task_id>` or `workspace:<canonical-workspace>`). Concurrent holders
+/// fail closed with `handback_busy`; the kernel releases the flock if the
+/// process dies.
+pub fn acquire_lock(state_dir: &Path, key: &str) -> Result<HandbackLock, HandbackError> {
+    if key.is_empty() || key.len() > 4096 {
+        return Err(HandbackError::new(
+            "handback_malformed",
+            "handback lock key is empty or above 4096 bytes",
+        ));
+    }
+    let dir = state_dir
+        .join(LOCAL_OWNERSHIP_DIR)
+        .join(LOCAL_OWNERSHIP_LOCKS_DIR);
+    crate::create_private_dir(&dir).map_err(|error| {
+        HandbackError::new("io", format!("create {}: {error}", dir.display()))
+    })?;
+    let path = dir.join(format!("{}.lock", sha256_hex(key.as_bytes())));
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path).map_err(|error| {
+        HandbackError::new("io", format!("open lock {}: {error}", path.display()))
+    })?;
+    match crate::try_flock_exclusive(&file) {
+        crate::FlockOutcome::Acquired => Ok(HandbackLock { _file: file }),
+        crate::FlockOutcome::HeldByOther => Err(HandbackError::new(
+            "handback_busy",
+            "another handback holds the exclusive guard for this task or workspace",
+        )),
+        crate::FlockOutcome::Unsupported => Err(HandbackError::new(
+            "handback_lock_unsupported",
+            "exclusive flock is unavailable on this platform; refusing an unguarded handback",
+        )),
     }
 }
 
@@ -814,4 +971,149 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(entries, vec![LOCAL_OWNERSHIP_FILE.to_owned()]);
     }
+    fn ownership_for_task(task_id: &str) -> LocalOwnership {
+        let mut migration = migration_view();
+        migration["migration"]["task_id"] = json!(task_id);
+        let mut task = task_view();
+        task["task"]["task_id"] = json!(task_id);
+        LocalOwnership::acquire_from_authoritative_views(&migration, &task).unwrap()
+    }
+
+    #[test]
+    fn handback_per_task_ownership_store_isolates_tasks_and_lists() {
+        let tmp = TempDir::new("ownership-task-store");
+        let state_dir = tmp.path().join("state");
+        let ownership_one = ownership_for_task("task-1");
+        let ownership_two = ownership_for_task("task-2");
+        let path_one = LocalOwnership::ownership_path_for_task(&state_dir, "task-1").unwrap();
+        let path_two = LocalOwnership::ownership_path_for_task(&state_dir, "task-2").unwrap();
+        assert_ne!(path_one, path_two);
+        assert!(
+            path_one.starts_with(LocalOwnership::ownership_tasks_dir(&state_dir))
+        );
+        assert!(LocalOwnership::load_for_task(&state_dir, "task-1").unwrap().is_none());
+        assert!(LocalOwnership::load(&state_dir).unwrap().is_none());
+
+        ownership_one.save_for_task(&state_dir).unwrap();
+        ownership_two.save_for_task(&state_dir).unwrap();
+        assert_eq!(
+            LocalOwnership::load_for_task(&state_dir, "task-1")
+                .unwrap()
+                .unwrap(),
+            ownership_one
+        );
+        assert_eq!(
+            LocalOwnership::load_for_task(&state_dir, "task-2")
+                .unwrap()
+                .unwrap(),
+            ownership_two
+        );
+        assert!(LocalOwnership::load(&state_dir).unwrap().is_none());
+        assert!(LocalOwnership::load_for_task(&state_dir, "task-missing").unwrap().is_none());
+        let listed = LocalOwnership::list_task_ownerships(&state_dir).unwrap();
+        assert_eq!(listed, vec![ownership_one.clone(), ownership_two.clone()]);
+
+        // A record copied under another task's key is rejected as corrupt.
+        std::fs::copy(&path_one, &path_two).unwrap();
+        let error = LocalOwnership::load_for_task(&state_dir, "task-2").unwrap_err();
+        assert_eq!(error.code(), "local_ownership_corrupt");
+
+        // Per-task save failure keeps the previous record and leaves no tmp file.
+        let mut candidate = ownership_one.clone();
+        candidate.owner_epoch = 4;
+        candidate.previous_remote_epoch = 3;
+        candidate.active_fenced_epochs = vec![1, 2, 3];
+        let error = candidate
+            .save_to_with(
+                &path_one,
+                || Err(HandbackError::new("io", "injected per-task pre-rename failure")),
+                |_| Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), "io");
+        assert_eq!(
+            LocalOwnership::load_for_task(&state_dir, "task-1")
+                .unwrap()
+                .unwrap(),
+            ownership_one
+        );
+        let entries = std::fs::read_dir(LocalOwnership::ownership_tasks_dir(&state_dir))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|name| !name.ends_with(".tmp")));
+    }
+
+    #[test]
+    fn handback_locks_are_exclusive_stressed_and_never_unlinked() {
+        let tmp = TempDir::new("ownership-locks");
+        let state_dir = tmp.path().join("state");
+        let held = acquire_lock(&state_dir, "task:task-1").unwrap();
+        let error = acquire_lock(&state_dir, "task:task-1").unwrap_err();
+        assert_eq!(error.code(), "handback_busy");
+        let other = acquire_lock(&state_dir, "workspace:/tmp/elsewhere").unwrap();
+        drop(other);
+        // Dropping another key does not release the task guard.
+        assert_eq!(
+            acquire_lock(&state_dir, "task:task-1").unwrap_err().code(),
+            "handback_busy"
+        );
+        drop(held);
+        let reacquired = acquire_lock(&state_dir, "task:task-1").unwrap();
+        drop(reacquired);
+
+        let lock_dir = state_dir
+            .join(LOCAL_OWNERSHIP_DIR)
+            .join(LOCAL_OWNERSHIP_LOCKS_DIR);
+        let task_lock_name = format!("{}.lock", sha256_hex(b"task:task-1"));
+        assert!(lock_dir.join(&task_lock_name).is_file());
+        assert!(lock_dir
+            .join(format!("{}.lock", sha256_hex(b"workspace:/tmp/elsewhere")))
+            .is_file());
+
+        // 8 threads x 400 rounds race for one key: the invariant is that at
+        // most one holder is inside the critical section at any moment.
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use std::sync::Arc;
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let acquired = Arc::new(AtomicUsize::new(0));
+        let state_shared = Arc::new(state_dir.clone());
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            let acquired = Arc::clone(&acquired);
+            let state_shared = Arc::clone(&state_shared);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..400 {
+                    match acquire_lock(&state_shared, "task:stress-key") {
+                        Ok(lock) => {
+                            let previous = active.fetch_add(1, AtomicOrdering::SeqCst);
+                            assert_eq!(previous, 0, "two live handback lock holders");
+                            max_active.fetch_max(1, AtomicOrdering::SeqCst);
+                            acquired.fetch_add(1, AtomicOrdering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_micros(100));
+                            active.fetch_sub(1, AtomicOrdering::SeqCst);
+                            drop(lock);
+                        }
+                        Err(error) => assert_eq!(error.code(), "handback_busy"),
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert!(acquired.load(AtomicOrdering::SeqCst) > 0);
+        assert_eq!(max_active.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(active.load(AtomicOrdering::SeqCst), 0);
+        let after = acquire_lock(&state_dir, "task:stress-key").unwrap();
+        drop(after);
+        assert!(lock_dir
+            .join(format!("{}.lock", sha256_hex(b"task:stress-key")))
+            .is_file());
+    }
+
 }
