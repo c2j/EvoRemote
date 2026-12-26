@@ -5,7 +5,7 @@
 - 范围：docs/14 rev 3.2 的 E7-hardening/M3。fence 语义的首次验证已前移 E7-min/M1，本档只做更广故障组合、压力与多任务规模化，不改 fence 判定。
 - 边界：未修改 EvoBuddy；未改 `evoremote-protocol` 线类型；未改 Controller 执行权事务与状态表（`execution.rs` 未动）；未改 `admit_*` fence 判定。前序 worker 的在途改动基于落后 `origin/main` 的 `e8a3d52`，测试文件无法直接套用，源码三路合并后接到本基线，并补了可观测调度与三方冲突回归。
 - 测试基线（本轮变更前，`cargo test --workspace --offline -- --list` 对 `8f11584`）：**165 项**（实跑 **164 passed / 0 failed / 1 ignored**）。唯一 ignored 是既有 `owner_lock_holder_helper`，由 `lock_is_released_when_the_holder_is_killed` 拉起，本轮未动。
-- 本轮本机 macOS 全量：`cargo test --workspace --offline -- --test-threads=8` 退出码 0，**184 passed / 0 failed / 1 ignored**（+20，只增不减）。
+- 修复后本机 macOS 全量：`cargo test --workspace --no-fail-fast --offline` 退出码 0，**185 passed / 0 failed / 1 ignored**（较基线 +21，只增不减；新增锁生命周期确定性回归测试）。
 
 ## 1. 代码交付与职责
 
@@ -36,9 +36,11 @@
 
 | 项 | 测试 | 证据 |
 |---|---|---|
-| 高并发回迁 | `e7_stress_high_concurrency_handback_invariant` | 16 线程 × 8 轮 = 128 次同一 job。每轮恰好 1 次成功、其余 `handback_busy`；成功的 ownership 全等；最终锁文件仍在且无 `.tmp`。单元测试另有 8 线程 × 400 轮的 flock 互斥探针 |
+| 高并发回迁 | `e7_stress_high_concurrency_handback_invariant` | 16 线程 × 8 轮 = 128 次同一 job。每轮至少 1 次成功，其余失败全部为 `handback_busy`；成功的 ownership 全等；最终锁文件仍在且无 `.tmp`。不保证每轮恰好 1 次成功：非阻塞 flock 下同一 job 的幂等回迁在持锁者释放后可被同轮其他线程再次成功执行，测试断言的是真实不变量（每轮 ≥1 次成功、成功 ownership 全等、无其他失败码）。单元测试另有 8 线程 × 400 轮的 flock 互斥探针 |
 | 大批量产物 | `e7_stress_large_artifact_bundle_restore` | 512 文件 × 4096 字节 = 2,097,152 字节，逐文件内容与 hash 校验，baseline 512 项。条目上限改成 8 时 9 文件包在派发前 `bundle_invalid`，工作区不存在、baseline 不变 |
 | 长时间任务回迁 | `e7_stress_long_running_task_handback` | 8 次 dispatch、120 个 progress 事件，序号连续。回迁后迟到事件 `409 epoch_fenced` 并审计；daemon 重启后 120 条仍在，旧凭据重放仍 `409 epoch_fenced` |
+
+`coordinator_held_locks_block_conflicting_jobs_until_dispatch_completes` 用 `on_dispatched` 钩子把 job A 停在两把 flock 均已获取之后：阻塞期间同 task 不同 workspace 与不同 task 同 workspace 的 job 都必须以 `handback_busy` 被拒且不写工作区、不落 ownership；放行 A 后 A 成功，随后同一 job 的幂等重试与先前被拒的同 workspace job 均成功，锚定锁 guard 的生命周期覆盖整个 dispatch/restore 而非仅获取瞬间。
 
 ## 4. 多任务规模化
 
@@ -53,7 +55,7 @@
 
 `coordinator_three_way_conflict_preserves_local_edits_and_applies_the_rest` 锚定既有三方规则：两边都改的文件保留本地并出冲突提示，只改本地的文件保留，远端新增文件写入，baseline 只推进已应用文件。
 
-## 5. 变异（4 项，均红后恢复）
+## 5. 变异（5 项，均红后恢复）
 
 | 变异 | 改法 | 打红的测试 |
 |---|---|---|
@@ -61,8 +63,9 @@
 | M2 | `flock` 被他人持有时仍当获取成功 | `handback_locks_are_exclusive_stressed_and_never_unlinked`：`unwrap_err()` on `Ok(HandbackLock)` |
 | M3 | 调度从严格优先级改成输入序 | `coordinator_dispatches_strict_priority_and_isolates_per_task_state`：left `["job-low","job-mid","job-high"]` |
 | M4 | 未提交的反向视图也接受 | `handback_rejects_inconsistent_authoritative_views`：`unwrap_err()` on `Ok(LocalOwnership)` |
+| M5 | `run_job` 获取两把 flock 后立即 drop（early-drop） | `coordinator_held_locks_block_conflicting_jobs_until_dispatch_completes`：`same-task job must fail while A holds the task guard`（仅 drop workspace 锁时在 `same-workspace job must fail while A holds the workspace guard` 变红） |
 
-四处均已改回。源码中无 `MUTATION` 残留。
+M1–M4 的测试名与失败断言已逐项与源码核对一致；M5 在临时副本实跑（同时 early-drop 两把锁，以及仅 early-drop workspace 锁）均打红后恢复。源码中无 `MUTATION` 残留。
 
 ## 6. 未做与未改
 

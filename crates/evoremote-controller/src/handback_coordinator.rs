@@ -1443,6 +1443,151 @@ mod tests {
         let _reacquired = acquire_lock(&state_dir, "task:task-locked").unwrap();
     }
 
+    #[test]
+    fn coordinator_held_locks_block_conflicting_jobs_until_dispatch_completes() {
+        let tmp = TempDir::new("lock-lifetime");
+        let state_dir = tmp.path().join("state");
+        let policy = PackagePolicy::default();
+        let base_files = files(&[("result.txt", "lock-lifetime-content")]);
+        let workspace_a = tmp.path().join("workspaces").join("job-a");
+        let workspace_b = tmp.path().join("workspaces").join("job-b");
+
+        // Job A blocks inside the dispatch hook after acquiring both guards.
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<String>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let mut job_a = make_job_at(
+            "job-a",
+            "task-a",
+            "rv-a",
+            1,
+            workspace_a.clone(),
+            &base_files,
+        );
+        job_a.on_dispatched = Some(Arc::new(move |job_id: &str| {
+            let _ = started_tx.send(job_id.to_owned());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5));
+        }));
+        let state_for_a = state_dir.clone();
+        let policy_for_a = policy.clone();
+        let worker_a = thread::spawn(move || {
+            execute_handback_batch(
+                &state_for_a,
+                vec![job_a],
+                generous_budget(),
+                &policy_for_a,
+            )
+        });
+        let dispatched = started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("job A must reach the dispatch hook");
+        assert_eq!(dispatched, "job-a");
+
+        // Same task, different workspace: the task guard held by A refuses it.
+        let same_task = make_job_at(
+            "job-same-task",
+            "task-a",
+            "rv-a",
+            1,
+            workspace_b.clone(),
+            &base_files,
+        );
+        let report =
+            execute_handback_batch(&state_dir, vec![same_task], generous_budget(), &policy).unwrap();
+        let failure = report
+            .failure("job-same-task")
+            .expect("same-task job must fail while A holds the task guard");
+        assert_eq!(failure.code, "handback_busy");
+        assert_eq!(failure.dispatch_index, Some(0));
+        assert_eq!(failure.finish_index, Some(0));
+        assert!(!workspace_b.exists(), "blocked job must not write");
+        assert!(
+            LocalOwnership::load_for_task(&state_dir, "task-a")
+                .unwrap()
+                .is_none(),
+            "blocked job must not persist ownership"
+        );
+
+        // Different task, same workspace: the workspace guard held by A refuses it.
+        let same_workspace = make_job_at(
+            "job-same-workspace",
+            "task-b",
+            "rv-b",
+            1,
+            workspace_a.clone(),
+            &base_files,
+        );
+        let report = execute_handback_batch(
+            &state_dir,
+            vec![same_workspace.clone()],
+            generous_budget(),
+            &policy,
+        )
+        .unwrap();
+        let failure = report
+            .failure("job-same-workspace")
+            .expect("same-workspace job must fail while A holds the workspace guard");
+        assert_eq!(failure.code, "handback_busy");
+        assert_eq!(failure.dispatch_index, Some(0));
+        assert_eq!(failure.finish_index, Some(0));
+        assert!(!workspace_a.exists(), "blocked job must not write");
+        assert!(
+            LocalOwnership::load_for_task(&state_dir, "task-b")
+                .unwrap()
+                .is_none(),
+            "blocked job must not persist ownership"
+        );
+
+        // Release A: it restores cleanly under the guards it acquired.
+        release_tx.send(()).unwrap();
+        let report = worker_a.join().unwrap().unwrap();
+        let success = report.success("job-a").expect("job A succeeds after release");
+        assert_eq!(success.restore.status, RestoreStatus::Clean);
+        assert_eq!(
+            std::fs::read_to_string(workspace_a.join("result.txt")).unwrap(),
+            "lock-lifetime-content"
+        );
+        assert_eq!(
+            LocalOwnership::load_for_task(&state_dir, "task-a")
+                .unwrap()
+                .unwrap(),
+            success.ownership
+        );
+
+        // Once A drops both guards, an idempotent retry of the same job succeeds.
+        let retry = make_job_at(
+            "job-a-retry",
+            "task-a",
+            "rv-a",
+            1,
+            workspace_a.clone(),
+            &base_files,
+        );
+        let report =
+            execute_handback_batch(&state_dir, vec![retry], generous_budget(), &policy).unwrap();
+        assert!(report.success("job-a-retry").is_some());
+
+        // And the previously blocked same-workspace job is admitted.
+        let report = execute_handback_batch(
+            &state_dir,
+            vec![same_workspace],
+            generous_budget(),
+            &policy,
+        )
+        .unwrap();
+        let success = report
+            .success("job-same-workspace")
+            .expect("same-workspace job succeeds after A releases the guard");
+        assert_eq!(success.ownership.task_id, "task-b");
+        assert_eq!(
+            std::fs::read_to_string(workspace_a.join("result.txt")).unwrap(),
+            "lock-lifetime-content"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn coordinator_local_persistence_failure_keeps_ownership_unclaimed_and_recovers() {
