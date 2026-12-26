@@ -69,6 +69,7 @@ pub const OWNER_LOCK_FILE: &str = "owner.lock";
 pub mod session_portability;
 pub mod reverse;
 pub mod handback;
+pub mod handback_coordinator;
 pub mod registry;
 pub mod package;
 pub mod execution;
