@@ -106,9 +106,13 @@ impl DaemonConfig {
         Ok(config)
     }
 
-    pub fn with_production_policy(mut self, policy: ProductionPolicy) -> Self {
+    pub fn with_production_policy(
+        mut self,
+        policy: ProductionPolicy,
+    ) -> Result<Self, ChecklistError> {
+        policy.validate()?;
         self.production = policy;
-        self
+        Ok(self)
     }
 
     pub fn loopback(data_path: impl Into<PathBuf>) -> Self {
@@ -219,7 +223,9 @@ impl RunningDaemon {
             None => Authority::open(config.data_path),
         }
         .map_err(|error| DaemonError::Authority(error.to_string()))?;
-        authority.set_production_policy(config.production);
+        authority
+            .set_production_policy(config.production)
+            .map_err(|error| DaemonError::Authority(error.to_string()))?;
         for (profile_id, digest, adapter, supported) in &config.egress_profiles {
             authority.register_egress_profile(profile_id, digest, adapter, *supported);
         }
@@ -361,6 +367,7 @@ fn status_reason(status: u16) -> &'static str {
         413 => "Payload Too Large",
         422 => "Unprocessable Entity",
         423 => "Locked",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Error",

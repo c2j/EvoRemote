@@ -650,9 +650,14 @@ impl Authority {
         self.state.incarnation.clone()
     }
 
-    pub fn set_production_policy(&mut self, policy: ProductionPolicy) {
+    pub fn set_production_policy(
+        &mut self,
+        policy: ProductionPolicy,
+    ) -> Result<(), crate::production::ChecklistError> {
+        policy.validate()?;
         self.idempotency_retention_ms = policy.idempotency_retention_ms;
         self.production = policy;
+        Ok(())
     }
 
     pub fn production_policy(&self) -> &ProductionPolicy {
@@ -1163,9 +1168,10 @@ impl Authority {
         Ok(())
     }
 
-    fn tenant_active_counts(
+    fn tenant_active_occupancy(
         state: &AuthorityState,
         tenant_id: &TenantId,
+        extra_resumed_source_task: Option<&TaskId>,
     ) -> (usize, usize) {
         let active: Vec<&AuthorityMigration> = state
             .migrations
@@ -1174,12 +1180,17 @@ impl Authority {
                 migration.tenant_id == *tenant_id && !migration.phase.is_terminal()
             })
             .collect();
-        let active_tasks = active
+        let mut active_tasks = active
             .iter()
             .map(|migration| migration.task_id.clone())
-            .collect::<BTreeSet<_>>()
-            .len();
-        (active.len(), active_tasks)
+            .collect::<BTreeSet<_>>();
+        let mut active_migrations = active.len();
+        if let Some(task_id) = extra_resumed_source_task {
+            // m3-mutation:reverse-source-occupancy
+            active_migrations += 1;
+            active_tasks.insert(task_id.clone());
+        }
+        (active_migrations, active_tasks.len())
     }
 
     fn quota_error(
@@ -1189,7 +1200,22 @@ impl Authority {
         now: u64,
         state: &AuthorityState,
     ) -> Option<ProtocolError> {
-        let (active_migrations, active_tasks) = Self::tenant_active_counts(state, tenant_id);
+        self.quota_error_with_extra_source(tenant_id, operation, now, state, None)
+    }
+
+    fn quota_error_with_extra_source(
+        &self,
+        tenant_id: &TenantId,
+        operation: &str,
+        now: u64,
+        state: &AuthorityState,
+        extra_resumed_source_task: Option<&TaskId>,
+    ) -> Option<ProtocolError> {
+        let (active_migrations, active_tasks) = Self::tenant_active_occupancy(
+            state,
+            tenant_id,
+            extra_resumed_source_task,
+        );
         production::check_quota(
             &self.production.limits,
             active_migrations,
@@ -1677,9 +1703,13 @@ impl Authority {
         }
         let mut candidate = self.state.clone();
         self.cleanup_idempotency(&mut candidate, now)?;
-        if let Some(error) =
-            self.quota_error(&device.tenant_id, "reverse_migration", now, &candidate)
-        {
+        if let Some(error) = self.quota_error_with_extra_source(
+            &device.tenant_id,
+            "reverse_migration",
+            now,
+            &candidate,
+            Some(task_id),
+        ) {
             return self.reject_audited(
                 &device.tenant_id,
                 actor,

@@ -10,6 +10,7 @@ use evoremote_controller::production::{
     Exposure, ObservabilityConfig, ProductionChecklist, ProductionLimits, ProductionPolicy,
 };
 use evoremote_controller::session_portability::sha256_hex;
+use evoremote_protocol::e2::*;
 use evoremote_protocol::TenantId;
 use evoremote_protocol::WireError;
 use serde_json::{json, Value};
@@ -67,6 +68,7 @@ struct TestEnv {
     clock: Arc<AtomicU64>,
     tenant: TenantId,
     token: String,
+    pairing_token: String,
     policy: ProductionPolicy,
 }
 
@@ -77,6 +79,7 @@ impl TestEnv {
             clock: Arc::new(AtomicU64::new(NOW_MS)),
             tenant: id("tenant-a"),
             token: "device-token-a".to_owned(),
+            pairing_token: "pairing-token-a".to_owned(),
             policy,
         }
     }
@@ -89,17 +92,23 @@ impl TestEnv {
         self.dir.join("authority.json")
     }
 
-    fn config(&self) -> DaemonConfig {
+    fn config_with_policy(&self, policy: ProductionPolicy) -> DaemonConfig {
         let mut config = DaemonConfig::loopback(self.data_path())
-            .with_production_policy(self.policy.clone());
+            .with_production_policy(policy)
+            .expect("valid production policy");
         config.add_device_token(
             &self.token,
             self.tenant.clone(),
             id("device-a"),
             id("user-a"),
         );
+        config.add_pairing_token(&self.pairing_token, self.tenant.clone());
         let clock = self.clock.clone();
         config.with_clock(Box::new(move || clock.load(Ordering::SeqCst)))
+    }
+
+    fn config(&self) -> DaemonConfig {
+        self.config_with_policy(self.policy.clone())
     }
 
     fn start(&self) -> RunningDaemon {
@@ -122,6 +131,7 @@ impl Drop for TestEnv {
 #[derive(Debug, Clone)]
 struct Resp {
     status: u16,
+    status_line: String,
     text: String,
     json: Value,
 }
@@ -205,10 +215,16 @@ fn http_request(
         .nth(1)
         .and_then(|value| value.parse::<u16>().ok())
         .unwrap_or(0);
+    let status_line = status_line.to_owned();
     let body_bytes = &raw[header_end + 4..];
     let text = String::from_utf8_lossy(body_bytes).into_owned();
     let json = serde_json::from_slice::<Value>(body_bytes).unwrap_or(Value::Null);
-    Resp { status, text, json }
+    Resp {
+        status,
+        status_line,
+        text,
+        json,
+    }
 }
 
 fn http_json(addr: SocketAddr, method: &str, path: &str, token: Option<&str>, body: Value) -> Resp {
@@ -271,6 +287,453 @@ fn alert_codes(snapshot: &Value) -> HashSet<String> {
         .iter()
         .map(|alert| alert["code"].as_str().expect("alert code").to_owned())
         .collect()
+}
+
+fn digest_label(label: &str) -> String {
+    format!("sha256:{}", sha256_hex(label.as_bytes()))
+}
+
+fn proof(label: &str) -> String {
+    digest_label(&format!("stop-proof:{label}"))
+}
+
+fn sample_approval_policy() -> Value {
+    json!({
+        "schema_version": 1,
+        "default_decision": "require_approval",
+        "tools": [
+            {"tool_class": "terminal", "logical_path_prefix": null, "decision": "pre_grantable"},
+            {"tool_class": "browser", "logical_path_prefix": null, "decision": "requires_approval"},
+            {"tool_class": "network", "logical_path_prefix": null, "decision": "denied"}
+        ],
+        "network": {
+            "egress_profile_id": "opencode-v1-m1-isolated",
+            "egress_policy_digest": "sha256:02f1905d3d225b4a0e9548bc21ffcd71cc560d3d02746f5a0fe810a3a51f5871"
+        },
+        "grant_policy": {"max_ttl_seconds": 3600},
+        "resources": {"max_wall_clock_seconds": 3600, "max_tool_calls": 100}
+    })
+}
+
+fn sample_policy_digest() -> String {
+    let value = sample_approval_policy();
+    let policy = evoremote_controller::approval::parse_bounded_policy(
+        &serde_json::to_vec(&value).unwrap(),
+    )
+    .expect("sample approval policy valid");
+    evoremote_controller::approval::policy_digest(&policy).expect("sample policy digest")
+}
+
+fn sample_package() -> Value {
+    let capture = "capture-1";
+    let workspace_digest = digest_label("workspace-1");
+    let provider_digest = digest_label("provider-1");
+    let events_digest = digest_label("events-1");
+    json!({
+        "schema_version": 1,
+        "capture_id": capture,
+        "manifest": {
+            "authority": AUTHORITY_MANIFEST,
+            "digest": digest_label("manifest-1"),
+            "capture_id": capture,
+            "barrier": {
+                "workspace_digest": workspace_digest,
+                "provider_digest": provider_digest,
+                "events_digest": events_digest,
+                "events_from": 0,
+                "events_to": 2
+            }
+        },
+        "task_state": {
+            "authority": AUTHORITY_TASK_STATE,
+            "digest": digest_label("task-state-1")
+        },
+        "provider_state": {
+            "authority": AUTHORITY_PROVIDER_STATE,
+            "capture_id": capture,
+            "digest": provider_digest
+        },
+        "workspace": {
+            "authority": AUTHORITY_WORKSPACE,
+            "capture_id": capture,
+            "digest": workspace_digest
+        },
+        "policy": {
+            "authority": AUTHORITY_POLICY,
+            "digest": sample_policy_digest(),
+            "policy_version": 7,
+            "requested_host_invoke": [],
+            "approval_policy": sample_approval_policy()
+        },
+        "events": {
+            "authority": AUTHORITY_EVENTS,
+            "capture_id": capture,
+            "digest": events_digest,
+            "from_sequence": 0,
+            "to_sequence": 2,
+            "tool_call_segment": true,
+            "tool_calls": [
+                {
+                    "tool_call_id": "tool-call-1",
+                    "tool_class": "terminal",
+                    "exit_status": 0,
+                    "effect_confirmed": true,
+                    "retry_allowed": false
+                }
+            ]
+        }
+    })
+}
+
+fn package_bytes(value: &Value) -> Vec<u8> {
+    serde_json::to_vec(value).unwrap()
+}
+
+fn control_envelope(
+    body: Value,
+    idempotency_key: Option<&str>,
+    task_id: Option<&str>,
+    migration_id: Option<&str>,
+    execution_id: Option<&str>,
+    execution_epoch: Option<u64>,
+) -> Value {
+    json!({
+        "protocol_version": 1,
+        "request_id": "req-1",
+        "idempotency_key": idempotency_key,
+        "task_id": task_id,
+        "execution_id": execution_id,
+        "migration_id": migration_id,
+        "execution_epoch": execution_epoch,
+        "expected_state_version": null,
+        "body": body,
+    })
+}
+
+fn control(body: Value, idempotency_key: Option<&str>) -> Value {
+    control_envelope(body, idempotency_key, None, None, None, None)
+}
+
+fn post_control(addr: SocketAddr, token: &str, path: &str, envelope: Value) -> Resp {
+    http_json(addr, "POST", path, Some(token), envelope)
+}
+
+fn register_runner(addr: SocketAddr, pairing_token: &str, runner_id: &str) -> String {
+    let response = http_json(
+        addr,
+        "POST",
+        "/internal/runners/register",
+        Some(pairing_token),
+        json!({"runner_id": runner_id}),
+    );
+    response.assert_ok();
+    response.json["runner_credential"]
+        .as_str()
+        .expect("runner credential")
+        .to_owned()
+}
+
+fn internal_post(addr: SocketAddr, runner_token: &str, path: &str, body: Value) -> Resp {
+    http_json(addr, "POST", path, Some(runner_token), body)
+}
+
+struct ReadyFlow {
+    prefix: String,
+    task_id: String,
+    execution_id: String,
+    migration_id: String,
+    source_runner_id: String,
+    target_runner_id: String,
+    target_attempt_id: String,
+    platform_instance_id: String,
+    manifest_digest: String,
+    ready_credential: Value,
+    target_token: String,
+    grant_id: String,
+    grant_version: u64,
+}
+
+fn upload_chunk(
+    addr: SocketAddr,
+    token: &str,
+    migration_id: &str,
+    upload_id: &str,
+    index: u64,
+    bytes: &[u8],
+    claimed_digest: Option<&str>,
+) -> Resp {
+    let path = format!("/v1/migrations/{migration_id}/uploads/{upload_id}/chunks/{index}");
+    let headers: Vec<(&str, &str)> = claimed_digest
+        .map(|digest| vec![("X-Chunk-Sha256", digest)])
+        .unwrap_or_default();
+    http_request(addr, "PUT", &path, Some(token), &headers, bytes)
+}
+
+fn upload_and_complete(
+    addr: SocketAddr,
+    token: &str,
+    migration_id: &str,
+    bytes: &[u8],
+) -> (Resp, String) {
+    let manifest = format!("sha256:{}", sha256_hex(bytes));
+    let create = post_control(
+        addr,
+        token,
+        &format!("/v1/migrations/{migration_id}/uploads"),
+        control(
+            json!({"manifest_digest": manifest, "total_size": bytes.len()}),
+            None,
+        ),
+    );
+    if create.status != 200 {
+        return (create, manifest);
+    }
+    let upload_id = create
+        .json
+        .get("upload_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .expect("upload_id");
+    for (index, chunk) in bytes.chunks(64 * 1024).enumerate() {
+        let response = upload_chunk(
+            addr,
+            token,
+            migration_id,
+            &upload_id,
+            index as u64,
+            chunk,
+            Some(&format!("sha256:{}", sha256_hex(chunk))),
+        );
+        if response.status != 200 {
+            return (response, manifest);
+        }
+    }
+    let complete = post_control(
+        addr,
+        token,
+        &format!("/v1/migrations/{migration_id}/uploads/{upload_id}/complete"),
+        control(json!({}), None),
+    );
+    (complete, manifest)
+}
+
+fn validate_migration(addr: SocketAddr, token: &str, migration_id: &str) -> Resp {
+    post_control(
+        addr,
+        token,
+        &format!("/v1/migrations/{migration_id}/validate"),
+        control(json!({}), None),
+    )
+}
+
+fn issue_grant_req(
+    addr: SocketAddr,
+    token: &str,
+    task_id: &str,
+    migration_id: &str,
+    prefix: &str,
+) -> Resp {
+    post_control(
+        addr,
+        token,
+        &format!("/v1/migrations/{migration_id}/grant"),
+        control_envelope(
+            json!({
+                "scope": [{"tool_class": "terminal", "logical_path_prefix": null}],
+                "ttl_seconds": 3600
+            }),
+            Some(&format!("grant-{prefix}")),
+            Some(task_id),
+            Some(migration_id),
+            None,
+            None,
+        ),
+    )
+}
+
+fn source_release_req(addr: SocketAddr, token: &str, flow: &ReadyFlow, key: &str) -> Resp {
+    post_control(
+        addr,
+        token,
+        &format!("/v1/migrations/{}/source-release", flow.migration_id),
+        control(
+            json!({
+                "source_runner_id": flow.source_runner_id,
+                "source_epoch": 1,
+                "manifest_digest": flow.manifest_digest,
+                "stop_proof_digest": proof(&flow.prefix),
+            }),
+            Some(key),
+        ),
+    )
+}
+
+fn commit_req(
+    addr: SocketAddr,
+    token: &str,
+    flow: &ReadyFlow,
+    credential: &Value,
+    key: &str,
+) -> Resp {
+    post_control(
+        addr,
+        token,
+        &format!("/v1/migrations/{}/commit", flow.migration_id),
+        control_envelope(
+            json!({
+                "ready_credential": credential,
+                "grant_id": flow.grant_id,
+                "grant_version": flow.grant_version
+            }),
+            Some(key),
+            None,
+            None,
+            None,
+            None,
+        ),
+    )
+}
+
+fn claim_start_req(
+    addr: SocketAddr,
+    runner_token: &str,
+    runner_id: &str,
+    migration_id: &str,
+    epoch: u64,
+    attempt_id: &str,
+    platform_instance_id: &str,
+) -> Resp {
+    internal_post(
+        addr,
+        runner_token,
+        &format!("/internal/runners/{runner_id}/start/claim"),
+        json!({
+            "migration_id": migration_id,
+            "execution_epoch": epoch,
+            "attempt_id": attempt_id,
+            "platform_instance_id": platform_instance_id,
+        }),
+    )
+}
+
+fn ack_start_req(
+    addr: SocketAddr,
+    runner_token: &str,
+    runner_id: &str,
+    migration_id: &str,
+    intent_id: &str,
+    epoch: u64,
+    attempt_id: &str,
+    platform_instance_id: &str,
+) -> Resp {
+    internal_post(
+        addr,
+        runner_token,
+        &format!("/internal/runners/{runner_id}/start/ack"),
+        json!({
+            "migration_id": migration_id,
+            "intent_id": intent_id,
+            "execution_epoch": epoch,
+            "attempt_id": attempt_id,
+            "platform_instance_id": platform_instance_id,
+            "confirmed_resumed": true,
+        }),
+    )
+}
+
+fn resumed_flow(addr: SocketAddr, token: &str, pairing_token: &str, prefix: &str) -> ReadyFlow {
+    post_create(addr, token, &create_request(prefix)).assert_ok();
+    let migration_id = format!("{prefix}-mig");
+    let task_id = format!("{prefix}-task");
+    let bytes = package_bytes(&sample_package());
+    let (complete, manifest) = upload_and_complete(addr, token, &migration_id, &bytes);
+    complete.assert_ok();
+    let validated = validate_migration(addr, token, &migration_id);
+    validated.assert_ok();
+    assert_eq!(validated.json["needs_review"], false, "{}", validated.text);
+    let ready_credential = validated.json["ready_credential"].clone();
+    assert!(ready_credential.is_object(), "{}", validated.text);
+    let grant = issue_grant_req(addr, token, &task_id, &migration_id, prefix);
+    grant.assert_ok();
+    let grant_id = grant.json["grant"]["grant_id"]
+        .as_str()
+        .expect("grant id")
+        .to_owned();
+    let grant_version = grant.json["grant"]["grant_version"]
+        .as_u64()
+        .expect("grant version");
+    let target_runner_id = format!("{prefix}-target");
+    let target_token = register_runner(addr, pairing_token, &target_runner_id);
+    let flow = ReadyFlow {
+        prefix: prefix.to_owned(),
+        task_id,
+        execution_id: format!("{prefix}-exec"),
+        migration_id,
+        source_runner_id: format!("{prefix}-source"),
+        target_runner_id,
+        target_attempt_id: format!("{prefix}-tgt-attempt"),
+        platform_instance_id: format!("{prefix}-platform"),
+        manifest_digest: manifest,
+        ready_credential,
+        target_token,
+        grant_id,
+        grant_version,
+    };
+    source_release_req(addr, token, &flow, &format!("release-{prefix}")).assert_ok();
+    commit_req(
+        addr,
+        token,
+        &flow,
+        &flow.ready_credential,
+        &format!("commit-{prefix}"),
+    )
+    .assert_ok();
+    let claim = claim_start_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow.migration_id,
+        2,
+        &flow.target_attempt_id,
+        &flow.platform_instance_id,
+    );
+    claim.assert_ok();
+    let intent_id = claim.json["intent_id"]
+        .as_str()
+        .expect("intent id")
+        .to_owned();
+    let ack = ack_start_req(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow.migration_id,
+        &intent_id,
+        2,
+        &flow.target_attempt_id,
+        &flow.platform_instance_id,
+    );
+    ack.assert_ok();
+    assert_eq!(ack.json["phase"], "resumed", "{}", ack.text);
+    flow
+}
+
+fn reverse_migration_request(flow: &ReadyFlow, reverse_migration_id: &str) -> Value {
+    let body = json!({
+        "migration_id": reverse_migration_id,
+        "target_runner_id": format!("{reverse_migration_id}-target"),
+        "target_attempt_id": format!("{reverse_migration_id}-attempt"),
+        "platform_instance_id": format!("{reverse_migration_id}-platform"),
+        "image_digest": image_digest(),
+        "policy_version": 7,
+    });
+    control_envelope(
+        body,
+        Some(&format!("reverse-{reverse_migration_id}")),
+        Some(&flow.task_id),
+        Some(reverse_migration_id),
+        Some(&flow.execution_id),
+        None,
+    )
 }
 
 fn checklist_path() -> PathBuf {
@@ -771,6 +1234,72 @@ fn deployment_checklist_is_fixed_restart_fail_closed() {
                     .remove("runner_process_restart");
             }),
         ),
+        (
+            "non_private_bind_denied",
+            Box::new(|value| {
+                value["bind"] = json!("8.8.8.8:7443");
+                value["exposure"] = json!("private_tunnel");
+                value["tunnel"] = json!("tailscale");
+            }),
+        ),
+        (
+            "non_private_bind_denied",
+            Box::new(|value| {
+                value["bind"] = json!("[::ffff:8.8.8.8]:7443");
+                value["exposure"] = json!("private_tunnel");
+                value["tunnel"] = json!("tailscale");
+            }),
+        ),
+        (
+            "unspecified_bind_denied",
+            Box::new(|value| {
+                value["bind"] = json!("[::ffff:0.0.0.0]:7443");
+                value["exposure"] = json!("private_tunnel");
+                value["tunnel"] = json!("tailscale");
+            }),
+        ),
+        (
+            "unsupported_tunnel",
+            Box::new(|value| {
+                value["bind"] = json!("10.0.0.5:7443");
+                value["exposure"] = json!("private_tunnel");
+                value["tunnel"] = json!("public internet port-forward");
+            }),
+        ),
+        (
+            "invalid_tunnel",
+            Box::new(|value| {
+                value["bind"] = json!("10.0.0.5:7443");
+                value["exposure"] = json!("private_tunnel");
+                value["tunnel"] = json!(format!("tailscale{}", " ".repeat(300)));
+            }),
+        ),
+        (
+            "unexpected_tunnel",
+            Box::new(|value| value["tunnel"] = json!("")),
+        ),
+        (
+            "invalid_deployment_id",
+            Box::new(|value| value["deployment_id"] = json!(" mars-prod-v1 ")),
+        ),
+        (
+            "conditional_restart_orchestration",
+            Box::new(|value| {
+                value["restart_orchestration"]["daemon_kill9"] =
+                    json!("restart daemon if needed")
+            }),
+        ),
+        (
+            "invalid_data_dir",
+            Box::new(|value| value["data_dir"] = json!("//var/lib/evoremote")),
+        ),
+        (
+            "invalid_restart_orchestration",
+            Box::new(|value| {
+                value["restart_orchestration"]["runner_process_restart"] =
+                    json!(format!("kill -9{}", " ".repeat(2050)));
+            }),
+        ),
     ];
     for (index, (expected_code, mutate)) in cases.into_iter().enumerate() {
         let mut candidate = value.clone();
@@ -848,6 +1377,224 @@ fn deployment_checklist_is_fixed_restart_fail_closed() {
     assert!(env.dir.join("owner.lock").exists());
 }
 
+#[test]
+fn daemon_config_rejects_invalid_production_policy() {
+    let env = TestEnv::new("invalid-policy", policy((1, 64), 80, (1 << 30, 2 << 30)));
+    let cases: Vec<(&str, ProductionPolicy)> = vec![
+        ("invalid_limits", policy((0, 64), 80, (1 << 30, 2 << 30))),
+        ("invalid_limits", policy((64, 0), 80, (1 << 30, 2 << 30))),
+        ("invalid_limits", policy((100_001, 64), 80, (1 << 30, 2 << 30))),
+        ("invalid_observability", policy((64, 64), 0, (1 << 30, 2 << 30))),
+        ("invalid_observability", policy((64, 64), 100, (1 << 30, 2 << 30))),
+        ("invalid_observability", policy((64, 64), 80, (0, 2 << 30))),
+        ("invalid_observability", policy((64, 64), 80, (2 << 30, 2 << 30))),
+        ("invalid_observability", policy((64, 64), 80, (2 << 30, 1 << 30))),
+        (
+            "invalid_retention",
+            ProductionPolicy {
+                idempotency_retention_ms: 1000,
+                ..policy((64, 64), 80, (1 << 30, 2 << 30))
+            },
+        ),
+    ];
+    for (expected_code, invalid) in cases {
+        let error = match DaemonConfig::loopback(env.data_path()).with_production_policy(invalid) {
+            Ok(_) => panic!("invalid production policy must be rejected by DaemonConfig"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, expected_code, "detail={}", error.detail);
+    }
+    let mut authority = evoremote_controller::execution::Authority::open(env.dir.join("policy.json"))
+        .expect("open authority");
+    let error = authority
+        .set_production_policy(policy((0, 64), 80, (1 << 30, 2 << 30)))
+        .expect_err("invalid production policy must be rejected by Authority");
+    assert_eq!(error.code, "invalid_limits");
+}
+
+#[test]
+fn quota_429_http_status_line_and_envelope_match_docs() {
+    let env = TestEnv::new("quota-429-schema", policy((1, 64), 80, (1 << 30, 2 << 30)));
+    let daemon = env.start();
+    let addr = daemon.addr();
+    create_migration(addr, &env.token, "first").assert_ok();
+    let rejected = create_migration(addr, &env.token, "second");
+    rejected.assert_error(429, "quota_exceeded");
+    assert_eq!(
+        rejected.status_line, "HTTP/1.1 429 Too Many Requests",
+        "429 reason phrase must be Too Many Requests"
+    );
+    let object = rejected.json.as_object().expect("json object");
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "authoritative_state_required",
+            "code",
+            "details",
+            "message",
+            "operation_id",
+            "status"
+        ],
+        "429 envelope must match docs/20; body={}",
+        rejected.text
+    );
+    assert!(!object.contains_key("service_blocked"));
+    assert_eq!(rejected.json["code"], "quota_exceeded");
+    assert_eq!(rejected.json["status"], 429);
+    assert_eq!(
+        rejected.json["message"],
+        "tenant active migration quota exceeded (1/1)"
+    );
+    assert_eq!(rejected.json["operation_id"], Value::Null);
+    assert_eq!(rejected.json["authoritative_state_required"], false);
+    let details = rejected.json["details"].as_object().expect("details object");
+    let mut detail_keys: Vec<&str> = details.keys().map(String::as_str).collect();
+    detail_keys.sort_unstable();
+    assert_eq!(
+        detail_keys,
+        vec![
+            "limit",
+            "occurred_at_unix_ms",
+            "operation",
+            "scope",
+            "tenant_id",
+            "used"
+        ],
+        "details schema mismatch; body={}",
+        rejected.text
+    );
+    assert_eq!(rejected.json["details"]["scope"], "active_migrations");
+    assert_eq!(rejected.json["details"]["used"], 1);
+    assert_eq!(rejected.json["details"]["limit"], 1);
+    assert_eq!(rejected.json["details"]["operation"], "create_migration");
+    assert_eq!(rejected.json["details"]["tenant_id"], "tenant-a");
+    assert_eq!(
+        rejected.json["details"]["occurred_at_unix_ms"],
+        json!(env.now())
+    );
+    let events = audit(addr, &env.token);
+    let rejection: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["outcome"] == "rejected:quota_exceeded")
+        .collect();
+    assert_eq!(rejection.len(), 1);
+    assert_eq!(rejection[0]["tenant_id"], "tenant-a");
+    assert_eq!(rejection[0]["operation"], "create_migration");
+    assert_eq!(rejection[0]["occurred_at_unix_ms"], json!(env.now()));
+    assert_eq!(rejection[0]["migration_id"], "second-mig");
+}
+
+#[test]
+fn reverse_migration_quota_counts_resumed_source_and_audits_rejection() {
+    let env = TestEnv::new("reverse-quota", policy((1, 64), 80, (1 << 30, 2 << 30)));
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let flow = resumed_flow(addr, &env.token, &env.pairing_token, "forward");
+
+    let task = http_request(
+        addr,
+        "GET",
+        &format!("/v1/tasks/{}", flow.task_id),
+        Some(&env.token),
+        &[],
+        &[],
+    );
+    task.assert_ok();
+    assert_eq!(task.json["task"]["phase"], "resumed");
+
+    let before = observability(addr, &env.token);
+    before.assert_ok();
+    assert_eq!(before.json["counters"]["migrations_total"], 1);
+    assert_eq!(before.json["counters"]["migrations_by_phase"]["resumed"], 1);
+    assert_eq!(before.json["counters"]["active_migrations"], 0);
+    assert_eq!(before.json["quotas"]["active_migrations"]["used"], 0);
+    assert_eq!(before.json["quotas"]["active_migrations"]["limit"], 1);
+    assert_eq!(before.json["quotas"]["active_migrations"]["remaining"], 1);
+
+    let reverse_request = reverse_migration_request(&flow, "reverse-mig");
+    let rejected = post_control(
+        addr,
+        &env.token,
+        &format!("/v1/tasks/{}/reverse-migrations", flow.task_id),
+        reverse_request.clone(),
+    );
+    rejected.assert_error(429, "quota_exceeded");
+    assert_eq!(rejected.status_line, "HTTP/1.1 429 Too Many Requests");
+    assert_eq!(rejected.json["details"]["scope"], "active_migrations");
+    assert_eq!(rejected.json["details"]["used"], 1);
+    assert_eq!(rejected.json["details"]["limit"], 1);
+    assert_eq!(rejected.json["details"]["operation"], "reverse_migration");
+    assert_eq!(rejected.json["details"]["tenant_id"], "tenant-a");
+    assert_eq!(
+        rejected.json["details"]["occurred_at_unix_ms"],
+        json!(env.now())
+    );
+
+    let events = audit(addr, &env.token);
+    let quota_rejections: Vec<&Value> = events
+        .iter()
+        .filter(|event| {
+            event["outcome"] == "rejected:quota_exceeded"
+                && event["operation"] == "reverse_migration"
+        })
+        .collect();
+    assert_eq!(quota_rejections.len(), 1, "reverse quota rejection must be audited");
+    assert_eq!(quota_rejections[0]["tenant_id"], "tenant-a");
+    assert_eq!(quota_rejections[0]["operation"], "reverse_migration");
+    assert_eq!(quota_rejections[0]["occurred_at_unix_ms"], json!(env.now()));
+    assert_eq!(quota_rejections[0]["migration_id"], "reverse-mig");
+    assert_eq!(quota_rejections[0]["task_id"], flow.task_id);
+
+    let after_reject = observability(addr, &env.token);
+    after_reject.assert_ok();
+    assert_eq!(after_reject.json["counters"]["migrations_total"], 1);
+    assert_eq!(after_reject.json["counters"]["active_migrations"], 0);
+    assert_eq!(after_reject.json["quotas"]["active_migrations"]["used"], 0);
+
+    daemon.shutdown();
+    let restarted = RunningDaemon::start(
+        env.config_with_policy(policy((2, 64), 80, (1 << 30, 2 << 30))),
+    )
+    .expect("restart with limit 2");
+    let retry = post_control(
+        restarted.addr(),
+        &env.token,
+        &format!("/v1/tasks/{}/reverse-migrations", flow.task_id),
+        reverse_request,
+    );
+    retry.assert_ok();
+    assert_eq!(retry.json["migration"]["phase"], "preparing");
+    assert_eq!(retry.json["migration"]["direction"], "reverse");
+    assert_eq!(retry.json["migration"]["migration_id"], "reverse-mig");
+
+    let events_after = audit(restarted.addr(), &env.token);
+    assert!(
+        events_after.iter().any(|event| {
+            event["operation"] == "reverse_migration" && event["outcome"] == "applied"
+        }),
+        "admitted reverse migration must be audited"
+    );
+    assert_eq!(
+        events_after
+            .iter()
+            .filter(|event| event["outcome"] == "rejected:quota_exceeded")
+            .count(),
+        1
+    );
+    let after_admit = observability(restarted.addr(), &env.token);
+    after_admit.assert_ok();
+    assert_eq!(after_admit.json["counters"]["migrations_total"], 2);
+    assert_eq!(after_admit.json["counters"]["migrations_by_phase"]["resumed"], 1);
+    assert_eq!(after_admit.json["counters"]["migrations_by_phase"]["preparing"], 1);
+    assert_eq!(after_admit.json["counters"]["active_migrations"], 1);
+    assert_eq!(after_admit.json["counters"]["active_tasks"], 1);
+    assert_eq!(after_admit.json["quotas"]["active_migrations"]["used"], 1);
+    assert_eq!(after_admit.json["quotas"]["active_migrations"]["limit"], 2);
+    assert_eq!(after_admit.json["quotas"]["active_migrations"]["remaining"], 1);
+}
+
 /// Scratch-copy mutation probes. Each probe copies the controller crate to a
 /// fresh temp directory, plants one defect, and runs one anchor test as its
 /// own package. The product tree is never edited. A zero exit means the probe
@@ -876,13 +1623,51 @@ fn m3_mutation_probes_turn_red_on_scratch_copies() {
             replacement: "pub fn validate(&self) -> Result<ValidatedChecklist, ChecklistError> { // m3-mutation:checklist-gate\n        return Ok(ValidatedChecklist {\n            bind: \"127.0.0.1:1\".parse().expect(\"loopback\"),\n            data_dir: PathBuf::from(\"/var/lib/evoremote\"),\n            policy: ProductionPolicy::default(),\n        });",
             anchor: "deployment_checklist_is_fixed_restart_fail_closed",
         },
+        MutationProbe {
+            name: "private-bind-admit-all",
+            file: "src/production.rs",
+            needle: "fn is_private_or_loopback_bind(ip: IpAddr) -> bool {",
+            replacement: "fn is_private_or_loopback_bind(_ip: IpAddr) -> bool {\n    return true;\n}\nfn is_private_or_loopback_bind_original(ip: IpAddr) -> bool {",
+            anchor: "deployment_checklist_is_fixed_restart_fail_closed",
+        },
+        MutationProbe {
+            name: "reverse-source-not-counted",
+            file: "src/execution.rs",
+            needle: "            // m3-mutation:reverse-source-occupancy\n            active_migrations += 1;\n            active_tasks.insert(task_id.clone());",
+            replacement: "            // m3-mutation:reverse-source-occupancy\n            let _ = task_id;",
+            anchor: "reverse_migration_quota_counts_resumed_source_and_audits_rejection",
+        },
+        MutationProbe {
+            name: "429-error-reason",
+            file: "src/daemon.rs",
+            needle: "429 => \"Too Many Requests\",",
+            replacement: "429 => \"Error\",",
+            anchor: "quota_429_http_status_line_and_envelope_match_docs",
+        },
     ];
     for probe in probes {
-        let status = run_mutation_probe(&probe);
+        let output = run_mutation_probe(&probe);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            !status.success(),
-            "mutation {} must fail its anchor {}; mutating the product tree is the control that the anchor is real",
+            !output.status.success(),
+            "mutation {} must fail its anchor {}; mutating the product tree is the control that the anchor is real; stdout={stdout} stderr={stderr}",
             probe.name, probe.anchor
+        );
+        assert!(
+            stdout.contains(&format!("test {} ... FAILED", probe.anchor)),
+            "mutation {} must make the anchor test itself run and fail, not fail to compile; stdout={stdout} stderr={stderr}",
+            probe.name
+        );
+        assert!(
+            stdout.contains("test result: FAILED"),
+            "mutation {} must produce a failed test run, not a compile or harness error; stdout={stdout} stderr={stderr}",
+            probe.name
+        );
+        assert!(
+            !stderr.contains("could not compile"),
+            "mutation {} must fail an assertion instead of failing to compile; stderr={stderr}",
+            probe.name
         );
     }
 }
@@ -895,7 +1680,7 @@ struct MutationProbe {
     anchor: &'static str,
 }
 
-fn run_mutation_probe(probe: &MutationProbe) -> std::process::ExitStatus {
+fn run_mutation_probe(probe: &MutationProbe) -> std::process::Output {
     let serial = DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
     let scratch = std::env::temp_dir().join(format!(
         "evoremote-m3-mutation-{}-{}-{serial}",
@@ -956,7 +1741,7 @@ fn run_mutation_probe(probe: &MutationProbe) -> std::process::ExitStatus {
         .output()
         .expect("run mutated cargo test");
     let _ = std::fs::remove_dir_all(&scratch);
-    output.status
+    output
 }
 
 fn copy_tree(from: &Path, to: &Path) {

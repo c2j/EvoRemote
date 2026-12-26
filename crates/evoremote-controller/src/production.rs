@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::SocketAddr;
-use std::path::{Component, Path, PathBuf};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 
 pub const PRODUCTION_SCHEMA_VERSION: u32 = 1;
 pub const CHECKLIST_SCHEMA_VERSION: u32 = 1;
@@ -133,7 +133,6 @@ pub struct ProductionChecklist {
     pub deployment_id: String,
     pub bind: String,
     pub exposure: Exposure,
-    #[serde(deserialize_with = "deserialize_optional_string")]
     pub tunnel: Option<String>,
     pub data_dir: String,
     pub limits: ProductionLimits,
@@ -149,26 +148,60 @@ pub struct ValidatedChecklist {
     pub policy: ProductionPolicy,
 }
 
-fn deserialize_optional_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<String>::deserialize(deserializer)?;
-    Ok(value.filter(|item| !item.is_empty()))
-}
+pub const PRIVATE_TUNNEL_TOKENS: &[&str] = &[
+    "cloudflare-tunnel",
+    "headscale",
+    "nebula",
+    "ssh",
+    "tailscale",
+    "wireguard",
+    "zerotier",
+];
+
+const CONDITIONAL_ASCII_PHRASES: &[&str] = &[
+    "as appropriate",
+    "as needed",
+    "as necessary",
+    "conditional",
+    "depending on",
+    "if available",
+    "if needed",
+    "if necessary",
+    "if required",
+    "if so",
+    "only if",
+    "optional",
+    "when needed",
+    "when necessary",
+    "when required",
+];
+
+const CONDITIONAL_CJK_PHRASES: &[&str] = &[
+    "条件",
+    "允许时",
+    "如果需要",
+    "如需",
+    "必要时",
+    "需要时",
+    "可选",
+    "视情况",
+];
 
 fn reject_conditional(field: &str, value: &str) -> Result<(), ChecklistError> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.len() > 2048 {
+    if value.trim().is_empty() || value.len() > 2048 {
         return Err(ChecklistError::new(
             "invalid_restart_orchestration",
             format!("{field} must be a non-empty fixed procedure (1..=2048 bytes)"),
         ));
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("conditional")
-        || lower.contains("if available")
-        || trimmed.contains("条件允许")
+    let lower = value.to_ascii_lowercase();
+    let normalized = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    if CONDITIONAL_ASCII_PHRASES
+        .iter()
+        .any(|phrase| normalized.contains(phrase))
+        || CONDITIONAL_CJK_PHRASES
+            .iter()
+            .any(|phrase| value.contains(phrase))
     {
         return Err(ChecklistError::new(
             "conditional_restart_orchestration",
@@ -176,6 +209,58 @@ fn reject_conditional(field: &str, value: &str) -> Result<(), ChecklistError> {
         ));
     }
     Ok(())
+}
+
+fn ipv4_is_private_or_loopback(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+    let rfc1918 = octets[0] == 10
+        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+        || (octets[0] == 192 && octets[1] == 168);
+    let link_local = octets[0] == 169 && octets[1] == 254;
+    (octets[0] == 127) || rfc1918 || link_local || cgnat
+}
+
+fn ipv6_is_private_or_loopback(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    let segments = ip.segments();
+    // IPv4-mapped addresses follow the IPv4 allowlist.
+    if segments[..6] == [0, 0, 0, 0, 0, 0xffff] {
+        let mapped = Ipv4Addr::new(
+            (segments[6] >> 8) as u8,
+            segments[6] as u8,
+            (segments[7] >> 8) as u8,
+            segments[7] as u8,
+        );
+        return ipv4_is_private_or_loopback(mapped);
+    }
+    let unique_local = (segments[0] & 0xfe00) == 0xfc00; // fc00::/7
+    let link_local = (segments[0] & 0xffc0) == 0xfe80; // fe80::/10
+    unique_local || link_local
+}
+
+fn is_unspecified_or_mapped_unspecified(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() {
+                return true;
+            }
+            let segments = v6.segments();
+            segments[..6] == [0, 0, 0, 0, 0, 0xffff]
+                && segments[6] == 0
+                && segments[7] == 0
+        }
+    }
+}
+
+fn is_private_or_loopback_bind(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => ipv4_is_private_or_loopback(v4),
+        IpAddr::V6(v6) => ipv6_is_private_or_loopback(v6),
+    }
 }
 
 impl ProductionChecklist {
@@ -205,16 +290,16 @@ impl ProductionChecklist {
                 ),
             ));
         }
-        let deployment_id = self.deployment_id.trim();
+        let deployment_id = &self.deployment_id;
         if deployment_id.is_empty()
             || deployment_id.len() > 128
             || !deployment_id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
         {
             return Err(ChecklistError::new(
                 "invalid_deployment_id",
-                "deployment_id must be 1..=128 characters of [A-Za-z0-9._-]",
+                "deployment_id must be 1..=128 normalized bytes of [A-Za-z0-9._-]",
             ));
         }
         let bind = self.bind.parse::<SocketAddr>().map_err(|error| {
@@ -234,57 +319,75 @@ impl ProductionChecklist {
                 if self.tunnel.is_some() {
                     return Err(ChecklistError::new(
                         "unexpected_tunnel",
-                        "loopback exposure must not declare a tunnel",
+                        "loopback exposure must not declare a tunnel (tunnel: null)",
                     ));
                 }
             }
             Exposure::PrivateTunnel => {
-                if bind.ip().is_unspecified() {
+                if is_unspecified_or_mapped_unspecified(bind.ip()) {
                     return Err(ChecklistError::new(
                         "unspecified_bind_denied",
                         "private_tunnel exposure must not bind an unspecified address",
                     ));
                 }
-                let tunnel = self.tunnel.as_deref().unwrap_or_default().trim();
-                if tunnel.is_empty() || tunnel.len() > 256 {
+                if !is_private_or_loopback_bind(bind.ip()) {
+                    return Err(ChecklistError::new(
+                        "non_private_bind_denied",
+                        "private_tunnel exposure requires a loopback, RFC1918, link-local, CGNAT or IPv6 ULA address",
+                    ));
+                }
+                let Some(tunnel) = self.tunnel.as_deref() else {
+                    return Err(ChecklistError::new(
+                        "tunnel_required",
+                        "private_tunnel exposure requires a tunnel declaration",
+                    ));
+                };
+                if tunnel.is_empty() {
                     return Err(ChecklistError::new(
                         "tunnel_required",
                         "private_tunnel exposure requires a non-empty tunnel declaration",
                     ));
                 }
+                if tunnel.len() > 256 {
+                    return Err(ChecklistError::new(
+                        "invalid_tunnel",
+                        "tunnel declaration must be <=256 raw bytes",
+                    ));
+                }
+                if !PRIVATE_TUNNEL_TOKENS.contains(&tunnel) {
+                    return Err(ChecklistError::new(
+                        "unsupported_tunnel",
+                        format!(
+                            "tunnel must be one of the explicit private transports {:?}",
+                            PRIVATE_TUNNEL_TOKENS
+                        ),
+                    ));
+                }
             }
         }
-        if self.data_dir.contains('\0') {
-            return Err(ChecklistError::new(
-                "invalid_data_dir",
-                "data_dir must not contain NUL bytes",
-            ));
-        }
-        let data_dir = Path::new(&self.data_dir);
-        if self.data_dir.is_empty()
-            || self.data_dir.len() > 4096
-            || !data_dir.is_absolute()
-            || data_dir == Path::new("/")
-            || data_dir
-                .components()
-                .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+        let raw_dir = &self.data_dir;
+        if raw_dir.contains('\0')
+            || raw_dir.is_empty()
+            || raw_dir.len() > 4096
+            || !raw_dir.starts_with('/')
+            || raw_dir == "/"
+            || raw_dir.ends_with('/')
+            || raw_dir.contains("//")
+            || raw_dir
+                .split('/')
+                .skip(1)
+                .any(|segment| segment.is_empty() || segment == "." || segment == "..")
         {
             return Err(ChecklistError::new(
                 "invalid_data_dir",
-                "data_dir must be an absolute normalized path other than /",
+                "data_dir must be a canonical absolute path other than / (no '.', '..', '//' or trailing slash)",
             ));
         }
-        self.validate_limits()?;
-        self.validate_observability()?;
+        let data_dir = PathBuf::from(raw_dir);
+        validate_limits(&self.limits)?;
+        validate_observability(&self.observability)?;
         let retention = self.retention.idempotency_retention_ms;
-        if !(MIN_IDEMPOTENCY_RETENTION_MS..=MAX_IDEMPOTENCY_RETENTION_MS).contains(&retention) {
-            return Err(ChecklistError::new(
-                "invalid_retention",
-                format!(
-                    "idempotency_retention_ms must be within {MIN_IDEMPOTENCY_RETENTION_MS}..={MAX_IDEMPOTENCY_RETENTION_MS}"
-                ),
-            ));
-        }
+        validate_retention(retention)?;
         reject_conditional(
             "restart_orchestration.daemon_kill9",
             &self.restart_orchestration.daemon_kill9,
@@ -311,7 +414,7 @@ impl ProductionChecklist {
         )?;
         Ok(ValidatedChecklist {
             bind,
-            data_dir: data_dir.to_path_buf(),
+            data_dir,
             policy: ProductionPolicy {
                 limits: self.limits.clone(),
                 observability: self.observability.clone(),
@@ -319,35 +422,53 @@ impl ProductionChecklist {
             },
         })
     }
+}
 
-    fn validate_limits(&self) -> Result<(), ChecklistError> {
-        let limits = &self.limits;
-        if limits.max_active_migrations_per_tenant == 0
-            || limits.max_active_migrations_per_tenant > MAX_TENANT_LIMIT
-            || limits.max_active_tasks_per_tenant == 0
-            || limits.max_active_tasks_per_tenant > MAX_TENANT_LIMIT
-        {
-            return Err(ChecklistError::new(
-                "invalid_limits",
-                format!("tenant limits must be within 1..={MAX_TENANT_LIMIT}"),
-            ));
-        }
-        Ok(())
+impl ProductionPolicy {
+    pub fn validate(&self) -> Result<(), ChecklistError> {
+        validate_limits(&self.limits)?;
+        validate_observability(&self.observability)?;
+        validate_retention(self.idempotency_retention_ms)
     }
+}
 
-    fn validate_observability(&self) -> Result<(), ChecklistError> {
-        let observability = &self.observability;
-        if !(1..=99).contains(&observability.quota_warn_percent)
-            || observability.storage_warn_bytes == 0
-            || observability.storage_critical_bytes <= observability.storage_warn_bytes
-        {
-            return Err(ChecklistError::new(
-                "invalid_observability",
-                "quota_warn_percent must be 1..=99 and storage_critical_bytes must exceed storage_warn_bytes > 0",
-            ));
-        }
-        Ok(())
+fn validate_limits(limits: &ProductionLimits) -> Result<(), ChecklistError> {
+    if limits.max_active_migrations_per_tenant == 0
+        || limits.max_active_migrations_per_tenant > MAX_TENANT_LIMIT
+        || limits.max_active_tasks_per_tenant == 0
+        || limits.max_active_tasks_per_tenant > MAX_TENANT_LIMIT
+    {
+        return Err(ChecklistError::new(
+            "invalid_limits",
+            format!("tenant limits must be within 1..={MAX_TENANT_LIMIT}"),
+        ));
     }
+    Ok(())
+}
+
+fn validate_observability(observability: &ObservabilityConfig) -> Result<(), ChecklistError> {
+    if !(1..=99).contains(&observability.quota_warn_percent)
+        || observability.storage_warn_bytes == 0
+        || observability.storage_critical_bytes <= observability.storage_warn_bytes
+    {
+        return Err(ChecklistError::new(
+            "invalid_observability",
+            "quota_warn_percent must be 1..=99 and storage_critical_bytes must exceed storage_warn_bytes > 0",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_retention(retention: u64) -> Result<(), ChecklistError> {
+    if !(MIN_IDEMPOTENCY_RETENTION_MS..=MAX_IDEMPOTENCY_RETENTION_MS).contains(&retention) {
+        return Err(ChecklistError::new(
+            "invalid_retention",
+            format!(
+                "idempotency_retention_ms must be within {MIN_IDEMPOTENCY_RETENTION_MS}..={MAX_IDEMPOTENCY_RETENTION_MS}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -804,5 +925,241 @@ mod tests {
         }
         assert_eq!(full["quotas"]["active_migrations"]["remaining"], 0);
         assert_eq!(full["tenant_id"], "tenant-a");
+    }
+
+    #[test]
+    fn deployment_checklist_private_tunnel_bind_and_transport_are_fail_closed() {
+        for bind in [
+            "127.0.0.1:7443",
+            "10.0.0.5:7443",
+            "172.16.0.1:7443",
+            "192.168.1.10:7443",
+            "169.254.10.10:7443",
+            "100.64.0.1:7443",
+            "[::1]:7443",
+            "[fd00::1]:7443",
+            "[fe80::1]:7443",
+            "[::ffff:10.0.0.5]:7443",
+        ] {
+            let validated = parse_with(|value| {
+                value["bind"] = json!(bind);
+                value["exposure"] = json!("private_tunnel");
+                value["tunnel"] = json!("tailscale");
+            })
+            .unwrap_or_else(|error| panic!("bind {bind} should be private enough: {error}"));
+            assert_eq!(validated.bind.port(), 7443);
+        }
+        for token in PRIVATE_TUNNEL_TOKENS {
+            parse_with(|value| {
+                value["bind"] = json!("10.0.0.5:7443");
+                value["exposure"] = json!("private_tunnel");
+                value["tunnel"] = json!(token);
+            })
+            .unwrap_or_else(|error| panic!("allowlisted tunnel {token} rejected: {error}"));
+        }
+        let invalid_binds = [
+            ("8.8.8.8:7443", "non_private_bind_denied"),
+            ("1.1.1.1:7443", "non_private_bind_denied"),
+            ("172.32.0.1:7443", "non_private_bind_denied"),
+            ("100.128.0.1:7443", "non_private_bind_denied"),
+            ("192.169.0.1:7443", "non_private_bind_denied"),
+            ("169.255.0.1:7443", "non_private_bind_denied"),
+            ("[2001:4860:4860::8888]:7443", "non_private_bind_denied"),
+            ("[::ffff:8.8.8.8]:7443", "non_private_bind_denied"),
+            ("0.0.0.0:7443", "unspecified_bind_denied"),
+            ("[::]:7443", "unspecified_bind_denied"),
+            ("[::ffff:0.0.0.0]:7443", "unspecified_bind_denied"),
+        ];
+        for (bind, expected_code) in invalid_binds {
+            let error = parse_with(|value| {
+                value["bind"] = json!(bind);
+                value["exposure"] = json!("private_tunnel");
+                value["tunnel"] = json!("tailscale");
+            })
+            .expect_err("non-private bind must be rejected");
+            assert_eq!(error.code, expected_code, "bind={bind} detail={}", error.detail);
+        }
+        let invalid_tunnels = [
+            ("public internet port-forward".to_owned(), "unsupported_tunnel"),
+            ("cloudflare".to_owned(), "unsupported_tunnel"),
+            (" tailscale".to_owned(), "unsupported_tunnel"),
+            ("tailscale ".to_owned(), "unsupported_tunnel"),
+            ("tailscale\n".to_owned(), "unsupported_tunnel"),
+            ("Tailscale".to_owned(), "unsupported_tunnel"),
+            (format!("tailscale{}", " ".repeat(300)), "invalid_tunnel"),
+            (String::new(), "tunnel_required"),
+        ];
+        for (tunnel, expected_code) in invalid_tunnels {
+            let error = parse_with(|value| {
+                value["bind"] = json!("10.0.0.5:7443");
+                value["exposure"] = json!("private_tunnel");
+                value["tunnel"] = json!(tunnel);
+            })
+            .expect_err("untrusted or malformed tunnel must be rejected");
+            assert_eq!(error.code, expected_code, "tunnel={tunnel:?} detail={}", error.detail);
+        }
+        let missing = parse_with(|value| {
+            value["bind"] = json!("10.0.0.5:7443");
+            value["exposure"] = json!("private_tunnel");
+            value["tunnel"] = json!(null);
+        })
+        .expect_err("missing tunnel must be rejected");
+        assert_eq!(missing.code, "tunnel_required");
+    }
+
+    #[test]
+    fn deployment_checklist_rejects_unnormalized_edge_values_fail_closed() {
+        let long_restart = format!("kill -9{}", " ".repeat(2042));
+        assert!(long_restart.len() > 2048);
+        let cases: Vec<(&str, Box<dyn FnOnce(&mut Value)>)> = vec![
+            (
+                "invalid_deployment_id",
+                Box::new(|value| value["deployment_id"] = json!(" mars-prod-v1 ")),
+            ),
+            (
+                "invalid_deployment_id",
+                Box::new(|value| value["deployment_id"] = json!("mars-prod-v1\t")),
+            ),
+            (
+                "unexpected_tunnel",
+                Box::new(|value| value["tunnel"] = json!("")),
+            ),
+            (
+                "invalid_data_dir",
+                Box::new(|value| value["data_dir"] = json!("//var/lib/evoremote")),
+            ),
+            (
+                "invalid_data_dir",
+                Box::new(|value| value["data_dir"] = json!("/var/lib//evoremote")),
+            ),
+            (
+                "invalid_data_dir",
+                Box::new(|value| value["data_dir"] = json!("/var/lib/evoremote/")),
+            ),
+            (
+                "invalid_data_dir",
+                Box::new(|value| value["data_dir"] = json!("/var/lib/./evoremote")),
+            ),
+            (
+                "invalid_data_dir",
+                Box::new(|value| value["data_dir"] = json!("/var/lib/evoremote/.")),
+            ),
+            (
+                "invalid_data_dir",
+                Box::new(|value| value["data_dir"] = json!("/var/lib/evoremote/..")),
+            ),
+            (
+                "conditional_restart_orchestration",
+                Box::new(|value| {
+                    value["restart_orchestration"]["daemon_kill9"] = json!("restart daemon if needed")
+                }),
+            ),
+            (
+                "conditional_restart_orchestration",
+                Box::new(|value| {
+                    value["restart_orchestration"]["runner_process_restart"] =
+                        json!("restart runner if necessary")
+                }),
+            ),
+            (
+                "conditional_restart_orchestration",
+                Box::new(|value| {
+                    value["restart_orchestration"]["server_restart"]["orchestration"] =
+                        json!("recreate container when needed")
+                }),
+            ),
+            (
+                "conditional_restart_orchestration",
+                Box::new(|value| {
+                    value["restart_orchestration"]["daemon_kill9"] = json!("restart daemon as needed")
+                }),
+            ),
+            (
+                "conditional_restart_orchestration",
+                Box::new(|value| {
+                    value["restart_orchestration"]["daemon_kill9"] = json!("restart daemon if   needed")
+                }),
+            ),
+            (
+                "conditional_restart_orchestration",
+                Box::new(|value| {
+                    value["restart_orchestration"]["daemon_kill9"] = json!("必要时重启守护进程")
+                }),
+            ),
+            (
+                "conditional_restart_orchestration",
+                Box::new(|value| {
+                    value["restart_orchestration"]["runner_process_restart"] =
+                        json!("如果需要则重启 runner")
+                }),
+            ),
+            (
+                "invalid_restart_orchestration",
+                Box::new(move |value| {
+                    value["restart_orchestration"]["daemon_kill9"] = json!(long_restart)
+                }),
+            ),
+            (
+                "invalid_restart_orchestration",
+                Box::new(|value| {
+                    value["restart_orchestration"]["runner_process_restart"] =
+                        json!(format!("kill -9{}", " ".repeat(2050)))
+                }),
+            ),
+        ];
+        for (expected_code, mutate) in cases {
+            let error = parse_with(mutate).expect_err("unnormalized checklist must be rejected");
+            assert_eq!(error.code, expected_code, "detail={}", error.detail);
+        }
+        // The raw edge values must remain visible after deserialization rather
+        // than being silently normalized to None/empty before validation.
+        let raw = checklist_value().to_string().replace(
+            "\"tunnel\":null",
+            "\"tunnel\":\"\"",
+        );
+        let parsed = ProductionChecklist::from_json_str(&raw).expect("empty tunnel parses verbatim");
+        assert_eq!(parsed.tunnel.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn production_policy_validation_rejects_unbounded_or_inconsistent_values() {
+        ProductionPolicy::default().validate().expect("default policy valid");
+        for (limits, expected_code) in [
+            ((0, 64), "invalid_limits"),
+            ((64, 0), "invalid_limits"),
+            ((100_001, 64), "invalid_limits"),
+            ((64, 100_001), "invalid_limits"),
+        ] {
+            let error = policy_with(limits, 80, (1, 2))
+                .validate()
+                .expect_err("out-of-range limits rejected");
+            assert_eq!(error.code, expected_code);
+        }
+        for (warn, storage, expected_code) in [
+            (0, (1, 2), "invalid_observability"),
+            (100, (1, 2), "invalid_observability"),
+            (80, (0, 2), "invalid_observability"),
+            (80, (2, 2), "invalid_observability"),
+            (80, (2, 1), "invalid_observability"),
+        ] {
+            let error = policy_with((64, 64), warn, storage)
+                .validate()
+                .expect_err("invalid observability config rejected");
+            assert_eq!(error.code, expected_code);
+        }
+        for retention in [
+            MIN_IDEMPOTENCY_RETENTION_MS - 1,
+            MAX_IDEMPOTENCY_RETENTION_MS + 1,
+        ] {
+            let mut policy = ProductionPolicy::default();
+            policy.idempotency_retention_ms = retention;
+            let error = policy.validate().expect_err("out-of-range retention rejected");
+            assert_eq!(error.code, "invalid_retention");
+        }
+        let mut bounds_ok = ProductionPolicy::default();
+        bounds_ok.idempotency_retention_ms = MIN_IDEMPOTENCY_RETENTION_MS;
+        bounds_ok.validate().expect("minimum retention valid");
+        bounds_ok.idempotency_retention_ms = MAX_IDEMPOTENCY_RETENTION_MS;
+        bounds_ok.validate().expect("maximum retention valid");
     }
 }
