@@ -5,6 +5,7 @@
 //! named operation with evidence checks and persisted idempotency.
 
 use crate::execution::{Authority, Clock, ProtocolError, UPLOAD_CHUNK_SIZE};
+use crate::production::{ChecklistError, ProductionChecklist, ProductionPolicy};
 use crate::registry;
 use evoremote_protocol::e2::*;
 use evoremote_protocol::{
@@ -28,6 +29,7 @@ const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 pub const EXTERNAL_ROUTES: &[&str] = &[
     "GET /v1/capabilities",
+    "GET /v1/observability",
     "POST /v1/migrations",
     "GET /v1/migrations/{id}",
     "POST /v1/migrations/{id}/uploads",
@@ -77,6 +79,7 @@ pub struct DaemonConfig {
     pairing_tokens: Vec<(String, TenantId)>,
     egress_profiles: Vec<(String, String, String, bool)>,
     clock: Option<Clock>,
+    production: ProductionPolicy,
 }
 
 impl DaemonConfig {
@@ -89,7 +92,27 @@ impl DaemonConfig {
             pairing_tokens: Vec::new(),
             egress_profiles: Vec::new(),
             clock: None,
+            production: ProductionPolicy::default(),
         }
+    }
+
+    pub fn from_production_checklist(
+        checklist: &ProductionChecklist,
+    ) -> Result<Self, ChecklistError> {
+        let validated = checklist.validate()?;
+        let mut config = Self::new(validated.bind, validated.data_dir.join("authority.json"));
+        config.allow_non_loopback = !validated.bind.ip().is_loopback();
+        config.production = validated.policy;
+        Ok(config)
+    }
+
+    pub fn with_production_policy(
+        mut self,
+        policy: ProductionPolicy,
+    ) -> Result<Self, ChecklistError> {
+        policy.validate()?;
+        self.production = policy;
+        Ok(self)
     }
 
     pub fn loopback(data_path: impl Into<PathBuf>) -> Self {
@@ -200,6 +223,9 @@ impl RunningDaemon {
             None => Authority::open(config.data_path),
         }
         .map_err(|error| DaemonError::Authority(error.to_string()))?;
+        authority
+            .set_production_policy(config.production)
+            .map_err(|error| DaemonError::Authority(error.to_string()))?;
         for (profile_id, digest, adapter, supported) in &config.egress_profiles {
             authority.register_egress_profile(profile_id, digest, adapter, *supported);
         }
@@ -341,6 +367,7 @@ fn status_reason(status: u16) -> &'static str {
         413 => "Payload Too Large",
         422 => "Unprocessable Entity",
         423 => "Locked",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Error",
@@ -657,6 +684,14 @@ fn route_inner(state: &AppState, request: &HttpRequest) -> Result<HttpResponse, 
             "chunk_size_bytes": UPLOAD_CHUNK_SIZE,
             "started_at_unix_ms": state.started_at_unix_ms,
         });
+        return Ok(HttpResponse::json(200, &value));
+    }
+
+    // ---- observability -----------------------------------------------
+    if method == "GET" && segments == ["v1", "observability"] {
+        let device = authenticate_device(&request.headers, &state.devices)?;
+        let guard = state.authority.lock().unwrap();
+        let value = guard.observability(&device);
         return Ok(HttpResponse::json(200, &value));
     }
 

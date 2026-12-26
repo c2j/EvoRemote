@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "deployment_id": "mars-prod-v1",
+  "bind": "127.0.0.1:7443",
+  "exposure": "loopback",
+  "tunnel": null,
+  "data_dir": "/var/lib/evoremote",
+  "limits": {
+    "max_active_migrations_per_tenant": 32,
+    "max_active_tasks_per_tenant": 64
+  },
+  "observability": {
+    "quota_warn_percent": 80,
+    "storage_warn_bytes": 268435456,
+    "storage_critical_bytes": 1073741824
+  },
+  "retention": {
+    "idempotency_retention_ms": 86400000
+  },
+  "restart_orchestration": {
+    "daemon_kill9": "kill -9 $(cat /var/lib/evoremote/daemon.pid); exec /usr/local/bin/evoremote-daemon --checklist /etc/evoremote/production-checklist.json",
+    "runner_process_restart": "kill -9 $(cat /var/lib/evoremote/runner.pid); exec /usr/local/bin/evoremote-runner --data-dir /var/lib/evoremote",
+    "server_restart": {
+      "method": "container_kill9_recreate",
+      "orchestration": "docker kill -s KILL evoremote-m1-server-node; docker rm evoremote-m1-server-node; docker run -d --name evoremote-m1-server-node -v /var/lib/evoremote:/var/lib/evoremote --network host evoremote-node:prod"
+    }
+  }
+}

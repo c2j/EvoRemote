@@ -30,6 +30,7 @@
 
 use crate::approval;
 use crate::package::{self, PackageRejection};
+use crate::production::{self, ProductionPolicy, TenantCounters};
 use crate::registry;
 use evoremote_protocol::e2::*;
 use evoremote_protocol::{
@@ -40,7 +41,7 @@ use evoremote_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -580,6 +581,7 @@ pub struct Authority {
     owner: crate::OwnerGuard,
     blocked: bool,
     idempotency_retention_ms: u64,
+    production: ProductionPolicy,
 }
 
 impl Authority {
@@ -628,6 +630,8 @@ impl Authority {
                 credential.active = false;
             }
         }
+        let production = ProductionPolicy::default();
+        let idempotency_retention_ms = production.idempotency_retention_ms;
         let clock_for_struct = clock;
         let mut authority = Self {
             path,
@@ -635,7 +639,8 @@ impl Authority {
             clock: clock_for_struct,
             owner,
             blocked: false,
-            idempotency_retention_ms: DEFAULT_IDEMPOTENCY_RETENTION_MS,
+            idempotency_retention_ms,
+            production,
         };
         authority.commit_state(state)?;
         Ok(authority)
@@ -643,6 +648,20 @@ impl Authority {
 
     pub fn incarnation(&self) -> String {
         self.state.incarnation.clone()
+    }
+
+    pub fn set_production_policy(
+        &mut self,
+        policy: ProductionPolicy,
+    ) -> Result<(), crate::production::ChecklistError> {
+        policy.validate()?;
+        self.idempotency_retention_ms = policy.idempotency_retention_ms;
+        self.production = policy;
+        Ok(())
+    }
+
+    pub fn production_policy(&self) -> &ProductionPolicy {
+        &self.production
     }
 
     pub fn register_egress_profile(
@@ -1149,6 +1168,70 @@ impl Authority {
         Ok(())
     }
 
+    fn tenant_active_occupancy(
+        state: &AuthorityState,
+        tenant_id: &TenantId,
+        extra_resumed_source_task: Option<&TaskId>,
+    ) -> (usize, usize) {
+        let active: Vec<&AuthorityMigration> = state
+            .migrations
+            .iter()
+            .filter(|migration| {
+                migration.tenant_id == *tenant_id && !migration.phase.is_terminal()
+            })
+            .collect();
+        let mut active_tasks = active
+            .iter()
+            .map(|migration| migration.task_id.clone())
+            .collect::<BTreeSet<_>>();
+        let mut active_migrations = active.len();
+        if let Some(task_id) = extra_resumed_source_task {
+            // m3-mutation:reverse-source-occupancy
+            active_migrations += 1;
+            active_tasks.insert(task_id.clone());
+        }
+        (active_migrations, active_tasks.len())
+    }
+
+    fn quota_error(
+        &self,
+        tenant_id: &TenantId,
+        operation: &str,
+        now: u64,
+        state: &AuthorityState,
+    ) -> Option<ProtocolError> {
+        self.quota_error_with_extra_source(tenant_id, operation, now, state, None)
+    }
+
+    fn quota_error_with_extra_source(
+        &self,
+        tenant_id: &TenantId,
+        operation: &str,
+        now: u64,
+        state: &AuthorityState,
+        extra_resumed_source_task: Option<&TaskId>,
+    ) -> Option<ProtocolError> {
+        let (active_migrations, active_tasks) = Self::tenant_active_occupancy(
+            state,
+            tenant_id,
+            extra_resumed_source_task,
+        );
+        production::check_quota(
+            &self.production.limits,
+            active_migrations,
+            active_tasks,
+            operation,
+        )
+        .err()
+        .map(|mut error| {
+            if let Some(details) = error.details.as_object_mut() {
+                details.insert("tenant_id".into(), json!(tenant_id));
+                details.insert("occurred_at_unix_ms".into(), json!(now));
+            }
+            error
+        })
+    }
+
     fn cleanup_idempotency(
         &self,
         candidate: &mut AuthorityState,
@@ -1432,6 +1515,19 @@ impl Authority {
                 now,
             );
         }
+        if let Some(error) =
+            self.quota_error(&device.tenant_id, "create_migration", now, &candidate)
+        {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&body.migration_id),
+                "create_migration",
+                error,
+                now,
+            );
+        }
         let source_owner = ExecutionOwner {
             kind: OwnerKind::LocalRunner,
             runner_id: body.source_runner_id.clone(),
@@ -1607,6 +1703,23 @@ impl Authority {
         }
         let mut candidate = self.state.clone();
         self.cleanup_idempotency(&mut candidate, now)?;
+        if let Some(error) = self.quota_error_with_extra_source(
+            &device.tenant_id,
+            "reverse_migration",
+            now,
+            &candidate,
+            Some(task_id),
+        ) {
+            return self.reject_audited(
+                &device.tenant_id,
+                actor,
+                Some(task_id),
+                Some(&body.migration_id),
+                "reverse_migration",
+                error,
+                now,
+            );
+        }
         let source_owner = current.owner.clone();
         let migration = AuthorityMigration {
             tenant_id: device.tenant_id.clone(),
@@ -5125,6 +5238,234 @@ impl Authority {
         );
         self.commit_state(candidate)?;
         Ok(response)
+    }
+
+    pub fn observability(&self, device: &DevicePrincipal) -> Value {
+        let now = self.now();
+        let counters = self.tenant_counters(&device.tenant_id, now);
+        production::build_observability(
+            &device.tenant_id,
+            &counters,
+            &self.production,
+            self.blocked,
+            &self.state.incarnation,
+            now,
+        )
+    }
+
+    fn tenant_counters(&self, tenant_id: &TenantId, now: u64) -> TenantCounters {
+        let state = &self.state;
+        let mut counters = TenantCounters::default();
+        let mut active_tasks = BTreeSet::new();
+        let mut active_executions = BTreeSet::new();
+        let mut phases: BTreeMap<String, u64> = BTreeMap::new();
+        for migration in state
+            .migrations
+            .iter()
+            .filter(|migration| migration.tenant_id == *tenant_id) // m3-mutation:tenant-scope
+        {
+            counters.migrations_total += 1;
+            let phase_name = serde_json::to_value(migration.phase)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("{:?}", migration.phase).to_ascii_lowercase());
+            *phases.entry(phase_name).or_insert(0) += 1;
+            if !migration.phase.is_terminal() {
+                counters.active_migrations += 1;
+                active_tasks.insert(migration.task_id.clone());
+                active_executions.insert(migration.execution_id.clone());
+            }
+        }
+        counters.migrations_by_phase = phases;
+        counters.active_tasks = active_tasks.len() as u64;
+        counters.active_executions = active_executions.len() as u64;
+        counters.active_uploads = state
+            .uploads
+            .iter()
+            .filter(|upload| upload.tenant_id == *tenant_id && !upload.completed)
+            .count() as u64;
+        counters.unconsumed_ready_credentials = state
+            .credentials
+            .iter()
+            .filter(|stored| {
+                stored.tenant_id == *tenant_id
+                    && !stored.consumed
+                    && stored.credential.expires_at_unix_ms > now
+            })
+            .count() as u64;
+        counters.pending_approvals = state
+            .approvals
+            .iter()
+            .filter(|approval| {
+                approval.tenant_id == *tenant_id
+                    && approval.answered_option.is_none()
+                    && approval
+                        .state
+                        .as_deref()
+                        .is_none_or(|value| value == "pending")
+            })
+            .count() as u64;
+        counters.unknown_effect_reviews = state
+            .approval_domain
+            .barriers
+            .iter()
+            .filter(|barrier| barrier.tenant_id == *tenant_id)
+            .map(|barrier| barrier.unknown_effect_review_ids.len() as u64)
+            .sum();
+        counters.active_fences = state
+            .fences
+            .iter()
+            .filter(|fence| fence.tenant_id == *tenant_id && fence.state == FenceState::Active)
+            .count() as u64;
+        counters.frozen_runners = state
+            .runner_controls
+            .iter()
+            .filter(|control| {
+                control.tenant_id == *tenant_id && Self::effective_frozen(control, now).0
+            })
+            .count() as u64;
+        counters.pending_cancels = state
+            .task_cancels
+            .iter()
+            .filter(|cancel| {
+                cancel.tenant_id == *tenant_id
+                    && matches!(cancel.state, CancelState::Requested | CancelState::Acknowledged)
+            })
+            .count() as u64;
+        counters.dispatches_total = state
+            .dispatches
+            .iter()
+            .filter(|dispatch| dispatch.tenant_id == *tenant_id)
+            .count() as u64;
+        counters.events_total = state
+            .events
+            .iter()
+            .filter(|event| event.tenant_id == *tenant_id)
+            .count() as u64;
+        counters.audits_total = state
+            .audits
+            .iter()
+            .filter(|audit| audit.tenant_id == *tenant_id)
+            .count() as u64;
+        counters.idempotency_records = state
+            .idempotency
+            .iter()
+            .filter(|record| record.tenant_id == *tenant_id)
+            .count() as u64;
+        counters.approval_idempotency_records = state
+            .approval_domain
+            .idempotency
+            .iter()
+            .filter(|record| record.tenant_id == *tenant_id)
+            .count() as u64;
+        counters.tenant_storage_bytes = Self::tenant_storage_bytes(state, tenant_id);
+        counters
+    }
+
+    fn serialized_len<T: Serialize>(value: &T) -> u64 {
+        serde_json::to_vec(value)
+            .map(|bytes| bytes.len() as u64)
+            .unwrap_or(0)
+    }
+
+    fn tenant_storage_bytes(state: &AuthorityState, tenant_id: &TenantId) -> u64 {
+        let mut bytes = 0u64;
+        for migration in &state.migrations {
+            if migration.tenant_id == *tenant_id {
+                bytes = bytes.saturating_add(Self::serialized_len(migration));
+            }
+        }
+        for upload in &state.uploads {
+            if upload.tenant_id == *tenant_id {
+                bytes = bytes.saturating_add(Self::serialized_len(upload));
+            }
+        }
+        for stored in &state.credentials {
+            if stored.tenant_id == *tenant_id {
+                bytes = bytes.saturating_add(Self::serialized_len(stored));
+            }
+        }
+        for fence in &state.fences {
+            if fence.tenant_id == *tenant_id {
+                bytes = bytes.saturating_add(Self::serialized_len(fence));
+            }
+        }
+        for credential in &state.runner_credentials {
+            if credential.tenant_id == *tenant_id {
+                bytes = bytes.saturating_add(Self::serialized_len(credential));
+            }
+        }
+        for control in &state.runner_controls {
+            if control.tenant_id == *tenant_id {
+                bytes = bytes.saturating_add(Self::serialized_len(control));
+            }
+        }
+        for dispatch in &state.dispatches {
+            if dispatch.tenant_id == *tenant_id {
+                bytes = bytes.saturating_add(Self::serialized_len(dispatch));
+            }
+        }
+        for cancel in &state.task_cancels {
+            if cancel.tenant_id == *tenant_id {
+                bytes = bytes.saturating_add(Self::serialized_len(cancel));
+            }
+        }
+        for approval in &state.approvals {
+            if approval.tenant_id == *tenant_id {
+                bytes = bytes.saturating_add(Self::serialized_len(approval));
+            }
+        }
+        for session in &state.control_sessions {
+            if session.tenant_id == *tenant_id {
+                bytes = bytes.saturating_add(Self::serialized_len(session));
+            }
+        }
+        for event in &state.events {
+            if event.tenant_id == *tenant_id {
+                bytes = bytes.saturating_add(Self::serialized_len(event));
+            }
+        }
+        for record in &state.idempotency {
+            if record.tenant_id == *tenant_id {
+                bytes = bytes.saturating_add(Self::serialized_len(record));
+            }
+        }
+        for audit in &state.audits {
+            if audit.tenant_id == *tenant_id {
+                bytes = bytes.saturating_add(Self::serialized_len(audit));
+            }
+        }
+        for policy in &state.approval_domain.policies {
+            if policy.tenant_id == *tenant_id {
+                bytes = bytes.saturating_add(Self::serialized_len(policy));
+            }
+        }
+        for grant in &state.approval_domain.grants {
+            if grant.tenant_id == *tenant_id {
+                bytes = bytes.saturating_add(Self::serialized_len(grant));
+            }
+        }
+        for lease in &state.approval_domain.leases {
+            if lease.tenant_id == *tenant_id {
+                bytes = bytes.saturating_add(Self::serialized_len(lease));
+            }
+        }
+        for fence in &state.approval_domain.attempt_fences {
+            if fence.tenant_id == *tenant_id {
+                bytes = bytes.saturating_add(Self::serialized_len(fence));
+            }
+        }
+        for barrier in &state.approval_domain.barriers {
+            if barrier.tenant_id == *tenant_id {
+                bytes = bytes.saturating_add(Self::serialized_len(barrier));
+            }
+        }
+        for record in &state.approval_domain.idempotency {
+            if record.tenant_id == *tenant_id {
+                bytes = bytes.saturating_add(Self::serialized_len(record));
+            }
+        }
+        bytes
     }
 
     pub fn audit_events(&self, device: &DevicePrincipal) -> Vec<Value> {
