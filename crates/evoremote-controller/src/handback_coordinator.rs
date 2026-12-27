@@ -23,7 +23,7 @@ use crate::reverse::{
 use crate::session_portability::PackagePolicy;
 use serde_json::Value;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
@@ -209,6 +209,35 @@ fn validate_job_id(label: &str, value: &str) -> Result<(), HandbackError> {
     Ok(())
 }
 
+/// Fail closed on workspaces whose textual form is not normalized. Accepting
+/// `.` or `..` components here would let two textual aliases of the same
+/// directory (for example `<root>/ws` and `<root>/missing/../ws`, with
+/// `missing` absent) reach `workspace_lock_key` with different unresolved
+/// prefixes and acquire different workspace locks. Lexical `..` folding is not
+/// a safe substitute because `..` after a symlinked ancestor resolves against
+/// the link target, not the textual parent.
+fn validate_workspace_path(workspace: &Path) -> Result<(), HandbackError> {
+    if workspace.as_os_str().is_empty() {
+        return Err(HandbackError::new(
+            "handback_malformed",
+            "handback job workspace is empty",
+        ));
+    }
+    if workspace
+        .components()
+        .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+    {
+        return Err(HandbackError::new(
+            "handback_malformed",
+            format!(
+                "handback job workspace {} contains '.' or '..' components; pass a normalized workspace path",
+                workspace.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn workspace_lock_key(workspace: &Path) -> String {
     let absolute = if workspace.is_absolute() {
         workspace.to_path_buf()
@@ -251,12 +280,7 @@ fn prepare_job(
     validate_job_id("job_id", &job.job_id)?;
     validate_job_id("task_id", &job.task_id)?;
     validate_job_id("migration_id", &job.migration_id)?;
-    if job.workspace.as_os_str().is_empty() {
-        return Err(HandbackError::new(
-            "handback_malformed",
-            "handback job workspace is empty",
-        ));
-    }
+    validate_workspace_path(&job.workspace)?;
 
     let bundle = ReverseBundle::parse(&job.bundle_bytes, policy).map_err(reverse_error)?;
     let ownership =
@@ -1585,6 +1609,153 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(workspace_a.join("result.txt")).unwrap(),
             "lock-lifetime-content"
+        );
+    }
+
+    #[test]
+    fn coordinator_rejects_non_canonical_workspace_components_before_dispatch() {
+        let tmp = TempDir::new("ws-normalized");
+        let state_dir = tmp.path().join("state");
+        let policy = PackagePolicy::default();
+        let base_files = files(&[("result.txt", "normalized-content")]);
+        let root = tmp.path().join("workspaces");
+        let parent_alias = root.join("missing").join("..").join("ws");
+        // `Path::components` drops interior `.` segments, so only a leading
+        // `.` survives as `Component::CurDir` for the validator to reject.
+        let cur_alias = PathBuf::from(".").join("ws");
+
+        for (index, (job_id, task_id, alias)) in [
+            ("job-parent-alias", "task-parent-alias", parent_alias.clone()),
+            ("job-cur-alias", "task-cur-alias", cur_alias),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let job = make_job_at(job_id, task_id, &format!("rv-{index}"), 1, alias, &base_files);
+            let report =
+                execute_handback_batch(&state_dir, vec![job], generous_budget(), &policy).unwrap();
+            let failure = report
+                .failure(job_id)
+                .unwrap_or_else(|| panic!("non-canonical workspace job {job_id} must fail"));
+            assert_eq!(failure.code, "handback_malformed");
+            assert!(failure.message.contains("normalized workspace path"));
+            assert!(failure.dispatch_index.is_none());
+            assert!(failure.finish_index.is_none());
+            assert!(report.dispatch_order.is_empty());
+            assert!(report.completion_order.is_empty());
+            assert_eq!(report.peak_concurrent, 0);
+            assert!(
+                LocalOwnership::load_for_task(&state_dir, task_id)
+                    .unwrap()
+                    .is_none(),
+                "rejected job must not persist ownership"
+            );
+        }
+        assert!(!root.join("missing").exists(), "alias prefix must not be created");
+        assert!(!root.join("ws").exists(), "no workspace may be created");
+        assert!(
+            !state_dir
+                .join("reverse-handback")
+                .join("locks")
+                .exists()
+                || std::fs::read_dir(state_dir.join("reverse-handback").join("locks"))
+                    .unwrap()
+                    .next()
+                    .is_none(),
+            "rejected jobs must not acquire or create locks"
+        );
+    }
+
+    #[test]
+    fn coordinator_held_workspace_lock_refuses_parent_dir_alias_of_same_workspace() {
+        let tmp = TempDir::new("lock-alias");
+        let state_dir = tmp.path().join("state");
+        let policy = PackagePolicy::default();
+        let base_files = files(&[("result.txt", "alias-lock-content")]);
+        let root = tmp.path().join("workspaces");
+        let workspace_a = root.join("ws");
+        let alias = root.join("missing").join("..").join("ws");
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<String>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let mut job_a = make_job_at(
+            "job-a",
+            "task-a",
+            "rv-a",
+            1,
+            workspace_a.clone(),
+            &base_files,
+        );
+        job_a.on_dispatched = Some(Arc::new(move |job_id: &str| {
+            let _ = started_tx.send(job_id.to_owned());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5));
+        }));
+        let state_for_a = state_dir.clone();
+        let policy_for_a = policy.clone();
+        let worker_a = thread::spawn(move || {
+            execute_handback_batch(
+                &state_for_a,
+                vec![job_a],
+                generous_budget(),
+                &policy_for_a,
+            )
+        });
+        let dispatched = started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("job A must reach the dispatch hook while holding the workspace lock");
+        assert_eq!(dispatched, "job-a");
+
+        // Different task, textual `..` alias of A's workspace: must be refused
+        // instead of resolving to a second lock key for the same directory.
+        let alias_job = make_job_at(
+            "job-alias",
+            "task-b",
+            "rv-b",
+            1,
+            alias,
+            &base_files,
+        );
+        let report = execute_handback_batch(
+            &state_dir,
+            vec![alias_job],
+            generous_budget(),
+            &policy,
+        )
+        .unwrap();
+        let failure = report
+            .failure("job-alias")
+            .expect("alias workspace job must fail while A holds the workspace guard");
+        assert_eq!(failure.code, "handback_malformed");
+        assert!(failure.dispatch_index.is_none());
+        assert!(failure.finish_index.is_none());
+        assert!(report.dispatch_order.is_empty());
+        assert!(!root.join("missing").exists(), "alias prefix must not be created");
+        assert!(!workspace_a.exists(), "blocked alias job must not write");
+        assert!(
+            LocalOwnership::load_for_task(&state_dir, "task-b")
+                .unwrap()
+                .is_none(),
+            "blocked alias job must not persist ownership"
+        );
+
+        // Release A: it restores cleanly into the shared directory.
+        release_tx.send(()).unwrap();
+        let report = worker_a.join().unwrap().unwrap();
+        let success = report.success("job-a").expect("job A succeeds after release");
+        assert_eq!(success.restore.status, RestoreStatus::Clean);
+        assert_eq!(
+            std::fs::read_to_string(workspace_a.join("result.txt")).unwrap(),
+            "alias-lock-content"
+        );
+        assert_eq!(
+            LocalOwnership::load_for_task(&state_dir, "task-a")
+                .unwrap()
+                .unwrap(),
+            success.ownership
         );
     }
 
