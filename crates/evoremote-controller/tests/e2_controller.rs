@@ -10142,8 +10142,31 @@ fn approval_queue_cap_fails_closed_and_rejection_replays_idempotently() {
     assert_eq!(get_audit(addr, &env.token).len(), audit_before);
     assert!(approval_state(&env, "qcap-over").is_none());
 
-    // Expired pending records no longer occupy the active queue bound.
+    // Unresolved expired records still occupy the persistent queue bound:
+    // expiry alone must not release slots (otherwise past-expiry injection
+    // would grow the persisted queue without bound).
     env.advance(60_001);
+    let still_full = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "qcap-still-full",
+        browser_scope()[0].clone(),
+        auto_options(),
+        env.now() + 60_000,
+        Some("qcap-still-full-key"),
+    );
+    still_full.assert_error(409, "approval_queue_full");
+    assert_eq!(still_full.json["details"]["active_pending"], 16);
+    assert!(approval_state(&env, "qcap-still-full").is_none());
+
+    // A real closure path (lease-timeout-sweep closes expired pending records)
+    // releases the slots only after the records are actually closed.
+    let sweep = lease_sweep_req(addr, &env.token, &flow.task_id);
+    sweep.assert_ok();
+    assert_eq!(sweep.json["expired_approvals"].as_array().unwrap().len(), 16);
+    assert_eq!(approval_state(&env, "qcap-0").unwrap()["state"], "expired");
     let after_expiry = create_approval_custom(
         addr,
         &flow.target_token,
@@ -10348,4 +10371,586 @@ fn approval_create_persistence_failure_does_not_queue_or_fake_success() {
                 .as_str()
                 .is_some_and(|detail| detail.contains("pf-approval"))
     }));
+}
+
+// ---------------------------------------------------------------------------
+// M2 r1 review fixes: reverse-window startup reconciliation, expired/legacy
+// queue bounds, and non-pending answer rejection
+// ---------------------------------------------------------------------------
+
+fn rewrite_authority_state(env: &TestEnv, edit: impl FnOnce(&mut Value)) {
+    let mut state = state_json(env);
+    edit(&mut state);
+    std::fs::write(
+        env.data_path(),
+        serde_json::to_vec_pretty(&state).expect("serialize injected authority state"),
+    )
+    .expect("write injected authority state");
+}
+
+const APPROVAL_RECONCILE_ACTOR: &str = "authority.restart_reconcile";
+
+fn audit_has_reconcile_detail(audits: &[Value], needle: &str, reason: &str) -> bool {
+    audits.iter().any(|record| {
+        record["operation"] == "approval_reconcile"
+            && record["actor"] == APPROVAL_RECONCILE_ACTOR
+            && record["detail"].as_str().is_some_and(|detail| {
+                detail.contains(needle) && detail.contains(reason)
+            })
+    })
+}
+
+#[test]
+fn controller_restart_preserves_pending_during_reverse_preparing_window() {
+    let env = TestEnv::new("rpwin");
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "rpwin");
+    commit_released_flow(addr, &env.token, &flow);
+    activate_target(addr, &flow);
+
+    let pending = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "rp-pending",
+        browser_scope()[0].clone(),
+        auto_options(),
+        env.now() + 120_000,
+        Some("rp-pending-key"),
+    );
+    pending.assert_ok();
+    assert_eq!(pending.json["status"], "pending");
+
+    // Reviewer scenario: reverse migration is appended in Preparing while the
+    // forward migration is still Resumed and owns the pending approval.
+    let reverse = reverse_migration_req(
+        addr,
+        &env.token,
+        &flow,
+        "rpwin-rev-mig",
+        "rpwin-rev-runner",
+        "rpwin-rev-attempt",
+        "rpwin-rev-platform",
+    );
+    reverse.assert_ok();
+    assert_eq!(reverse.json["migration"]["phase"], "preparing");
+
+    daemon.shutdown();
+    let restarted = env.start();
+    let addr = restarted.addr();
+    let record = approval_state(&env, "rp-pending").expect("pending record retained");
+    assert_eq!(
+        record["state"], "pending",
+        "reverse Preparing window must not close a forward pending approval"
+    );
+    assert!(record["decision_kind"].is_null());
+    assert!(record["answered_option"].is_null());
+    let audits = get_audit(addr, &env.token);
+    assert!(!audits.iter().any(|record| {
+        record["operation"] == "approval_reconcile"
+            && record["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("rp-pending"))
+    }));
+    let events = task_events(addr, &env.token, &flow.task_id);
+    assert!(events_of(&events, "approval_reconciled").is_empty());
+}
+
+#[test]
+fn controller_restart_preserves_pending_through_reverse_ready_and_source_released_then_fences_on_commit()
+{
+    let env = TestEnv::new("rpwin2");
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "rp2");
+    commit_released_flow(addr, &env.token, &flow);
+    activate_target(addr, &flow);
+
+    let pending = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "rp2-pending",
+        browser_scope()[0].clone(),
+        auto_options(),
+        env.now() + 180_000,
+        Some("rp2-pending-key"),
+    );
+    pending.assert_ok();
+    assert_eq!(pending.json["status"], "pending");
+
+    let reverse = prepare_reverse_flow(addr, &env.token, &env.pairing_token, &flow, "rp2rv");
+    assert_eq!(
+        get_migration(addr, &env.token, &reverse.migration_id).json["migration"]["phase"],
+        "ready"
+    );
+
+    daemon.shutdown();
+    let restarted = env.start();
+    let addr = restarted.addr();
+    assert_eq!(
+        approval_state(&env, "rp2-pending").unwrap()["state"],
+        "pending",
+        "reverse Ready window must not close forward pending"
+    );
+
+    let release = source_release_custom(
+        addr,
+        &env.token,
+        &reverse.migration_id,
+        &reverse.source_runner_id,
+        2,
+        &reverse.manifest_digest,
+        &proof("rp2-stop"),
+        "release-rp2-reverse",
+    );
+    release.assert_ok();
+    assert_eq!(release.json["migration"]["phase"], "source_released");
+
+    restarted.shutdown();
+    let restarted_released = env.start();
+    let addr = restarted_released.addr();
+    assert_eq!(
+        approval_state(&env, "rp2-pending").unwrap()["state"],
+        "pending",
+        "reverse SourceReleased window must not close forward pending"
+    );
+
+    let commit = commit_req(
+        addr,
+        &env.token,
+        &reverse,
+        &reverse.ready_credential,
+        "commit-rp2-reverse",
+        None,
+    );
+    commit.assert_ok();
+    assert_eq!(commit.json["migration"]["owner_epoch"], 3);
+
+    restarted_released.shutdown();
+    let restarted_committed = env.start();
+    let addr = restarted_committed.addr();
+    let fenced = approval_state(&env, "rp2-pending").expect("fenced record retained");
+    assert_eq!(fenced["state"], "invalid");
+    assert_eq!(fenced["decision_kind"], "rejected");
+    let audits = get_audit(addr, &env.token);
+    assert!(audit_has_reconcile_detail(
+        &audits,
+        "rp2-pending",
+        "stale_attempt_or_epoch"
+    ));
+    let late = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "rp2-pending",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "rp2-pending-answer",
+    );
+    late.assert_error(409, "approval_rejected");
+    assert_eq!(late.json["details"]["reason"], "stale_epoch");
+    assert_eq!(
+        approval_state(&env, "rp2-pending").unwrap()["state"],
+        "invalid"
+    );
+}
+
+#[test]
+fn controller_restart_reconcile_covers_aborted_missing_non_executing_and_legacy_pending() {
+    let env = TestEnv::new("rcb2");
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "rcb2");
+    commit_released_flow(addr, &env.token, &flow);
+    activate_target(addr, &flow);
+
+    let pending = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "rcb2-template",
+        browser_scope()[0].clone(),
+        auto_options(),
+        env.now() + 120_000,
+        Some("rcb2-template-key"),
+    );
+    pending.assert_ok();
+    assert_eq!(pending.json["status"], "pending");
+
+    daemon.shutdown();
+    let future = env.now() + 120_000;
+    let expired_at = env.now() - 1;
+    let template_approval = approval_state(&env, "rcb2-template").expect("template approval");
+    let template_migration = state_json(&env)["migrations"]
+        .as_array()
+        .and_then(|migrations| migrations.last())
+        .cloned()
+        .expect("template migration");
+    rewrite_authority_state(&env, |state| {
+        let migrations = state["migrations"].as_array_mut().unwrap();
+        let mut aborted_migration = template_migration.clone();
+        aborted_migration["task_id"] = json!("inject-aborted-task");
+        aborted_migration["migration_id"] = json!("inject-aborted-mig");
+        aborted_migration["phase"] = json!("aborted");
+        aborted_migration["review_origin"] = Value::Null;
+        migrations.push(aborted_migration);
+        let mut preparing_migration = template_migration.clone();
+        preparing_migration["task_id"] = json!("inject-preparing-task");
+        preparing_migration["migration_id"] = json!("inject-preparing-mig");
+        preparing_migration["phase"] = json!("preparing");
+        preparing_migration["review_origin"] = Value::Null;
+        migrations.push(preparing_migration);
+
+        let approvals = state["approvals"].as_array_mut().unwrap();
+        let approval = |approval_id: &str, task_id: &str, state: Value, expires: u64| {
+            let mut record = template_approval.clone();
+            record["approval_id"] = json!(approval_id);
+            record["task_id"] = json!(task_id);
+            record["expires_at_unix_ms"] = json!(expires);
+            record["answered_option"] = Value::Null;
+            record["answered_at_unix_ms"] = Value::Null;
+            record["state"] = state;
+            record["decision_kind"] = Value::Null;
+            record
+        };
+        approvals.push(approval(
+            "rcb2-aborted",
+            "inject-aborted-task",
+            json!("pending"),
+            future,
+        ));
+        approvals.push(approval(
+            "rcb2-nonexec",
+            "inject-preparing-task",
+            json!("pending"),
+            future,
+        ));
+        approvals.push(approval(
+            "rcb2-orphan",
+            "inject-missing-task",
+            json!("pending"),
+            future,
+        ));
+        approvals.push(approval(
+            "rcb2-legacy-live",
+            &flow.task_id,
+            Value::Null,
+            future,
+        ));
+        approvals.push(approval(
+            "rcb2-legacy-expired",
+            &flow.task_id,
+            Value::Null,
+            expired_at,
+        ));
+    });
+
+    let restarted = env.start();
+    let addr = restarted.addr();
+
+    let aborted = approval_state(&env, "rcb2-aborted").expect("aborted record retained");
+    assert_eq!(aborted["state"], "revoked");
+    assert_eq!(aborted["decision_kind"], "rejected");
+    let nonexec = approval_state(&env, "rcb2-nonexec").expect("nonexec record retained");
+    assert_eq!(nonexec["state"], "invalid");
+    assert_eq!(nonexec["decision_kind"], "rejected");
+    let orphan = approval_state(&env, "rcb2-orphan").expect("orphan record retained");
+    assert_eq!(orphan["state"], "invalid");
+    assert_eq!(orphan["decision_kind"], "rejected");
+    let legacy_live =
+        approval_state(&env, "rcb2-legacy-live").expect("legacy live record retained");
+    assert!(legacy_live["state"].is_null());
+    assert!(legacy_live["decision_kind"].is_null());
+    assert!(legacy_live["answered_option"].is_null());
+    let legacy_expired =
+        approval_state(&env, "rcb2-legacy-expired").expect("legacy expired record retained");
+    assert_eq!(legacy_expired["state"], "expired");
+    assert_eq!(legacy_expired["decision_kind"], "expired");
+    assert_eq!(
+        approval_state(&env, "rcb2-template").unwrap()["state"],
+        "pending"
+    );
+
+    let audits = get_audit(addr, &env.token);
+    assert!(audit_has_reconcile_detail(
+        &audits,
+        "rcb2-aborted",
+        "migration_aborted"
+    ));
+    assert!(audit_has_reconcile_detail(
+        &audits,
+        "rcb2-nonexec",
+        "migration_not_executing"
+    ));
+    assert!(audit_has_reconcile_detail(
+        &audits,
+        "rcb2-orphan",
+        "task_migration_missing"
+    ));
+    assert!(audit_has_reconcile_detail(
+        &audits,
+        "rcb2-legacy-expired",
+        "expired"
+    ));
+    assert!(!audits.iter().any(|record| {
+        record["operation"] == "approval_reconcile"
+            && record["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("rcb2-legacy-live"))
+    }));
+    let events = task_events(addr, &env.token, &flow.task_id);
+    assert!(events_of(&events, "approval_reconciled").iter().any(|event| {
+        event["payload"]["approval_id"] == "rcb2-legacy-expired"
+            && event["payload"]["state"] == "expired"
+            && event["payload"]["reason"] == "expired"
+    }));
+}
+
+#[test]
+fn approval_expired_request_injection_rejected_without_persistent_growth() {
+    let env = TestEnv::new("expinj");
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "expinj");
+    commit_released_flow(addr, &env.token, &flow);
+    activate_target(addr, &flow);
+
+    let approvals_before = state_json(&env)["approvals"].as_array().unwrap().len();
+    let past = env.now() - 1;
+    let mut first: Option<Resp> = None;
+    for index in 0..20 {
+        let approval_id = format!("expinj-{index}");
+        let response = create_approval_custom(
+            addr,
+            &flow.target_token,
+            &flow.target_runner_id,
+            &flow,
+            &approval_id,
+            browser_scope()[0].clone(),
+            auto_options(),
+            past,
+            Some(&format!("expinj-key-{index}")),
+        );
+        response.assert_error(400, "invalid_expires_at");
+        assert_eq!(
+            response.json["details"]["reason"],
+            "expires_at_not_in_future"
+        );
+        assert!(approval_state(&env, &approval_id).is_none());
+        if index == 0 {
+            first = Some(response);
+        }
+    }
+    assert_eq!(
+        state_json(&env)["approvals"].as_array().unwrap().len(),
+        approvals_before,
+        "rejected expired requests must not append ApprovalRecords"
+    );
+    assert!(audit_has(
+        addr,
+        &env.token,
+        "create_approval",
+        "rejected:invalid_expires_at"
+    ));
+
+    let audit_before = get_audit(addr, &env.token).len();
+    let replay = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "expinj-0",
+        browser_scope()[0].clone(),
+        auto_options(),
+        past,
+        Some("expinj-key-0"),
+    );
+    replay.assert_error(400, "invalid_expires_at");
+    assert_eq!(replay.json, first.expect("first rejection").json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(
+        state_json(&env)["approvals"].as_array().unwrap().len(),
+        approvals_before
+    );
+
+    // A valid future expiry still succeeds.
+    let valid = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "expinj-valid",
+        browser_scope()[0].clone(),
+        auto_options(),
+        env.now() + 60_000,
+        Some("expinj-valid-key"),
+    );
+    valid.assert_ok();
+    assert_eq!(valid.json["status"], "pending");
+}
+
+#[test]
+fn legacy_pending_records_count_toward_approval_queue_cap() {
+    let env = TestEnv::new("legcap");
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "legcap");
+    commit_released_flow(addr, &env.token, &flow);
+    activate_target(addr, &flow);
+
+    let future = env.now() + 120_000;
+    for index in 0..15 {
+        let approval_id = format!("legcap-{index}");
+        let response = create_approval_custom(
+            addr,
+            &flow.target_token,
+            &flow.target_runner_id,
+            &flow,
+            &approval_id,
+            browser_scope()[0].clone(),
+            auto_options(),
+            future,
+            Some(&format!("legcap-key-{index}")),
+        );
+        response.assert_ok();
+        assert_eq!(response.json["status"], "pending", "{approval_id}");
+    }
+
+    daemon.shutdown();
+    let template = approval_state(&env, "legcap-0").expect("template approval");
+    rewrite_authority_state(&env, |state| {
+        let mut legacy = template.clone();
+        legacy["approval_id"] = json!("legcap-legacy");
+        legacy["state"] = Value::Null;
+        legacy["decision_kind"] = Value::Null;
+        legacy["answered_option"] = Value::Null;
+        legacy["answered_at_unix_ms"] = Value::Null;
+        legacy["expires_at_unix_ms"] = json!(future);
+        state["approvals"].as_array_mut().unwrap().push(legacy);
+    });
+
+    let restarted = env.start();
+    let addr = restarted.addr();
+    let mut flow = flow.clone_for_thread();
+    flow.target_token = register_runner(addr, &env.pairing_token, &flow.target_runner_id);
+    let legacy = approval_state(&env, "legcap-legacy").expect("legacy pending retained");
+    assert!(legacy["state"].is_null());
+    assert!(legacy["answered_option"].is_null());
+
+    // 15 explicit pending + 1 legacy state=None unanswered = 16 slots used.
+    let approvals_before = state_json(&env)["approvals"].as_array().unwrap().len();
+    let rejected = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "legcap-over",
+        browser_scope()[0].clone(),
+        auto_options(),
+        future,
+        Some("legcap-over-key"),
+    );
+    rejected.assert_error(409, "approval_queue_full");
+    assert_eq!(rejected.json["details"]["active_pending"], 16);
+    assert_eq!(rejected.json["details"]["max_active_pending"], 16);
+    assert_eq!(rejected.json["details"]["reason"], "approval_queue_full");
+    assert!(approval_state(&env, "legcap-over").is_none());
+    assert_eq!(
+        state_json(&env)["approvals"].as_array().unwrap().len(),
+        approvals_before
+    );
+}
+
+#[test]
+fn answer_rejects_reconciled_invalid_state_without_mutating_record() {
+    let env = TestEnv::new("invans");
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "invans");
+    commit_released_flow(addr, &env.token, &flow);
+    activate_target(addr, &flow);
+
+    let pending = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "inv-answer",
+        browser_scope()[0].clone(),
+        auto_options(),
+        env.now() + 120_000,
+        Some("inv-answer-create"),
+    );
+    pending.assert_ok();
+    assert_eq!(pending.json["status"], "pending");
+
+    daemon.shutdown();
+    rewrite_authority_state(&env, |state| {
+        let records = state["approvals"].as_array_mut().unwrap();
+        let record = records
+            .iter_mut()
+            .find(|record| record["approval_id"] == "inv-answer")
+            .expect("injected approval");
+        record["state"] = json!("invalid");
+        record["decision_kind"] = json!("rejected");
+    });
+
+    let restarted = env.start();
+    let addr = restarted.addr();
+    let answer = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "inv-answer",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "inv-answer-key",
+    );
+    answer.assert_error(409, "approval_rejected");
+    assert_eq!(answer.json["details"]["reason"], "invalid_state");
+    assert_eq!(answer.json["details"]["details"]["state"], "invalid");
+    let record = approval_state(&env, "inv-answer").expect("record retained");
+    assert_eq!(record["state"], "invalid");
+    assert_eq!(record["decision_kind"], "rejected");
+    assert!(record["answered_option"].is_null());
+    assert!(state_json(&env)["approval_domain"]["leases"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(audit_has(
+        addr,
+        &env.token,
+        "answer_approval",
+        "rejected:approval_rejected"
+    ));
+    let events = task_events(addr, &env.token, &flow.task_id);
+    assert!(!events_of(&events, "approval_answered")
+        .iter()
+        .any(|event| event["payload"]["approval_id"] == "inv-answer"));
+
+    let audit_before = get_audit(addr, &env.token).len();
+    let replay = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "inv-answer",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "inv-answer-key",
+    );
+    replay.assert_error(409, "approval_rejected");
+    assert_eq!(replay.json, answer.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert_eq!(approval_state(&env, "inv-answer").unwrap()["state"], "invalid");
 }

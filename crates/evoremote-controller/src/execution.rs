@@ -50,8 +50,12 @@ pub const UPLOAD_CHUNK_SIZE: usize = 64 * 1024;
 pub const MAX_PACKAGE_SIZE: u64 = 16 * 1024 * 1024;
 pub const MAX_CHUNKS: usize = 256;
 pub const MAX_EVENT_BYTES: usize = 1024 * 1024;
-/// Fail-closed bound on active (unexpired) pending ApprovalRecords per
-/// attempt, so a runaway Runner cannot grow the persistent queue unbounded.
+/// Fail-closed bound on unresolved persistent pending ApprovalRecords per
+/// attempt (`state == "pending"` or legacy `state == None` unanswered). Every
+/// unresolved record occupies a slot regardless of expiry; expired records
+/// are only released after they are actually closed by sweep or restart
+/// reconciliation, so a runaway Runner cannot grow the persistent queue
+/// unbounded by injecting already-expired requests.
 pub const MAX_ACTIVE_PENDING_APPROVALS_PER_ATTEMPT: usize = 16;
 pub const DEFAULT_IDEMPOTENCY_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -433,6 +437,15 @@ struct ApprovalRecord {
     policy_digest: Option<String>,
 }
 
+/// A record is unresolved pending when it still awaits a decision: either the
+/// M1 explicit `state == "pending"` or the legacy shape with no state and no
+/// answered option. Expiry alone does not release it; only closing the record
+/// (answer/sweep/restart reconciliation) removes it from the pending set.
+fn approval_is_unresolved_pending(record: &ApprovalRecord) -> bool {
+    record.state.as_deref() == Some("pending")
+        || (record.state.is_none() && record.answered_option.is_none())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ControlSessionRecord {
@@ -595,42 +608,95 @@ impl Authority {
     fn reconcile_pending_approvals_on_open(state: &mut AuthorityState, now: u64) {
         let mut closures: Vec<(usize, String, String, Option<usize>)> = Vec::new();
         for (index, approval) in state.approvals.iter().enumerate() {
-            let pending = approval.state.as_deref() == Some("pending")
-                || (approval.state.is_none() && approval.answered_option.is_none());
-            if !pending {
+            if !approval_is_unresolved_pending(approval) {
                 continue;
             }
-            let migration_index = state.migrations.iter().rposition(|migration| {
-                migration.tenant_id == approval.tenant_id && migration.task_id == approval.task_id
-            });
-            let (new_state, reason) = match migration_index {
-                None => ("invalid", "task_migration_missing"),
-                Some(migration_index) => {
-                    let migration = &state.migrations[migration_index];
-                    if migration.phase == MigrationPhase::Aborted {
-                        ("revoked", "migration_aborted")
-                    } else if !matches!(
-                        migration.phase,
+            let task_migrations: Vec<usize> = state
+                .migrations
+                .iter()
+                .enumerate()
+                .filter(|(_, migration)| {
+                    migration.tenant_id == approval.tenant_id
+                        && migration.task_id == approval.task_id
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if task_migrations.is_empty() {
+                closures.push((
+                    index,
+                    "invalid".to_owned(),
+                    "task_migration_missing".to_owned(),
+                    None,
+                ));
+                continue;
+            }
+            // A pending approval belongs to the executing migration whose
+            // owner attempt/epoch match its own; never assume the most
+            // recently appended migration owns it. An uncommitted reverse
+            // migration (Preparing..SourceReleased) is appended while the
+            // forward migration is still Committed/Resumed with the same
+            // owner/epoch, and must not fence the pending forward request.
+            // Once a newer epoch commits (reverse Committed/Resumed with a
+            // higher owner epoch), the highest-epoch executing migration wins
+            // and the old approval is fenced as stale.
+            let current_executing = task_migrations
+                .iter()
+                .copied()
+                .filter(|&migration_index| {
+                    matches!(
+                        state.migrations[migration_index].phase,
                         MigrationPhase::Committed | MigrationPhase::Resumed
-                    ) {
-                        ("invalid", "migration_not_executing")
-                    } else if migration.owner.attempt_id != approval.attempt_id
-                        || migration.owner.execution_epoch != approval.execution_epoch
-                    {
-                        ("invalid", "stale_attempt_or_epoch")
-                    } else if now > approval.expires_at_unix_ms {
-                        ("expired", "expired")
-                    } else {
-                        continue;
-                    }
+                    )
+                })
+                .max_by_key(|&migration_index| {
+                    (
+                        state.migrations[migration_index].owner.execution_epoch,
+                        migration_index,
+                    )
+                });
+            let Some(current_index) = current_executing else {
+                if let Some(&aborted_index) = task_migrations
+                    .iter()
+                    .rev()
+                    .find(|&&migration_index| {
+                        state.migrations[migration_index].phase == MigrationPhase::Aborted
+                    })
+                {
+                    closures.push((
+                        index,
+                        "revoked".to_owned(),
+                        "migration_aborted".to_owned(),
+                        Some(aborted_index),
+                    ));
+                } else {
+                    let latest_index = *task_migrations.last().expect("non-empty migrations");
+                    closures.push((
+                        index,
+                        "invalid".to_owned(),
+                        "migration_not_executing".to_owned(),
+                        Some(latest_index),
+                    ));
                 }
+                continue;
             };
-            closures.push((
-                index,
-                new_state.to_owned(),
-                reason.to_owned(),
-                migration_index,
-            ));
+            let migration = &state.migrations[current_index];
+            if migration.owner.attempt_id != approval.attempt_id
+                || migration.owner.execution_epoch != approval.execution_epoch
+            {
+                closures.push((
+                    index,
+                    "invalid".to_owned(),
+                    "stale_attempt_or_epoch".to_owned(),
+                    Some(current_index),
+                ));
+            } else if now > approval.expires_at_unix_ms {
+                closures.push((
+                    index,
+                    "expired".to_owned(),
+                    "expired".to_owned(),
+                    Some(current_index),
+                ));
+            }
         }
         for (index, new_state, reason, migration_index) in closures {
             let tenant_id = state.approvals[index].tenant_id.clone();
@@ -4333,6 +4399,46 @@ impl Authority {
                 now,
             );
         }
+        if body.expires_at_unix_ms <= now {
+            let error = ProtocolError::new(
+                "invalid_expires_at",
+                400,
+                "expires_at_unix_ms must be greater than the current time",
+                false,
+                json!({
+                    "reason": "expires_at_not_in_future",
+                    "expires_at_unix_ms": body.expires_at_unix_ms,
+                    "now": now,
+                }),
+            );
+            if policy.is_some() {
+                return self.reject_approval_audited(
+                    &runner.tenant_id,
+                    actor,
+                    Some(&body.task_id),
+                    Some(&migration.migration_id),
+                    "create_approval",
+                    "approval_create",
+                    &resource_scope,
+                    body.idempotency_key.as_ref(),
+                    &body_value,
+                    error,
+                    now,
+                );
+            }
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "create_approval",
+                error,
+                now,
+            );
+        }
+        // Count every unresolved persistent pending record (including legacy
+        // state=None unanswered records and expired records not yet closed);
+        // expiry does not free a slot until a real closure path runs.
         let active_pending = self
             .state
             .approvals
@@ -4341,14 +4447,13 @@ impl Authority {
                 record.tenant_id == runner.tenant_id
                     && record.task_id == body.task_id
                     && record.attempt_id == body.attempt_id
-                    && record.state.as_deref() == Some("pending")
-                    && now <= record.expires_at_unix_ms
+                    && approval_is_unresolved_pending(record)
             })
             .count();
         if active_pending >= MAX_ACTIVE_PENDING_APPROVALS_PER_ATTEMPT {
             let error = ProtocolError::conflict_details(
                 "approval_queue_full",
-                "attempt already has the maximum number of active pending approval records",
+                "attempt already has the maximum number of unresolved pending approval records",
                 json!({
                     "active_pending": active_pending,
                     "max_active_pending": MAX_ACTIVE_PENDING_APPROVALS_PER_ATTEMPT,
@@ -4964,6 +5069,12 @@ impl Authority {
         if policy.is_none() {
             let reject_reason = if approval.answered_option.is_some() {
                 Some("already_answered")
+            } else if approval
+                .state
+                .as_deref()
+                .is_some_and(|state| state != "pending")
+            {
+                Some("invalid_state")
             } else if now > approval.expires_at_unix_ms {
                 Some("expired")
             } else if body.execution_epoch != approval.execution_epoch
@@ -5104,7 +5215,11 @@ impl Authority {
         };
         if let Some(reason) = reason {
             if reason == "expired" {
-                candidate.approvals[approval_index].state = Some("expired".to_owned());
+                if approval.state.as_deref().is_none()
+                    || approval.state.as_deref() == Some("pending")
+                {
+                    candidate.approvals[approval_index].state = Some("expired".to_owned());
+                }
                 let error = reject_answer(reason, Value::Null);
                 Self::audit_push(
                     &mut candidate,
@@ -5217,6 +5332,29 @@ impl Authority {
                     "approval answer rejected: scope undeclared in policy",
                     json!({"reason": "undeclared"}),
                 ),
+                now,
+            );
+        }
+        // Only pending records (explicit M1 pending or legacy state=None
+        // unanswered) may be answered. Records closed by restart
+        // reconciliation (e.g. invalid) or otherwise non-pending must be
+        // rejected explicitly instead of falling through to lease issuance.
+        if approval.state.as_deref() != Some("pending")
+            && !(approval.state.is_none() && approval.answered_option.is_none())
+        {
+            let state = approval.state.clone();
+            return self.reject_candidate(
+                candidate,
+                &device.tenant_id,
+                actor,
+                Some(task_id),
+                Some(&migration.migration_id),
+                "answer_approval",
+                "approval_answer",
+                &resource_scope,
+                idempotency_key,
+                &body_value,
+                reject_answer("invalid_state", json!({"state": state})),
                 now,
             );
         }
@@ -8167,7 +8305,7 @@ impl Authority {
             .filter(|(_, record)| {
                 record.tenant_id == device.tenant_id
                     && record.task_id == *task_id
-                    && record.state.as_deref() == Some("pending")
+                    && approval_is_unresolved_pending(record)
                     && now > record.expires_at_unix_ms
             })
             .map(|(index, _)| index)
