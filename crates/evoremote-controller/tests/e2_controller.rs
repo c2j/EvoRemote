@@ -10069,3 +10069,283 @@ fn e7_scale_multi_task_handback_priority_and_resource_contention() {
     )];
     e7_evidence("scale-multi-task-handback-priority-budget", &evidence);
 }
+
+#[test]
+fn approval_queue_cap_fails_closed_and_rejection_replays_idempotently() {
+    let env = TestEnv::new("qcap");
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "qcap");
+    commit_released_flow(addr, &env.token, &flow);
+    activate_target(addr, &flow);
+
+    for index in 0..16 {
+        let approval_id = format!("qcap-{index}");
+        let response = create_approval_custom(
+            addr,
+            &flow.target_token,
+            &flow.target_runner_id,
+            &flow,
+            &approval_id,
+            browser_scope()[0].clone(),
+            auto_options(),
+            env.now() + 60_000,
+            Some(&format!("qcap-key-{index}")),
+        );
+        response.assert_ok();
+        assert_eq!(response.json["status"], "pending", "{approval_id}");
+    }
+
+    let rejected = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "qcap-over",
+        browser_scope()[0].clone(),
+        auto_options(),
+        env.now() + 60_000,
+        Some("qcap-over-key"),
+    );
+    rejected.assert_error(409, "approval_queue_full");
+    assert_eq!(rejected.json["details"]["reason"], "approval_queue_full");
+    assert_eq!(rejected.json["details"]["active_pending"], 16);
+    assert_eq!(rejected.json["details"]["max_active_pending"], 16);
+    assert!(approval_state(&env, "qcap-over").is_none());
+    assert!(audit_has(
+        addr,
+        &env.token,
+        "create_approval",
+        "rejected:approval_queue_full"
+    ));
+    assert!(
+        approval_state(&env, "qcap-0").is_some(),
+        "existing queued records must be preserved"
+    );
+
+    // Same idempotency key + same body replays the persisted rejection
+    // without evaluating the queue again or appending duplicate audits.
+    let audit_before = get_audit(addr, &env.token).len();
+    let replay = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "qcap-over",
+        browser_scope()[0].clone(),
+        auto_options(),
+        env.now() + 60_000,
+        Some("qcap-over-key"),
+    );
+    replay.assert_error(409, "approval_queue_full");
+    assert_eq!(replay.json, rejected.json);
+    assert_eq!(get_audit(addr, &env.token).len(), audit_before);
+    assert!(approval_state(&env, "qcap-over").is_none());
+
+    // Expired pending records no longer occupy the active queue bound.
+    env.advance(60_001);
+    let after_expiry = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "qcap-after-expiry",
+        browser_scope()[0].clone(),
+        auto_options(),
+        env.now() + 60_000,
+        Some("qcap-after-expiry-key"),
+    );
+    after_expiry.assert_ok();
+    assert_eq!(after_expiry.json["status"], "pending");
+}
+
+#[test]
+fn controller_restart_reconciles_pending_approvals_expired_and_fenced() {
+    let env = TestEnv::new("reconcile");
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "rec");
+    commit_released_flow(addr, &env.token, &flow);
+    activate_target(addr, &flow);
+
+    let expiring = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "rec-expire",
+        browser_scope()[0].clone(),
+        auto_options(),
+        env.now() + 500,
+        Some("rec-expire-key"),
+    );
+    expiring.assert_ok();
+    assert_eq!(expiring.json["status"], "pending");
+    env.advance(501);
+
+    // Restart without calling answer or sweep: startup reconciliation must
+    // close the overdue pending record as expired and audit it.
+    daemon.shutdown();
+    let restarted = env.start();
+    let addr = restarted.addr();
+    let mut flow = flow.clone_for_thread();
+    flow.target_token = register_runner(addr, &env.pairing_token, &flow.target_runner_id);
+    let expired = approval_state(&env, "rec-expire").expect("record kept for audit");
+    assert_eq!(expired["state"], "expired");
+    assert_eq!(expired["decision_kind"], "expired");
+    assert!(expired["answered_option"].is_null());
+    assert!(audit_has(addr, &env.token, "approval_reconcile", "applied"));
+    let events = task_events(addr, &env.token, &flow.task_id);
+    assert!(events_of(&events, "approval_reconciled").iter().any(|event| {
+        event["payload"]["approval_id"] == "rec-expire"
+            && event["payload"]["state"] == "expired"
+            && event["payload"]["reason"] == "expired"
+    }));
+    let late = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "rec-expire",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "rec-expire-answer",
+    );
+    late.assert_error(409, "approval_rejected");
+    assert_eq!(late.json["details"]["reason"], "expired");
+
+    // Pending request on the current epoch, then fence that epoch with a
+    // reverse migration commit (epoch 2 -> 3); restart must close it invalid
+    // and a late answer for the old epoch must be rejected.
+    let stale = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "rec-stale",
+        browser_scope()[0].clone(),
+        auto_options(),
+        env.now() + 60_000,
+        Some("rec-stale-key"),
+    );
+    stale.assert_ok();
+    assert_eq!(stale.json["status"], "pending");
+    let reverse = prepare_reverse_flow(addr, &env.token, &env.pairing_token, &flow, "recrv");
+    let rev_release = source_release_custom(
+        addr,
+        &env.token,
+        &reverse.migration_id,
+        &reverse.source_runner_id,
+        2,
+        &reverse.manifest_digest,
+        &proof("recrv-stop"),
+        "release-recrv",
+    );
+    rev_release.assert_ok();
+    let rev_commit = commit_req(
+        addr,
+        &env.token,
+        &reverse,
+        &reverse.ready_credential,
+        "commit-recrv",
+        None,
+    );
+    rev_commit.assert_ok();
+    assert_eq!(rev_commit.json["migration"]["owner_epoch"], 3);
+
+    restarted.shutdown();
+    let reopened = env.start();
+    let addr = reopened.addr();
+    flow.target_token = register_runner(addr, &env.pairing_token, &flow.target_runner_id);
+    let fenced = approval_state(&env, "rec-stale").expect("fenced record retained");
+    assert_eq!(fenced["state"], "invalid");
+    assert_eq!(fenced["decision_kind"], "rejected");
+    let audits = get_audit(addr, &env.token);
+    assert!(audits.iter().any(|record| {
+        record["operation"] == "approval_reconcile"
+            && record["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("rec-stale") && detail.contains("stale_attempt_or_epoch"))
+    }));
+    let stale_late = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "rec-stale",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "rec-stale-answer",
+    );
+    stale_late.assert_error(409, "approval_rejected");
+    assert_eq!(stale_late.json["details"]["reason"], "stale_epoch");
+    assert_eq!(approval_state(&env, "rec-stale").unwrap()["state"], "invalid");
+}
+
+#[test]
+fn approval_create_persistence_failure_does_not_queue_or_fake_success() {
+    let env = TestEnv::new("pcapprove");
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "pcap");
+    commit_released_flow(addr, &env.token, &flow);
+    activate_target(addr, &flow);
+
+    let state_path = env.data_path();
+    let original = std::fs::read(&state_path).unwrap();
+    std::fs::remove_file(&state_path).unwrap();
+    std::fs::create_dir(&state_path).unwrap();
+
+    let failed = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "pf-approval",
+        browser_scope()[0].clone(),
+        auto_options(),
+        env.now() + 60_000,
+        Some("pf-approval-key"),
+    );
+    failed.assert_status(503);
+    assert_eq!(failed.code(), "persistence_failed");
+    assert_eq!(failed.json["authoritative_state_required"], true);
+    assert_eq!(failed.json["details"]["blocked"], true);
+
+    // Explicit block latched: retry cannot fake success or enter WaitingApproval.
+    let retry = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "pf-approval",
+        browser_scope()[0].clone(),
+        auto_options(),
+        env.now() + 60_000,
+        Some("pf-approval-key"),
+    );
+    retry.assert_error(503, "service_blocked");
+
+    std::fs::remove_dir(&state_path).unwrap();
+    std::fs::write(&state_path, &original).unwrap();
+    daemon.shutdown();
+    let reopened = env.start();
+    let addr = reopened.addr();
+    assert!(approval_state(&env, "pf-approval").is_none());
+    assert!(state_json(&env)["approvals"]
+        .as_array()
+        .is_some_and(Vec::is_empty));
+    let events = task_events(addr, &env.token, &flow.task_id);
+    assert!(!events_of(&events, "approval_requested")
+        .iter()
+        .any(|event| event["payload"]["approval_id"] == "pf-approval"));
+    let audits = get_audit(addr, &env.token);
+    assert!(!audits.iter().any(|record| {
+        record["operation"] == "create_approval"
+            && record["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("pf-approval"))
+    }));
+}

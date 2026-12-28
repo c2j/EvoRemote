@@ -50,6 +50,9 @@ pub const UPLOAD_CHUNK_SIZE: usize = 64 * 1024;
 pub const MAX_PACKAGE_SIZE: u64 = 16 * 1024 * 1024;
 pub const MAX_CHUNKS: usize = 256;
 pub const MAX_EVENT_BYTES: usize = 1024 * 1024;
+/// Fail-closed bound on active (unexpired) pending ApprovalRecords per
+/// attempt, so a runaway Runner cannot grow the persistent queue unbounded.
+pub const MAX_ACTIVE_PENDING_APPROVALS_PER_ATTEMPT: usize = 16;
 pub const DEFAULT_IDEMPOTENCY_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -589,6 +592,95 @@ impl Authority {
         Self::open_with_clock(path, Box::new(now_unix_ms))
     }
 
+    fn reconcile_pending_approvals_on_open(state: &mut AuthorityState, now: u64) {
+        let mut closures: Vec<(usize, String, String, Option<usize>)> = Vec::new();
+        for (index, approval) in state.approvals.iter().enumerate() {
+            let pending = approval.state.as_deref() == Some("pending")
+                || (approval.state.is_none() && approval.answered_option.is_none());
+            if !pending {
+                continue;
+            }
+            let migration_index = state.migrations.iter().rposition(|migration| {
+                migration.tenant_id == approval.tenant_id && migration.task_id == approval.task_id
+            });
+            let (new_state, reason) = match migration_index {
+                None => ("invalid", "task_migration_missing"),
+                Some(migration_index) => {
+                    let migration = &state.migrations[migration_index];
+                    if migration.phase == MigrationPhase::Aborted {
+                        ("revoked", "migration_aborted")
+                    } else if !matches!(
+                        migration.phase,
+                        MigrationPhase::Committed | MigrationPhase::Resumed
+                    ) {
+                        ("invalid", "migration_not_executing")
+                    } else if migration.owner.attempt_id != approval.attempt_id
+                        || migration.owner.execution_epoch != approval.execution_epoch
+                    {
+                        ("invalid", "stale_attempt_or_epoch")
+                    } else if now > approval.expires_at_unix_ms {
+                        ("expired", "expired")
+                    } else {
+                        continue;
+                    }
+                }
+            };
+            closures.push((
+                index,
+                new_state.to_owned(),
+                reason.to_owned(),
+                migration_index,
+            ));
+        }
+        for (index, new_state, reason, migration_index) in closures {
+            let tenant_id = state.approvals[index].tenant_id.clone();
+            let task_id = state.approvals[index].task_id.clone();
+            let approval_id = state.approvals[index].approval_id.clone();
+            let attempt_id = state.approvals[index].attempt_id.clone();
+            let execution_epoch = state.approvals[index].execution_epoch;
+            state.approvals[index].state = Some(new_state.clone());
+            state.approvals[index].decision_kind = Some(
+                if new_state == "expired" {
+                    "expired"
+                } else {
+                    "rejected"
+                }
+                .to_owned(),
+            );
+            let migration_id = migration_index.map(|mi| state.migrations[mi].migration_id.clone());
+            Authority::audit_apply(
+                state,
+                &tenant_id,
+                "authority.restart_reconcile",
+                Some(&task_id),
+                migration_id.as_ref(),
+                "approval_reconcile",
+                format!(
+                    "approval {approval_id} closed as {new_state} on controller restart: {reason}"
+                ),
+                now,
+            );
+            if let Some(mi) = migration_index {
+                let execution_id = state.migrations[mi].execution_id.clone();
+                Authority::push_event(
+                    state,
+                    &tenant_id,
+                    &task_id,
+                    &execution_id,
+                    &attempt_id,
+                    execution_epoch,
+                    "approval_reconciled",
+                    json!({
+                        "approval_id": approval_id,
+                        "state": new_state,
+                        "reason": reason,
+                    }),
+                    now,
+                );
+            }
+        }
+    }
+
     pub fn open_with_clock(path: impl Into<PathBuf>, clock: Clock) -> Result<Self, ProtocolError> {
         let path = path.into();
         let dir = crate::data_dir(&path).to_path_buf();
@@ -617,11 +709,17 @@ impl Authority {
             crate::random_token("authority"),
             std::process::id()
         );
+        let startup_now = clock();
         let mut state = match previous {
             Some(state) => state,
             None => AuthorityState::new(incarnation.clone()),
         };
         state.incarnation = incarnation;
+        // Restart reconciliation of persisted pending approvals: expired
+        // records close as expired, records fenced by a new epoch/attempt or
+        // an aborted migration close as invalid/revoked. Never auto-approve
+        // and never revive a stale request.
+        Self::reconcile_pending_approvals_on_open(&mut state, startup_now);
         // Restart revokes every runner credential issued by an older
         // incarnation. Records are retained (hashed only) so replays are
         // rejected and auditable.
@@ -4232,6 +4330,55 @@ impl Authority {
                 body.idempotency_key.as_ref(),
                 &body_value,
                 ProtocolError::conflict("approval_exists", "approval id already exists"),
+                now,
+            );
+        }
+        let active_pending = self
+            .state
+            .approvals
+            .iter()
+            .filter(|record| {
+                record.tenant_id == runner.tenant_id
+                    && record.task_id == body.task_id
+                    && record.attempt_id == body.attempt_id
+                    && record.state.as_deref() == Some("pending")
+                    && now <= record.expires_at_unix_ms
+            })
+            .count();
+        if active_pending >= MAX_ACTIVE_PENDING_APPROVALS_PER_ATTEMPT {
+            let error = ProtocolError::conflict_details(
+                "approval_queue_full",
+                "attempt already has the maximum number of active pending approval records",
+                json!({
+                    "active_pending": active_pending,
+                    "max_active_pending": MAX_ACTIVE_PENDING_APPROVALS_PER_ATTEMPT,
+                    "reason": "approval_queue_full",
+                }),
+            );
+            if policy.is_some() {
+                let candidate = self.state.clone();
+                return self.reject_candidate(
+                    candidate,
+                    &runner.tenant_id,
+                    actor,
+                    Some(&body.task_id),
+                    Some(&migration.migration_id),
+                    "create_approval",
+                    "approval_create",
+                    &resource_scope,
+                    body.idempotency_key.as_ref(),
+                    &body_value,
+                    error,
+                    now,
+                );
+            }
+            return self.reject_audited(
+                &runner.tenant_id,
+                actor,
+                Some(&body.task_id),
+                Some(&migration.migration_id),
+                "create_approval",
+                error,
                 now,
             );
         }
