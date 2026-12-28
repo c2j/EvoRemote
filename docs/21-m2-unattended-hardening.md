@@ -92,10 +92,54 @@
 
 ## 3. 实施记录
 
-（待阶段 B 完成后回填）
+### 3.1 B-1 审批队列上限 fail-closed（commit `efc0f52`）
+
+- 实现：`MAX_ACTIVE_PENDING_APPROVALS_PER_ATTEMPT = 16`（`execution.rs` 顶部常量）；`create_approval` 在创建新记录的同一 gate 中统计同 tenant/task/attempt 下 `state == "pending" && now <= expires_at_unix_ms` 的活跃记录数，达到 16 时拒绝 `409 approval_in_flight → approval_queue_full`（details 含 `active_pending/max_active_pending/reason`），落 `create_approval` 拒绝审计并按既有幂等域持久化拒绝结果（同 key 同 body 重放原 409 且不重复审计/不再评估队列）。不新增记录、不自动批准；已过期 pending 不占额度（由 answer/sweep/重启对账关闭）。
+- 说明：docs/17 §6 同时要求「一次只有一个活跃 WaitingApproval 决策」与「队列 FIFO 记录多个请求」；既有回归（`runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout`、`human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding`）明确依赖同 attempt 多条排队请求与后续作答，因此本轮采用「有界 FIFO 队列 + 超限 fail-closed 拒绝并审计」闭合无界增长缺口，未改变既有排队/作答语义。
+- 回归：`e2_controller.rs::approval_queue_cap_fails_closed_and_rejection_replays_idempotently`（16 条排队成功、第 17 条 409 + 审计 + 无记录、同 key 重放原 409、过期后额度释放）。
+
+### 3.2 B-2 Controller 启动对账（commit `efc0f52`）
+
+- 实现：`Authority::open_with_clock` 在载入权威状态、轮换 incarnation 后、提交前调用 `reconcile_pending_approvals_on_open(&mut state, startup_now)`（`execution.rs`）。逐条处理 pending（含 legacy `state=None && answered_option=None`）审批：
+  1. 所属任务无迁移或迁移已非 `Committed/Resumed` → 关闭 `invalid`（`task_migration_missing` / `migration_not_executing`）；
+  2. 所属迁移 `Aborted` → 关闭 `revoked`（`migration_aborted`）；
+  3. 归属 attempt/epoch 非当前迁移 owner（新 epoch fencing / 旧 attempt）→ 关闭 `invalid`（`stale_attempt_or_epoch`，优先于过期）；
+  4. `now > expires_at_unix_ms` → 关闭 `expired`（`expired`）；
+  5. 仍有效 → 保持 `pending` 不变（不丢失队列）。
+  每次关闭写 `decision_kind`（`expired` 或 `rejected`）、落 `approval_reconcile` applied 审计（detail 含 approval_id/关闭状态/原因）并在有迁移时落 `approval_reconciled` 事件；全部变更随 `commit_state` 原子落盘（失败则 open 失败，不假装成功）；不自动批准、不签发租约、不执行工具。
+- 回归：`e2_controller.rs::controller_restart_reconciles_pending_approvals_expired_and_fenced`（过期 pending 重启后 `expired` + 审计/事件 + 迟到作答 `expired`；reverse commit 新 epoch 3 后旧 pending 重启关闭 `invalid` + 审计 `stale_attempt_or_epoch` + 旧 epoch 作答 `stale_epoch`；状态保持 `invalid` 不复活）。
+
+### 3.3 B-3 夜间持久化失败回归（commit `efc0f52`）
+
+- 实现：复用既有 persist-first `commit_state`（`execution.rs:668-690`），无需改代码路径；补齐审批创建路径的命名回归。
+- 回归：`e2_controller.rs::approval_create_persistence_failure_does_not_queue_or_fake_success`（状态文件替换为目录注入持久化失败：返回 `503 persistence_failed` + `authoritative_state_required=true` + `details.blocked=true`；重试 `503 service_blocked`；恢复持久化文件并重启后无 `pf-approval` 记录、无 `approval_requested` 事件、无对应 create_approval 审计，未进入 WaitingApproval/未假装成功）。
+
+### 3.4 变异验证（≥3 红，源文件已还原并校验 SHA-256）
+
+临时副本目录 `/tmp/evoremote-m2-mutation/`；`execution.rs` 原/还原 SHA-256 均为 `ed33012a0aeae1bc3c782bbb66879722b5e6243676b005d7d0d268a14d7c4346`。
+
+| 变异 | 注入缺陷 | 目标回归 | 结果 |
+|---|---|---|---|
+| m1 | 队列上限判断加 `false &&`（禁用上限） | `approval_queue_cap_fails_closed_and_rejection_replays_idempotently` | FAILED（第 17 条未被拒，断言失败） |
+| m2 | 禁用 `reconcile_pending_approvals_on_open` 调用 | `controller_restart_reconciles_pending_approvals_expired_and_fenced` | FAILED（过期/旧 epoch pending 未关闭） |
+| m3 | 过期分类条件加 `false &&`（禁用过期关闭） | 同上 | FAILED（过期 pending 仍为 pending） |
+
+### 3.5 全量测试
+
+- 基线：`cargo test --workspace --no-fail-fast` = 164 passed / 0 failed / 1 ignored（本轮开工实测）。
+- 本轮后：`cargo test --workspace --no-fail-fast` = **167 passed / 0 failed / 1 ignored**（e2_controller 35 → 38，净增 3；见 §3.6 记录）。
+- 边界遵守：未触碰 `handback.rs` / `reverse.rs` / `production.rs` / `handback_coordinator.rs`；未改 `evoremote-protocol` wire schema；未改 E2/E3/E6-min 语义；未改 EvoBuddy 仓。
+
+### 3.6 提交与最终核对
+
+- `61130a2` docs(21): M2 unattended hardening gap audit
+- `efc0f52` feat(m2): bound approval queue, reconcile pending approvals on restart, and cover persist failure
+- `docs(21): record M2 hardening implementation and mutations`（本记录提交，不 push）
+- 最终 `git status` 干净（本地 commit，未 push）。
 
 ## 4. 未验证项与遗留
 
 - 上述 M2 前 gate 四项均未闭合（§1.4）。
 - 上级策略 ceiling 交集（A2）、pending 队列查询/批量作答路由、Runner toolhost 审批/租约接线、Runner 重启审批恢复、G3 屏障重启恢复直接回归、磁盘 ENOSPC/告警队列、持久化失败独立审计通道，均保留为后续项。
+- B-1 仅限制同 attempt 未过期 pending 数量；`issue_lease` 仍只拒绝 `Active` 租约（`Issued` 并存为既有测试语义，未改）；A2 上级策略模型未实现；本任务未修改 Runner。
 - 本任务不宣称 Runner 端到端 TOCTOU 闭合或真实夜间实跑 C 条件达成。
