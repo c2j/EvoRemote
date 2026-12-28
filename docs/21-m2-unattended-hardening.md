@@ -4,6 +4,7 @@
 - 基线：`origin/main` `8f11584`（PR#15 E2 / PR#17 E3 / PR#19 E6-min / PR#20 docs/17 rev 7 / PR#21 M1 审批语义实现），分支 `c2j/unattended-m2`。
 - 范围：`docs/14-production-plan.md` §4 M2（审批队列持久化与次日批量作答完善、Runner 崩溃自恢复 attempt 语义、夜间失败安全、M2 前 gate 四项）与 `docs/17-m1-approval-semantics.md` §8 验收门 A1–G6 的真实差距审计；以及本轮可判定代码硬化（带回归测试与变异验证）。
 - 纪律：以代码逐行实读为准，逐项标注「已实现/已测（测试名）/真实缺口（文件:行）」，不把设计文档或旧报告当成实现证据；未验证项显式标注。
+- 行号基线：`execution.rs` 行号基于 r1 复审修复提交 `5c0a269`；`approval.rs` 本轮未改，行号与该提交一致。
 
 ---
 
@@ -14,43 +15,43 @@
 | # | 结论 | 已实现 / 已测（测试名） | 真实缺口（文件:行） |
 |---|---|---|---|
 | A1 包内 policy 摘要校验 | 已实现/已测 | `approval_policy_validation_digest_ttl_bounds_and_network_binding`（e2）；`package.rs` 严格解析 + `approval::policy_digest` 重算 | 无 |
-| A2 策略收紧与放宽 | 部分实现 | 同 task 旧版本放宽 → `check_policy_widening`（`approval.rs:486-533`），validate/ tighten 调用在 `execution.rs:2501-2525, 7017-7040`；测试 `policy_tighten_widening_version_ordering_revocation_and_ready_abort`（e2） | **缺上级/组织策略上限交集**（docs/17 §3.3 第 5 步）：代码中无服务器侧 policy ceiling 模型，仅比较同一 task 先前版本（grep `ceiling` 0 命中）。「上级策略 denied 被包内声明放宽」无实现/回归 |
+| A2 策略收紧与放宽 | 部分实现 | 同 task 旧版本放宽 → `check_policy_widening`（`approval.rs:486-533`），validate 路径调用 `execution.rs:2682`、tighten 路径调用 `execution.rs:7321`；测试 `policy_tighten_widening_version_ordering_revocation_and_ready_abort`（e2） | **缺上级/组织策略上限交集**（docs/17 §3.3 第 5 步）：代码中无服务器侧 policy ceiling 模型，仅比较同一 task 先前版本（grep `ceiling` 0 命中）。「上级策略 denied 被包内声明放宽」无实现/回归 |
 | A3 网络边界绑定 | 已实现/已测 | `approval_policy_validation_digest_ttl_bounds_and_network_binding`（e2）；`approval::classify_scope`/validate 网络 profile digest 校验 | M1 profile 默认 `lease_begin_supported=false` 已在 docs/19 §3.4 如实声明；非缺口 |
-| A4 grant TTL 强制上限 | 已实现/已测 | `approval_policy_validation_digest_ttl_bounds_and_network_binding`、`grant_ttl_scope_idempotency_restart_and_commit_redemption_rules`（e2）；`approval.rs:183` `validate_policy`、`execution.rs:6535` `grant_ttl_exceeds_bound` | 无 |
-| A5 有界 JSON 解析 | 已实现/已测 | `approval_policy_validation_digest_ttl_bounds_and_network_binding`（e2）；`parse_strict_value`/`parse_bounded_policy`（`approval.rs:243-418`，1 MiB/深度 32/节点 50000，拒重复键/未知字段） | 无 |
-| B1 grant 签发子集 | 已实现/已测 | `grant_ttl_scope_idempotency_restart_and_commit_redemption_rules`（e2）；`validate_grant_scope`（`approval.rs:536`）、`execution.rs:6550-6575` | 无 |
-| B2 commit 兑换原子性 | 已实现/已测 | `grant_ttl_scope_idempotency_restart_and_commit_redemption_rules`（e2）；`approval::redeem_grant`（`approval.rs:1414`）、`check_grant_redemption` | 无 |
+| A4 grant TTL 强制上限 | 已实现/已测 | `approval_policy_validation_digest_ttl_bounds_and_network_binding`、`grant_ttl_scope_idempotency_restart_and_commit_redemption_rules`（e2）；`approval.rs:183` `validate_policy`、`execution.rs:6854-6876` `issue_grant` 的 `grant_ttl_exceeds_bound`（拒绝分支起于 `:6871`） | 无 |
+| A5 有界 JSON 解析 | 已实现/已测 | `approval_policy_validation_digest_ttl_bounds_and_network_binding`（e2）；`parse_strict_value`/`parse_bounded_policy`（`approval.rs:329-418`，1 MiB/深度 32/节点 50000，拒重复键/未知字段） | 无 |
+| B1 grant 签发子集 | 已实现/已测 | `grant_ttl_scope_idempotency_restart_and_commit_redemption_rules`（e2）；`validate_grant_scope`（`approval.rs:536`）、`issue_grant` 调用（`execution.rs:6835`） | 无 |
+| B2 commit 兑换原子性 | 已实现/已测 | `grant_ttl_scope_idempotency_restart_and_commit_redemption_rules`（e2）；`approval::redeem_grant`（`approval.rs:1414`）、`check_grant_redemption`（`approval.rs:1344`；commit 调用 `execution.rs:3214`，兑换 `execution.rs:3298`） | 无 |
 | B3 过期/撤销兑换 | 已实现/已测 | `controller::unit::grant_redemption_priority_transitions_expired_and_rejects_conflicts`；`grant_ttl_scope_idempotency_restart_and_commit_redemption_rules`（e2） | 无 |
 | B4 凭据绑定 | 已实现/已测 | `grant_ttl_scope_idempotency_restart_and_commit_redemption_rules`、`policy_tighten_...`（e2）；`old_epoch_fence_chain_rejects_writes_and_guards_unfreeze`（e2） | 无 |
-| B5 幂等域 | 已实现/已测 | `controller::unit::idempotency_domain_scopes_fingerprint_retention_and_no_overwrite`；`grant_business_rejections_replay_original_status_code_body_across_restart`、`approval_create_rejection_replays_original_error_across_restart`、`approval_answer_rejection_replays_original_error_across_restart`、`lease_begin_and_settle_rejections_replay_original_errors_across_restart`（e2） | 清理只在 abort 路径调用（`execution.rs:3466`）；终态后 30 天保留的定时清理未接线（保留策略本身有单测） |
+| B5 幂等域 | 已实现/已测 | `controller::unit::idempotency_domain_scopes_fingerprint_retention_and_no_overwrite`；`grant_business_rejections_replay_original_status_code_body_across_restart`、`approval_create_rejection_replays_original_error_across_restart`、`approval_answer_rejection_replays_original_error_across_restart`、`lease_begin_and_settle_rejections_replay_original_errors_across_restart`（e2） | `AuthorityState.idempotency` 清理已接线四处：`Authority::cleanup_idempotency`（`execution.rs:1316-1326`）在 `create_migration`/`reverse_migration`/`commit`/`abort` 调用（`execution.rs:1567,1773,3296,3636`）。但 **M1 审批幂等域清理未接线**：`ApprovalDomain::cleanup_idempotency`（`approval.rs:1051-1057`，30 天 `POLICY_DIGEST_RETENTION_MS`）在 `execution.rs` 从未调用（仅 `approval.rs:2769-2777` 单测调用），终态后 30 天保留清理是真实缺口 |
 | C1 范围内自动通过 | Controller 已实现/已测；端到端未闭合 | `runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout`（e2）；`controller::unit::lease_begin_revoke_settle_exception_and_expiry_enforcement` | **Runner toolhost 未接线**：`crates/evoremote-runner/src/toolhost.rs:764-807` 仍为本地 `AutoApprove`，未调用 Controller 审批/租约路由（docs/19 §3.4 已声明） |
 | C2 provider-kind 精确集与歧义 | 已实现/已测 | `controller::unit::option_selection_requires_exactly_one_known_allow_once_and_unique_ids`；`runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout`（e2） | 无（Controller 侧）；Runner 本地 AutoApprove 仍存在（见 C1） |
 | C3 执行租约 begin/撤销顺序与 settle 例外 | 已实现/已测 | `controller::unit::lease_begin_revoke_settle_exception_and_expiry_enforcement`、`concurrent_begin_revoke_expire_settle_invariants_16_threads_1200_rounds`；`runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout`（e2） | 无（Controller 侧） |
 | C4 fail-closed profile 准入 | 已实现/已测 | `profile_fail_closed_pending_queue_restart_and_approval_expiry`（e2）；默认 profile `lease_begin_supported=false` | 无 |
-| D1 范围外排队 | 部分实现 | `profile_fail_closed_pending_queue_restart_and_approval_expiry`（e2，pending 跨 Controller 重启保留）；`Runner RuntimeState::WaitingApproval` 转换表（`crates/evoremote-runner/src/runtime.rs`） | **缺同 attempt 串行/活跃上限**：`create_approval`（`execution.rs:4031-4607`）对同一 attempt 可无限创建 pending 记录；`issue_lease` 只拒绝 `Active` 租约（`approval.rs:1452-1462`、`active_lease_for_attempt` `approval.rs:1059-1071`），不拒绝 `Issued` 并存；与 docs/17 §6「同一 attempt 仅允许一个活跃 ApprovalRecord/执行租约」「一次只有一个活跃 WaitingApproval 决策」不符 |
-| D2 离线/过期 | 已实现/已测 | `profile_fail_closed_pending_queue_restart_and_approval_expiry`（e2：answer 过期、sweep 关单、事件/审计/不自动批准） | 过期待决仅在 answer/sweep 触发关闭，**Controller 重启不做过期/失配对账**（见下） |
-| E1 迟到作答 | 基本实现 | `human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding`、`approvals_reject_stale_expired_and_unknown_answers_and_are_audited`（e2） | 仅 legacy 无 policy 路径（`execution.rs:4706-4752`）缺 revoked/fingerprint_changed/当前 grant_version；M1 包强制含 approval_policy，故非 M1 路径主缺口，但需如实记录 |
-| E2 多选项保真 | 已实现/已测 | `human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding`（e2）；`options` 原样保存 `execution.rs:4155-4170, 4236-4255` | 无 |
+| D1 范围外排队 | 部分实现（有界 FIFO） | `profile_fail_closed_pending_queue_restart_and_approval_expiry`（e2，pending 跨 Controller 重启保留）；`Runner RuntimeState::WaitingApproval` 转换表（`crates/evoremote-runner/src/runtime.rs`）；同 attempt 未关闭 pending 上限 16 fail-closed（§3.1，`approval_queue_cap_fails_closed_and_rejection_replays_idempotently`、`legacy_pending_records_count_toward_approval_queue_cap`、`approval_expired_request_injection_rejected_without_persistent_growth`） | **docs/17 §6 单活跃语义未实现**：仍允许多条 pending 排队（既有测试依赖），未限制为「同一 attempt 仅一个活跃 ApprovalRecord/执行租约」；本轮仅以**有界 FIFO 上限 16 + 超限 fail-closed 审计拒绝**闭合无界增长。`issue_lease` 仍只拒绝 `Active` 租约（`approval.rs:1452-1462`、`active_lease_for_attempt` `approval.rs:1059-1071`），不拒绝 `Issued` 并存 |
+| D2 离线/过期 | 已实现/已测 | `profile_fail_closed_pending_queue_restart_and_approval_expiry`（e2：answer 过期、sweep 关单、事件/审计/不自动批准）；启动对账（§3.2）在 `open_with_clock`（`execution.rs:748-806`）调用 `reconcile_pending_approvals_on_open`（`execution.rs:606-746`）关闭过期/失效 pending | 仅启动对账 + answer/sweep 触发关闭，无后台定时轮询；审批幂等域 30 天清理另见 B5 |
+| E1 迟到作答 | 基本实现（含显式状态门） | `human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding`、`approvals_reject_stale_expired_and_unknown_answers_and_are_audited`、`answer_rejects_reconciled_invalid_state_without_mutating_record`（e2）；非 pending 状态显式拒绝 §3.4 | 仅 legacy 无 policy 路径（`execution.rs:4956-5023`）缺少 fingerprint_changed 与当前 grant_version 检查；M1 包强制含 approval_policy，故非 M1 路径主缺口，但需如实记录 |
+| E2 多选项保真 | 已实现/已测 | `human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding`（e2）；`options` 原样保存 `execution.rs:4195` 起 `create_approval` 与 answer 路径 | 无 |
 | E3 策略收紧运行期裁决 | 已实现/已测 | `policy_tighten_widening_version_ordering_revocation_and_ready_abort`（e2）；`approval::revoke_grants_for_migration`（`approval.rs:2042`） | 无（Controller 侧） |
 | E4 显式策略拒绝结构化区分 | 已实现/已测 | `explicit_policy_denial_structured_disabled_distinguished_from_generic_task_disabled`（e2） | 无 |
 | F1 秘密与边界 | 已实现/已测 | `package_upload_and_validate_pipeline_categories_and_registry`（e2，`mutation=true` 422 `host_invoke_gated`）；审批 DTO 无秘密字段 | 无 |
 | F2 C 条件纪律 | 文档与证据边界已声明 | docs/19 §5.1 明确 E5 UI 未对 M1 Controller 新鲜实跑、docs/14 §0 C 条件不得以排队充当通过 | **端到端真实任务留证未取得**（E5 UI 边界 + Runner toolhost 未接线） |
 | G1 并发排序与变异 | 已实现/已测 | `controller::unit::concurrent_begin_revoke_expire_settle_invariants_16_threads_1200_rounds`（16×1200）；docs/19 §3.3 m1–m6 变异已归档 | 无 |
 | G2 fence 单调与 settle 例外 | 已实现/已测 | `controller::unit::lease_begin_revoke_settle_exception_and_expiry_enforcement`、并发单测；m1 变异已归档 | 无 |
-| G3 active outstanding 屏障 | 部分实现 | `controller::unit::timeout_escalation_creates_unknown_effect_review_and_settled_is_never_escalated`；`runtime_auto_...`（e2） | 屏障持久化字段存在（`approval.rs:764`，状态序列化随 Authority 落盘），但**重启后恢复屏障并继续等待/超时的直接回归**未见（docs/17 §4.6「崩溃重启后从持久记录恢复屏障并继续等待/超时升级」）；仅随状态文件整体载入 |
+| G3 active outstanding 屏障 | 部分实现 | `controller::unit::timeout_escalation_creates_unknown_effect_review_and_settled_is_never_escalated`；`runtime_auto_...`（e2） | 屏障持久化字段为 `ApprovalDomain.barriers`（`approval.rs:856`，元素类型 `RevocationBarrier` 定义于 `approval.rs:764`，状态随 Authority 序列化落盘）；**重启后恢复屏障并继续等待/超时的直接回归**未见（docs/17 §4.6「崩溃重启后从持久记录恢复屏障并继续等待/超时升级」）；仅随状态文件整体载入 |
 | G4 TTL 与过期竞态 | 已实现/已测 | `controller::unit::lease_begin_revoke_settle_exception_and_expiry_enforcement`、`timeout_escalation_...`；`runtime_auto_...`（e2） | 无 |
 | G5 Runner 崩溃/重启与结算幂等 | Controller 侧已实现/已测；Runner 侧未接线 | `controller::unit::timeout_escalation_creates_unknown_effect_review_and_settled_is_never_escalated`、并发单测；`lease_begin_and_settle_rejections_replay_original_errors_across_restart`（e2） | Runner 重启后不基于本地内存重建审批/租约、未 settle 到期转未知效果复核、审批路由接线未实现（toolhost 未接线；`runner/tests/m1_restart_probe.rs` 覆盖迁移 epoch/fence，不覆盖 lease 审批结算） |
-| G6 人工作答/租约绑定 | 已实现/已测 | `human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding`（e2）；`answer_approval_with_key`（`execution.rs:4621-5100`） | 无（Controller 侧；Runner apply 前 begin 同 C1 未接线） |
+| G6 人工作答/租约绑定 | 已实现/已测 | `human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding`（e2）；`answer_approval_with_key`（`execution.rs:4883-5413`） | 无（Controller 侧；Runner apply 前 begin 同 C1 未接线） |
 
 ### 1.1 审批队列持久化与次日批量作答（docs/14 §4 M2 第 1 项）专项差距
 
 | 项 | 现状 | 缺口（文件:行） |
 |---|---|---|
-| pending 持久化 | 是：`AuthorityState.approvals` 随状态文件原子落盘（`execution.rs:511`，persist-first `commit_state` `execution.rs:668-690`）；`profile_fail_closed_pending_queue_restart_and_approval_expiry` 验证跨重启保留 | 无 |
-| 同 attempt 活跃上限/串行排队 | 否：`create_approval` 未检查已有 pending；同一 attempt 可并存多条 pending/多条 issued 租约 | **真实缺口**：`execution.rs:4031-4110, 4377, 4488, 4559`；`approval.rs:1452-1462` |
-| 跨重启对账（过期/终止/旧 epoch fencing 关闭，不复活） | 否：`open_with_clock`（`execution.rs:586-643`）仅轮换 incarnation/吊销旧 Runner 凭据后直接 `commit_state`，不扫描 `approvals` | **真实缺口**：`execution.rs:586-643`；过期仅在 `sweep_lease_timeouts`（`execution.rs:7674-7723`）与 answer 触发 |
+| pending 持久化 | 是：`AuthorityState.approvals` 随状态文件原子落盘（`execution.rs:527`，persist-first `commit_state` `execution.rs:842-862`）；`profile_fail_closed_pending_queue_restart_and_approval_expiry` 验证跨重启保留 | 无 |
+| 同 attempt 活跃上限/串行排队 | 部分实现（§3.1）：有界 FIFO 上限 16 条未关闭 pending/attempt，超限 fail-closed `409 approval_queue_full` 并落拒绝审计/幂等拒绝；**非** docs/17 §6 的单活跃 ApprovalRecord | 单活跃语义未实现（既有测试依赖同 attempt 多条排队）；`issue_lease` 仍只拒绝 `Active` 租约（`approval.rs:1452-1462`）；有界上限见 `execution.rs:52-58,4326-4375` |
+| 跨重启对账（过期/终止/旧 epoch fencing 关闭，不复活） | 已实现/已测（§3.2）：`open_with_clock`（`execution.rs:748-806`）载入后、提交前调用 `reconcile_pending_approvals_on_open`（`execution.rs:606-746`），按任务迁移与 executing owner/epoch 匹配，关闭 missing/aborted/non-executing/stale/expired 并审计；reverse 未提交窗口保留合法 forward pending | 无后台定时对账；具体分支与回归见 §3.2 |
 | 次日批量作答 | 单条作答路由 `POST /v1/tasks/{id}/approvals/{approval}/answer`（`daemon.rs:47, 953-968`），幂等/迟到拒绝已有测试 | **无队列查询/批量路由**：`EXTERNAL_ROUTES`（`daemon.rs:32-56`）无 pending 队列列表或批量作答接口；逐条调用可行，但「按 task/attempt 列出 pending 队列」「多作答逐条独立验证原子提交」的批量语义未实现、无回归 |
-| 已终止/新 epoch fencing 不复活 | 作答时检查 `migration.phase == Aborted`/stale_epoch/stale_attempt（`execution.rs:4809-4838`），拒绝并落审计 | 未作答的 pending 记录在重启/终止后仍保持 `state=pending`（无对账关闭与审计），直到 sweep/answer |
+| 已终止/新 epoch fencing 不复活 | 作答时检查 `Aborted`/stale_epoch/stale_attempt/显式非 pending 状态（§3.4），拒绝并落审计；重启对账将 Aborted 迁移的 pending 关闭为 `revoked`（`migration_aborted`）、将新 epoch 提交后的旧 pending 关闭为 `invalid`（`stale_attempt_or_epoch`）并审计 | 未作答且仍有效的 pending 按设计跨重启保留；终止/新 epoch 情形已由启动对账关闭（§3.2 有回归） |
 
 ### 1.2 Runner 崩溃自恢复（attempt 语义）
 
@@ -59,11 +60,10 @@
 
 ### 1.3 夜间失败安全（docs/01 §10.3）
 
-- 已实现/已测：Controller 所有变更走候选状态克隆 + `commit_state`（`execution.rs:668-690`），持久化失败回滚内存、锁存 `blocked`、返回 `service_blocked`/`persistence_failed` 不假装成功；测试 `failure_semantic_persistence_failure_rolls_back_and_blocks_explicitly`（e2）。Runner 持久化失败锁存、状态大小上限先拒绝再落盘（`runtime_and_lock.rs::persist_failure_...`、`security_and_bounds.rs::state_total_size_limit_rejects_growth_before_disk_or_memory_mutation`）。断网/控制面失联 10 秒冻结与拒绝记录（`acceptance_4_...`，e2）。
+- 已实现/已测：Controller 所有变更走候选状态克隆 + `commit_state`（`execution.rs:842-862`），持久化失败回滚内存、锁存 `blocked`、返回 `service_blocked`/`persistence_failed` 不假装成功；测试 `failure_semantic_persistence_failure_rolls_back_and_blocks_explicitly`、`approval_create_persistence_failure_does_not_queue_or_fake_success`（e2，§3.3 补齐审批创建路径命名回归）。Runner 持久化失败锁存、状态大小上限先拒绝再落盘（`runtime_and_lock.rs::persist_failure_...`、`security_and_bounds.rs::state_total_size_limit_rejects_growth_before_disk_or_memory_mutation`）。断网/控制面失联 10 秒冻结与拒绝记录（`acceptance_4_...`，e2）。
 - 真实缺口/未验证：
-  1. **审批创建/租约路径的持久化失败直接回归缺失**：虽然共用 `commit_state`，但没有针对「approval create 落盘失败 → 不产生 ApprovalRecord、不进入 WaitingApproval、返回错误并锁存」的命名回归；本轮补（§3 B-3）。
-  2. **磁盘满（ENOSPC）未真实仿真**：现有持久化失败注入非 ENOSPC 文件系统满盘；无服务端剩余空间预检/配额门（docs/14 R7 缓解「预检配额 + 显式阻塞 + 次日可见告警队列」未实现，告警队列不存在）。
-  3. **审计不丢的边界**：审计与权威状态同文件同事务落盘；落盘失败时该次拒绝/失败审计只存在于被丢弃的候选，**不落盘**（`commit_state` 失败路径不保留审计），只有内存 `blocked` 状态与后续 `service_blocked` 响应；无独立 out-of-band 失败日志/告警。docs/01 §10.3「无法可靠记录时对外暴露服务故障」由 `service_blocked` 满足，但「不丢审计」在磁盘满时并不成立，如实记录为未闭合项。
+  1. **磁盘满（ENOSPC）未真实仿真**：现有持久化失败注入非 ENOSPC 文件系统满盘；无服务端剩余空间预检/配额门（docs/14 R7 缓解「预检配额 + 显式阻塞 + 次日可见告警队列」未实现，告警队列不存在）。
+  2. **审计不丢的边界**：审计与权威状态同文件同事务落盘；落盘失败时该次拒绝/失败审计只存在于被丢弃的候选，**不落盘**（`commit_state` 失败路径不保留审计），只有内存 `blocked` 状态与后续 `service_blocked` 响应；无独立 out-of-band 失败日志/告警。docs/01 §10.3「无法可靠记录时对外暴露服务故障」由 `service_blocked` 满足，但「不丢审计」在磁盘满时并不成立，如实记录为未闭合项。
 
 ### 1.4 M2 前 gate 四项（docs/14 §4 M2，自 M1 隔离实验转生产前必须闭合）
 
@@ -84,62 +84,92 @@
 - 不改 `evoremote-protocol` wire schema。
 - 不改 E2/E3/E6-min 语义；不修改 EvoBuddy 仓。
 - 实施项（按真实缺口、可测、无并行线冲突选取）：
-  - **B-1 审批队列串行化**：同一 attempt 存在未过期 pending 审批记录时，新 `create_approval` fail-closed 拒绝（409 `approval_in_flight`）并落拒绝审计/幂等拒绝记录，不新增第二条活跃 pending；过期 pending 不阻塞新请求（由 answer/sweep 关闭）。
-  - **B-2 Controller 启动对账**：`Authority::open_with_clock` 载入权威状态后、提交前，对 pending 审批逐条对账：所属迁移 abort → 关闭 `revoked`；所属迁移非当前 owner attempt/epoch 或阶段已非 Committed/Resumed → 关闭 `invalid`（被新 epoch fencing 不复活）；已过期 → 关闭 `expired`；逐条落审计并原子持久化；不自动批准、不执行工具。
-  - **B-3 夜间失败安全回归**：补审批创建路径持久化失败（记录不落盘、不产生 pending 状态、返回错误并锁存 blocked）的回归测试。
-- 每项配回归测试；变异 ≥3 红（在 `/tmp` 副本或直接注入后还原，记录证据）。
-- 实施结果与变异证据见 §3（完成后回填）。
+  - **B-1 有界 FIFO 审批队列（上限 16）**：同一 attempt 的未关闭 pending 审批记录（`state == "pending"` 或 legacy `state == None && answered_option == None`，含已过期但尚未关闭者）达到 16 时，新 `create_approval` fail-closed 拒绝 `409 approval_queue_full` 并落拒绝审计/幂等拒绝记录；不自动批准；过期额度只在 sweep/重启对账/作答等真实关闭后释放；`expires_at_unix_ms <= now` 的请求直接 `400 invalid_expires_at` 拒绝且不新增记录。该设计**偏离 docs/17 §6 的单活跃 ApprovalRecord 语义**：既有回归依赖同 attempt 多条排队与逐条作答，故保留多条排队但施加有界 FIFO 上限（§3.1）。
+  - **B-2 Controller 启动对账**：`Authority::open_with_clock` 载入权威状态后、提交前，对未关闭 pending 审批按任务迁移与 executing owner/epoch 对账：缺迁移 → `invalid/task_migration_missing`；迁移 `Aborted` → `revoked/migration_aborted`（优先级先于非执行）；无 executing 迁移 → `invalid/migration_not_executing`；executing 迁移 owner attempt/epoch 不匹配 → `invalid/stale_attempt_or_epoch`；已过期 → `expired/expired`；仍有效 → 保持 pending。不假设 `migrations.last()` 是归属迁移，reverse 未提交窗口不误关合法 forward pending；逐条落审计并原子持久化；不自动批准、不执行工具（§3.2）。
+  - **B-3 夜间失败安全回归**：补审批创建路径持久化失败（记录不落盘、不产生 pending 状态、返回错误并锁存 blocked）的回归测试（§3.3）。
+  - **E1 补齐**：`answer_approval_with_key` 对非 pending / 非 legacy pending 状态显式拒绝（`409 approval_rejected` + reason `invalid_state`），不改变既有迟到/撤销/过期/disabled/undeclared/幂等重放语义（§3.4）。
+- 每项配回归测试；变异验证记录见 §3.5（源文件已还原并校验 SHA-256）。
 
 ## 3. 实施记录
 
-### 3.1 B-1 审批队列上限 fail-closed（commit `efc0f52`）
+### 3.1 B-1 审批队列有界 FIFO 上限 fail-closed（首轮 `efc0f52`，r1 修复 `5c0a269`）
 
-- 实现：`MAX_ACTIVE_PENDING_APPROVALS_PER_ATTEMPT = 16`（`execution.rs` 顶部常量）；`create_approval` 在创建新记录的同一 gate 中统计同 tenant/task/attempt 下 `state == "pending" && now <= expires_at_unix_ms` 的活跃记录数，达到 16 时拒绝 `409 approval_in_flight → approval_queue_full`（details 含 `active_pending/max_active_pending/reason`），落 `create_approval` 拒绝审计并按既有幂等域持久化拒绝结果（同 key 同 body 重放原 409 且不重复审计/不再评估队列）。不新增记录、不自动批准；已过期 pending 不占额度（由 answer/sweep/重启对账关闭）。
-- 说明：docs/17 §6 同时要求「一次只有一个活跃 WaitingApproval 决策」与「队列 FIFO 记录多个请求」；既有回归（`runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout`、`human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding`）明确依赖同 attempt 多条排队请求与后续作答，因此本轮采用「有界 FIFO 队列 + 超限 fail-closed 拒绝并审计」闭合无界增长缺口，未改变既有排队/作答语义。
-- 回归：`e2_controller.rs::approval_queue_cap_fails_closed_and_rejection_replays_idempotently`（16 条排队成功、第 17 条 409 + 审计 + 无记录、同 key 重放原 409、过期后额度释放）。
+- 实现：
+  - `MAX_ACTIVE_PENDING_APPROVALS_PER_ATTEMPT = 16`（`execution.rs:52-58`，注释明确上限针对未关闭 pending，过期不释放额度）；`approval_is_unresolved_pending`（`execution.rs:439-446`）统一定义未关闭 pending（`state == "pending"` 或 legacy `state == None && answered_option == None`）。
+  - `create_approval` 在创建前校验 `expires_at_unix_ms <= now`：返回 `400 invalid_expires_at`（details `reason=expires_at_not_in_future`、`expires_at_unix_ms`、`now`），落 `create_approval` 拒绝审计，并按幂等域持久化拒绝结果（同 key 同 body 重放原错误、不重复审计/不新增记录）；legacy 无 policy 路径也落拒绝审计（`execution.rs:4289-4325`）。
+  - 队列上限统计同 tenant/task/attempt 下全部 `approval_is_unresolved_pending` 记录（含 legacy 与已过期未关闭），达到 16 时拒绝 `409 approval_queue_full`（顶层 code 与 details `reason` 均为 `approval_queue_full`，details 含 `active_pending=16`、`max_active_pending=16`），不新增记录、不自动批准，落 `create_approval` 拒绝审计并持久化幂等拒绝（`execution.rs:4326-4375`；重放同 key 同 body 返回原 409 且不重复审计）。
+  - `sweep_lease_timeouts` 的过期关闭过滤改用 `approval_is_unresolved_pending`，因此 legacy 过期 pending 也会被真实关闭为 `expired`（`execution.rs:7959-7980`）；quota 仅在 sweep/启动对账/作答真正关闭记录后释放。
+  - 语义偏离说明：未实现 docs/17 §6「同一 attempt 仅允许一个活跃 ApprovalRecord」；既有 `runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout`、`human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding` 依赖同 attempt 多条排队与后续作答，本轮不改其语义，采用有界 FIFO 16 fail-closed 闭合无界增长缺口。
+- 回归（e2，`tests/e2_controller.rs`）：
+  - `approval_queue_cap_fails_closed_and_rejection_replays_idempotently`（`:8020`）：16 条排队成功；第 17 条 409 + 审计 + 无记录；同 key 重放原 409 且审计不增；过期后未关闭仍占额度（`active_pending=16`，仍 409、无新记录）；调用 `lease_sweep_req` 真实关闭 16 条 `expired` 后新请求才成功。
+  - `approval_expired_request_injection_rejected_without_persistent_growth`（`:8663`）：20 次 `expires_at = now - 1` 创建全部 `400 invalid_expires_at`，无 `ApprovalRecord` 增长，落 `rejected:invalid_expires_at` 审计；同 key 重放响应一致且不新增审计；合法未来过期时间仍成功。
+  - `legacy_pending_records_count_toward_approval_queue_cap`（`:8746`）：经状态文件注入 1 条 legacy `state=None` 未关闭记录 + 15 条显式 pending，共 16 占满额度，新请求 409 `approval_queue_full`、无记录增长。
 
-### 3.2 B-2 Controller 启动对账（commit `efc0f52`）
+### 3.2 B-2 Controller 启动对账（B-1 reverse 窗口修复，commit `efc0f52` / `5c0a269`）
 
-- 实现：`Authority::open_with_clock` 在载入权威状态、轮换 incarnation 后、提交前调用 `reconcile_pending_approvals_on_open(&mut state, startup_now)`（`execution.rs`）。逐条处理 pending（含 legacy `state=None && answered_option=None`）审批：
-  1. 所属任务无迁移或迁移已非 `Committed/Resumed` → 关闭 `invalid`（`task_migration_missing` / `migration_not_executing`）；
-  2. 所属迁移 `Aborted` → 关闭 `revoked`（`migration_aborted`）；
-  3. 归属 attempt/epoch 非当前迁移 owner（新 epoch fencing / 旧 attempt）→ 关闭 `invalid`（`stale_attempt_or_epoch`，优先于过期）；
-  4. `now > expires_at_unix_ms` → 关闭 `expired`（`expired`）；
-  5. 仍有效 → 保持 `pending` 不变（不丢失队列）。
-  每次关闭写 `decision_kind`（`expired` 或 `rejected`）、落 `approval_reconcile` applied 审计（detail 含 approval_id/关闭状态/原因）并在有迁移时落 `approval_reconciled` 事件；全部变更随 `commit_state` 原子落盘（失败则 open 失败，不假装成功）；不自动批准、不签发租约、不执行工具。
-- 回归：`e2_controller.rs::controller_restart_reconciles_pending_approvals_expired_and_fenced`（过期 pending 重启后 `expired` + 审计/事件 + 迟到作答 `expired`；reverse commit 新 epoch 3 后旧 pending 重启关闭 `invalid` + 审计 `stale_attempt_or_epoch` + 旧 epoch 作答 `stale_epoch`；状态保持 `invalid` 不复活）。
+- 实现：`Authority::open_with_clock`（`execution.rs:748-806`）在载入权威状态、轮换 incarnation 后、提交前调用 `reconcile_pending_approvals_on_open(&mut state, startup_now)`（`execution.rs:606-746`）。逐条处理未关闭 pending（`approval_is_unresolved_pending`，含 legacy `state=None && answered_option=None`）：
+  1. 该任务无迁移 → 关闭 `invalid`（`task_migration_missing`，无迁移事件）。
+  2. 收集该任务全部迁移，选出阶段为 `Committed/Resumed` 的 executing 迁移中 `(owner.execution_epoch, index)` 最大者；**不假设 `migrations.last()` 属于该审批**。reverse 迁移处于 `Preparing/Quiescing/Exporting/Validating/Ready/SourceReleased`（尚未提交）时不会取代 forward executing 迁移；reverse commit 后新迁移进入 `Committed/Resumed` 且 epoch 更高，旧审批随 owner/epoch 不匹配被 fencing。
+  3. 无 executing 迁移时：任一迁移为 `Aborted` → 按最近 Aborted 迁移关闭 `revoked`（`migration_aborted`），**Aborted 优先于非执行**；否则关闭 `invalid`（`migration_not_executing`，引用最近任务迁移）。
+  4. 有 executing 迁移且其 owner `attempt_id/execution_epoch` 与审批记录不匹配 → 关闭 `invalid`（`stale_attempt_or_epoch`，优先于过期）。
+  5. `now > expires_at_unix_ms` → 关闭 `expired`（`expired`）。
+  6. 仍有效 → 保持 pending 不变（不丢失队列）。
+  关闭时写 `state` 与 `decision_kind`（`expired` 或 `rejected`）；审计 actor 为 `authority.restart_reconcile`、operation 为 `approval_reconcile`（`execution.rs:715-726`，detail 含 approval_id/关闭状态/原因）；有归属迁移时落 `approval_reconciled` 事件（`:727-744`）；全部变更随 `commit_state` 原子落盘（失败则 open 失败，不假装成功）；不自动批准、不签发租约、不执行工具。
+- 回归（e2）：
+  - `controller_restart_reconciles_pending_approvals_expired_and_fenced`（`:8132`）：过期 pending 重启后 `expired` + 审计/事件 + 迟到作答 `expired`；reverse commit 新 epoch 3 后旧 pending 重启关闭 `invalid` + 审计 `stale_attempt_or_epoch` + 旧 epoch 作答 `stale_epoch`（reason 先于状态门）+ 状态保持 `invalid` 不复活。
+  - `controller_restart_preserves_pending_during_reverse_preparing_window`（`:8350`）：pending → reverse 迁移进入 `preparing` → 重启，forward pending 保持 `pending`、无 reconcile 审计/事件（B-1 回归）。
+  - `controller_restart_preserves_pending_through_reverse_ready_and_source_released_then_fences_on_commit`（`:8408`）：reverse 连续推进至 `ready`、`source_released`，两次重启均保留 pending；reverse commit 后重启旧 pending 关闭 `invalid` + 审计 `stale_attempt_or_epoch` + 迟到作答 `stale_epoch`。
+  - `controller_restart_reconcile_covers_aborted_missing_non_executing_and_legacy_pending`（`:8511`）：注入 pending 覆盖 `Aborted`→`revoked`/`migration_aborted`、仅 `Preparing`（非执行）→`invalid`/`migration_not_executing`、无任务迁移→`invalid`/`task_migration_missing`、legacy `state=None` 未过期保留 pending（无审计）、legacy 过期→`expired`/`expired`；逐条断言 `authority.restart_reconcile`/`approval_reconcile` 审计与 `approval_reconciled` 事件。
 
 ### 3.3 B-3 夜间持久化失败回归（commit `efc0f52`）
 
-- 实现：复用既有 persist-first `commit_state`（`execution.rs:668-690`），无需改代码路径；补齐审批创建路径的命名回归。
-- 回归：`e2_controller.rs::approval_create_persistence_failure_does_not_queue_or_fake_success`（状态文件替换为目录注入持久化失败：返回 `503 persistence_failed` + `authoritative_state_required=true` + `details.blocked=true`；重试 `503 service_blocked`；恢复持久化文件并重启后无 `pf-approval` 记录、无 `approval_requested` 事件、无对应 create_approval 审计，未进入 WaitingApproval/未假装成功）。
+- 实现：复用既有 persist-first `commit_state`（`execution.rs:842-862`），无需改代码路径；补齐审批创建路径的命名回归。
+- 回归：`approval_create_persistence_failure_does_not_queue_or_fake_success`（e2 `:8257`；状态文件替换为目录注入持久化失败：返回 `503 persistence_failed` + `authoritative_state_required=true` + `details.blocked=true`；重试 `503 service_blocked`；恢复持久化文件并重启后无 `pf-approval` 记录、无 `approval_requested` 事件、无对应 create_approval 审计，未进入 WaitingApproval/未假装成功）。
 
-### 3.4 变异验证（≥3 红，源文件已还原并校验 SHA-256）
+### 3.4 E1 作答显式非 pending 状态门（commit `5c0a269`）
 
-临时副本目录 `/tmp/evoremote-m2-mutation/`；`execution.rs` 原/还原 SHA-256 均为 `ed33012a0aeae1bc3c782bbb66879722b5e6243676b005d7d0d268a14d7c4346`。
+- 实现：`answer_approval_with_key`（`execution.rs:4883-5413`）：
+  - 政策路径保留既有 reason 判定顺序（answered_option→`already_answered`、revoked grant/migration→`revoked`、过期→`expired`、stale epoch/attempt、fingerprint/grant_version、unknown_option），保留 disabled/undeclared 拒绝语义；随后在选项/租约签发前显式要求记录为 `state == "pending"` 或 legacy `state == None && answered_option == None`，否则 `409 approval_rejected`（`details.reason=invalid_state`、`details.details.state=<原状态>`），候选状态仅写入拒绝审计/幂等拒绝记录后提交，审批记录状态不变、不签发租约（`execution.rs:5225-5247`）。
+  - legacy 无 policy 路径在 `answered_option` 检查之后显式拒绝 `state` 非 `pending`（`execution.rs:4957-4964`），`revoked`/`expired` 等既有语义保留。
+  - 幂等重放：同一 answer key/body 重放返回原 `invalid_state` 错误，不新增审计、状态保持 `invalid`。
+- 回归：`answer_rejects_reconciled_invalid_state_without_mutating_record`（e2 `:8818`）：注入 `state="invalid"` + `decision_kind="rejected"`，以有效 epoch/attempt/grant_version 作答 → `409 approval_rejected` / `invalid_state` / `details.state="invalid"`，状态仍 `invalid`、无 lease、无 `approval_answered` 事件、落 `rejected:approval_rejected` 审计；同 key 重放同响应且审计数不变。既有 `approvals_reject_stale_expired_and_unknown_answers_and_are_audited`、`human_answer_matrix_...`、`runtime_auto_...`、`controller_restart_reconciles_pending_approvals_expired_and_fenced` 等全量通过，证明 `already_answered`/`revoked`/`expired`/`disabled`/`undeclared`/`stale_epoch` 等语义及 answered 幂等重放未回退。
+
+### 3.5 变异验证（源文件已还原并校验 SHA-256）
+
+- 源文件 `crates/evoremote-controller/src/execution.rs` 变异前/还原后 SHA-256 均为 `37001b75e20f186222d48c2dd38f91499391f54a16b0f98346b5b84a26b4a668`（`git checkout --` 还原后核对，工作树无残留变异；`e2_controller.rs` SHA-256 `0891f651329a013b13070a5e115feaf796f237785e3ef109cd810ee1b420b0fd`）。
 
 | 变异 | 注入缺陷 | 目标回归 | 结果 |
 |---|---|---|---|
-| m1 | 队列上限判断加 `false &&`（禁用上限） | `approval_queue_cap_fails_closed_and_rejection_replays_idempotently` | FAILED（第 17 条未被拒，断言失败） |
-| m2 | 禁用 `reconcile_pending_approvals_on_open` 调用 | `controller_restart_reconciles_pending_approvals_expired_and_fenced` | FAILED（过期/旧 epoch pending 未关闭） |
-| m3 | 过期分类条件加 `false &&`（禁用过期关闭） | 同上 | FAILED（过期 pending 仍为 pending） |
+| m1 禁用队列上限 | `if false && active_pending >= MAX_ACTIVE_PENDING_APPROVALS_PER_ATTEMPT` | `approval_queue_cap_fails_closed_and_rejection_replays_idempotently`、`legacy_pending_records_count_toward_approval_queue_cap` | 两者均 FAILED（第 17 条返回 200 pending 而非 409） |
+| m2 禁用启动对账 | 以 `if false { ... }` 跳过 `reconcile_pending_approvals_on_open` 调用 | `controller_restart_reconciles_pending_approvals_expired_and_fenced`、`controller_restart_reconcile_covers_aborted_missing_non_executing_and_legacy_pending` | 两者均 FAILED（过期仍 pending；aborted 仍 pending 而非 revoked） |
+| m3 禁用过期注入校验 | `if false && body.expires_at_unix_ms <= now` | `approval_expired_request_injection_rejected_without_persistent_growth` | FAILED（第 1 条过去过期请求返回 200 pending 而非 400） |
+| m4 恢复按最后迁移判定 | 在选取 executing 迁移前，若 `task_migrations.last()` 非 Committed/Resumed/Aborted 则直接关闭 `invalid/migration_not_executing` | `controller_restart_preserves_pending_during_reverse_preparing_window` | FAILED（reverse Preparing 时 forward pending 被误关为 invalid） |
+| m5 禁用作答状态门 | `if false && state 非 pending/legacy` | `answer_rejects_reconciled_invalid_state_without_mutating_record` | FAILED（注入 invalid 记录被作答成功并签发租约，返回 200） |
 
-### 3.5 全量测试
+- 首轮实现（`efc0f52`）的历史变异（m1 禁上限、m2 禁对账调用、m3 禁对账过期分支、m4 禁 stale epoch 分支）见提交 `64781d6` 记录；以上 m1–m5 为 r1 修复后针对当前代码复跑。
 
-- 基线：`cargo test --workspace --no-fail-fast` = 164 passed / 0 failed / 1 ignored（本轮开工实测）。
-- 本轮后：`cargo test --workspace --no-fail-fast` = **167 passed / 0 failed / 1 ignored**（e2_controller 35 → 38，净增 3；见 §3.6 记录）。
-- 边界遵守：未触碰 `handback.rs` / `reverse.rs` / `production.rs` / `handback_coordinator.rs`；未改 `evoremote-protocol` wire schema；未改 E2/E3/E6-min 语义；未改 EvoBuddy 仓。
+### 3.6 全量测试
 
-### 3.6 提交与最终核对
+- `origin/main` `8f11584` 基线：`cargo test --workspace --no-fail-fast` = 164 passed / 0 failed / 1 ignored（首轮开工实测）。
+- r1 复审前 `64781d6`：167 passed / 0 failed / 1 ignored（e2 35 → 38）。
+- r1 修复后 `5c0a269`：`cargo test --workspace --no-fail-fast` = **173 passed / 0 failed / 1 ignored**（e2 38 → 44，新增 6 个测试：`controller_restart_preserves_pending_during_reverse_preparing_window`、`controller_restart_preserves_pending_through_reverse_ready_and_source_released_then_fences_on_commit`、`controller_restart_reconcile_covers_aborted_missing_non_executing_and_legacy_pending`、`approval_expired_request_injection_rejected_without_persistent_growth`、`legacy_pending_records_count_toward_approval_queue_cap`、`answer_rejects_reconciled_invalid_state_without_mutating_record`；并强化既有 `approval_queue_cap_fails_closed_and_rejection_replays_idempotently`）。
+- 边界遵守：未触碰 `handback.rs` / `reverse.rs` / `production.rs` / `handback_coordinator.rs`；未改 `evoremote-protocol` wire schema；未改 E2/E3/E6-min 语义；未改 Runner/EvoBuddy 仓。
+
+### 3.7 提交与最终核对
+
+本地提交序列（实际 hash，中性记录；不声明远端状态）：
 
 - `61130a2` docs(21): M2 unattended hardening gap audit
 - `efc0f52` feat(m2): bound approval queue, reconcile pending approvals on restart, and cover persist failure
-- `docs(21): record M2 hardening implementation and mutations`（本记录提交，不 push）
-- 最终 `git status` 干净（本地 commit，未 push）。
+- `64781d6` docs(21): record M2 hardening implementation and mutations
+- `5c0a269` fix(m2): r1 review fixes for reconcile fencing, queue bounds, and answer gate
+- 本记录修订提交：紧接 `5c0a269` 的 docs(21) 提交（记录 r1 复审全部修复与证据）
+
+提交后核对 `git status` 干净，工作树仅包含上述已提交变更。
 
 ## 4. 未验证项与遗留
 
 - 上述 M2 前 gate 四项均未闭合（§1.4）。
 - 上级策略 ceiling 交集（A2）、pending 队列查询/批量作答路由、Runner toolhost 审批/租约接线、Runner 重启审批恢复、G3 屏障重启恢复直接回归、磁盘 ENOSPC/告警队列、持久化失败独立审计通道，均保留为后续项。
-- B-1 仅限制同 attempt 未过期 pending 数量；`issue_lease` 仍只拒绝 `Active` 租约（`Issued` 并存为既有测试语义，未改）；A2 上级策略模型未实现；本任务未修改 Runner。
+- 队列上限仅约束同 attempt 未关闭 pending 记录数（含过期未关闭与 legacy `state=None`，上限 16，超限 409 `approval_queue_full`）；未实现 docs/17 §6 单活跃 ApprovalRecord，`issue_lease` 仍只拒绝 `Active` 租约（`Issued` 并存为既有测试语义，未改）。`approval.rs:1051-1057` 的 `ApprovalDomain::cleanup_idempotency` 30 天清理仍未在 `execution.rs` 接线。
 - 本任务不宣称 Runner 端到端 TOCTOU 闭合或真实夜间实跑 C 条件达成。
