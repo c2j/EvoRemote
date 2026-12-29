@@ -28,6 +28,7 @@ pub const REVERSE_BUNDLE_SCHEMA_VERSION: u32 = 1;
 pub const LOCAL_BASELINE_SCHEMA_VERSION: u32 = 2;
 pub const LOCAL_BASELINE_DIR: &str = "reverse-handback";
 pub const LOCAL_BASELINE_FILE: &str = "local-baseline.json";
+pub const LOCAL_BASELINE_TASKS_DIR: &str = "baselines";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReverseError {
@@ -361,9 +362,34 @@ impl LocalBaseline {
         state_dir.join(LOCAL_BASELINE_DIR).join(LOCAL_BASELINE_FILE)
     }
 
+    /// Per-task baseline store used by multi-task E7-hardening handbacks so
+    /// concurrent tasks on one state directory never clobber each other.
+    pub fn baseline_path_for_task(
+        state_dir: &Path,
+        task_id: &str,
+    ) -> Result<std::path::PathBuf, ReverseError> {
+        if task_id.is_empty() || task_id.len() > 256 {
+            return Err(ReverseError::new(
+                "baseline_invalid",
+                "baseline store task id is empty or above 256 bytes",
+            ));
+        }
+        Ok(state_dir
+            .join(LOCAL_BASELINE_DIR)
+            .join(LOCAL_BASELINE_TASKS_DIR)
+            .join(format!("task-{}.json", sha256_hex(task_id.as_bytes()))))
+    }
+
     pub fn load(state_dir: &Path) -> Result<Option<Self>, ReverseError> {
-        let path = Self::baseline_path(state_dir);
-        let bytes = match std::fs::read(&path) {
+        Self::load_from_path(&Self::baseline_path(state_dir))
+    }
+
+    pub fn load_for_task(state_dir: &Path, task_id: &str) -> Result<Option<Self>, ReverseError> {
+        Self::load_from_path(&Self::baseline_path_for_task(state_dir, task_id)?)
+    }
+
+    fn load_from_path(path: &Path) -> Result<Option<Self>, ReverseError> {
+        let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
@@ -387,6 +413,11 @@ impl LocalBaseline {
         self.save_with(state_dir, || Ok(()), sync_directory)
     }
 
+    pub fn save_for_task(&self, state_dir: &Path, task_id: &str) -> Result<(), ReverseError> {
+        let target = Self::baseline_path_for_task(state_dir, task_id)?;
+        self.save_to_with(&target, || Ok(()), sync_directory)
+    }
+
     fn save_with<B, S>(
         &self,
         state_dir: &Path,
@@ -397,16 +428,35 @@ impl LocalBaseline {
         B: FnOnce() -> Result<(), ReverseError>,
         S: FnOnce(&Path) -> Result<(), ReverseError>,
     {
+        self.save_to_with(&Self::baseline_path(state_dir), before_rename, sync_dir)
+    }
+
+    fn save_to_with<B, S>(
+        &self,
+        target: &Path,
+        before_rename: B,
+        sync_dir: S,
+    ) -> Result<(), ReverseError>
+    where
+        B: FnOnce() -> Result<(), ReverseError>,
+        S: FnOnce(&Path) -> Result<(), ReverseError>,
+    {
         self.validate()?;
-        let dir = state_dir.join(LOCAL_BASELINE_DIR);
-        crate::create_private_dir(&dir).map_err(|error| {
+        let dir = target.parent().filter(|path| !path.as_os_str().is_empty()).ok_or_else(|| {
+            ReverseError::new("io", format!("baseline target {} has no parent directory", target.display()))
+        })?;
+        crate::create_private_dir(dir).map_err(|error| {
             ReverseError::new("io", format!("create {}: {error}", dir.display()))
         })?;
         let bytes = serde_json::to_vec_pretty(self).map_err(|error| {
             ReverseError::new("baseline_invalid", format!("encode baseline: {error}"))
         })?;
+        let file_name = target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| LOCAL_BASELINE_FILE.to_owned());
         let tmp = dir.join(format!(
-            ".{LOCAL_BASELINE_FILE}.{}.tmp",
+            ".{file_name}.{}.tmp",
             crate::random_token("baseline")
         ));
         let result = (|| {
@@ -427,9 +477,9 @@ impl LocalBaseline {
             file.sync_all()
                 .map_err(|error| ReverseError::new("io", format!("sync baseline: {error}")))?;
             before_rename()?;
-            std::fs::rename(&tmp, Self::baseline_path(state_dir))
+            std::fs::rename(&tmp, target)
                 .map_err(|error| ReverseError::new("io", format!("rename baseline: {error}")))?;
-            sync_dir(&dir)?;
+            sync_dir(dir)?;
             Ok(())
         })();
         if result.is_err() {
@@ -643,6 +693,18 @@ pub fn restore_reverse_bundle(
     policy: &PackagePolicy,
 ) -> Result<ReverseRestoreOutcome, ReverseError> {
     let bundle = ReverseBundle::parse(bundle_bytes, policy)?;
+    restore_verified_bundle(bundle, workspace, baseline)
+}
+
+/// Applies an already verified bundle (parsed by `ReverseBundle::parse`) to a
+/// workspace under the same three-way conflict rules as
+/// `restore_reverse_bundle`. Used by the multi-task coordinator so bundle
+/// verification can gate scheduling before any local write.
+pub fn restore_verified_bundle(
+    bundle: ReverseBundle,
+    workspace: &Path,
+    baseline: &LocalBaseline,
+) -> Result<ReverseRestoreOutcome, ReverseError> {
     baseline.validate_files()?;
 
     match std::fs::symlink_metadata(workspace) {
@@ -1481,4 +1543,87 @@ mod tests {
         let error = LocalBaseline::load(&unscoped_dir).unwrap_err();
         assert_eq!(error.code(), "baseline_scope_missing");
     }
+    #[test]
+    fn local_baseline_per_task_store_isolates_tasks_and_preserves_previous_on_failure() {
+        let tmp = TempDir::new("baseline-task-store");
+        let workspace_a = tmp.path().join("workspace-a");
+        let workspace_b = tmp.path().join("workspace-b");
+        std::fs::create_dir_all(&workspace_a).unwrap();
+        std::fs::create_dir_all(&workspace_b).unwrap();
+        let state_dir = tmp.path().join("state");
+
+        let mut baseline_a = LocalBaseline::with_scope(test_scope(&workspace_a));
+        baseline_a
+            .files
+            .insert("a.txt".into(), prefixed_sha256(b"remote-a\n"));
+        let mut baseline_b = LocalBaseline::with_scope(test_scope(&workspace_b));
+        baseline_b
+            .files
+            .insert("b.txt".into(), prefixed_sha256(b"remote-b\n"));
+
+        let path_a = LocalBaseline::baseline_path_for_task(&state_dir, "task-a").unwrap();
+        let path_b = LocalBaseline::baseline_path_for_task(&state_dir, "task-b").unwrap();
+        assert_ne!(path_a, path_b);
+        assert!(path_a.starts_with(state_dir.join(LOCAL_BASELINE_DIR).join(LOCAL_BASELINE_TASKS_DIR)));
+        assert!(LocalBaseline::load_for_task(&state_dir, "task-a").unwrap().is_none());
+        assert!(LocalBaseline::load(&state_dir).unwrap().is_none());
+
+        baseline_a.save_for_task(&state_dir, "task-a").unwrap();
+        baseline_b.save_for_task(&state_dir, "task-b").unwrap();
+        assert_eq!(
+            LocalBaseline::load_for_task(&state_dir, "task-a")
+                .unwrap()
+                .unwrap(),
+            baseline_a
+        );
+        assert_eq!(
+            LocalBaseline::load_for_task(&state_dir, "task-b")
+                .unwrap()
+                .unwrap(),
+            baseline_b
+        );
+        assert!(LocalBaseline::load(&state_dir).unwrap().is_none());
+
+        let mut candidate = baseline_a.clone();
+        candidate
+            .files
+            .insert("a.txt".into(), prefixed_sha256(b"partial-candidate\n"));
+        let error = candidate
+            .save_to_with(
+                &path_a,
+                || Err(ReverseError::new("io", "injected per-task pre-rename failure")),
+                |_| Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), "io");
+        assert!(error.message.contains("injected per-task pre-rename failure"));
+        assert_eq!(
+            LocalBaseline::load_for_task(&state_dir, "task-a")
+                .unwrap()
+                .unwrap(),
+            baseline_a
+        );
+        assert_eq!(
+            LocalBaseline::load_for_task(&state_dir, "task-b")
+                .unwrap()
+                .unwrap(),
+            baseline_b
+        );
+        let dir = state_dir.join(LOCAL_BASELINE_DIR).join(LOCAL_BASELINE_TASKS_DIR);
+        let entries = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|name| name.ends_with(".json")));
+        assert!(entries.iter().all(|name| !name.ends_with(".tmp")));
+
+        let empty_error = LocalBaseline::baseline_path_for_task(&state_dir, "").unwrap_err();
+        assert_eq!(empty_error.code(), "baseline_invalid");
+        let long_task = "t".repeat(257);
+        let long_error =
+            LocalBaseline::baseline_path_for_task(&state_dir, &long_task).unwrap_err();
+        assert_eq!(long_error.code(), "baseline_invalid");
+    }
+
 }

@@ -12,14 +12,19 @@ use evoremote_controller::daemon::{
     INTERNAL_RUNNER_ROUTES,
 };
 use evoremote_controller::execution::Authority;
+use evoremote_controller::handback::LocalOwnership;
+use evoremote_controller::handback_coordinator::{
+    execute_handback_batch, HandbackBatchReport, HandbackBudget, HandbackJob, HandbackJobResult,
+};
 use evoremote_controller::package::{
     validate_package_bytes, RejectionKind, REJECTED_CATEGORIES,
 };
-use evoremote_controller::session_portability::sha256_hex;
+use evoremote_controller::reverse::{canonical_artifacts_digest, LocalBaseline, RestoreStatus};
+use evoremote_controller::session_portability::{sha256_hex, PackagePolicy};
 use evoremote_protocol::e2::*;
 use evoremote_protocol::{TenantId, WireError};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -8014,4 +8019,2053 @@ fn lease_begin_and_settle_rejections_replay_original_errors_across_restart() {
     assert_eq!(get_audit(addr, &env.token).len(), audit_before);
     assert_eq!(task_events(addr, &env.token, &flow.task_id).len(), events_before);
     assert_eq!(lease_state(&env, &lease_id).unwrap()["state"], "active");
+}
+
+// ---------------------------------------------------------------------------
+// E7-hardening: fault combinations, stress and multi-task scale
+// ---------------------------------------------------------------------------
+
+fn e7_evidence(name: &str, lines: &[String]) {
+    if let Ok(dir) = std::env::var("E7_EVIDENCE_DIR") {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create E7 evidence dir");
+        let mut body = lines.join("\n");
+        body.push('\n');
+        std::fs::write(dir.join(format!("{name}.txt")), body).expect("write E7 evidence");
+    }
+}
+
+fn e7_files(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(path, content)| ((*path).to_owned(), (*content).to_owned()))
+        .collect()
+}
+
+fn e7_reverse_bundle_bytes(
+    attempt_id: &str,
+    source_migration_id: &str,
+    remote_workspace: &str,
+    files: &[(String, String)],
+) -> Vec<u8> {
+    let mut artifacts = BTreeMap::new();
+    let mut file_map = serde_json::Map::new();
+    for (path, content) in files {
+        artifacts.insert(
+            path.clone(),
+            format!("sha256:{}", sha256_hex(content.as_bytes())),
+        );
+        file_map.insert(path.clone(), Value::String(content.clone()));
+    }
+    let bundle = json!({
+        "schema_version": 1,
+        "attempt_id": attempt_id,
+        "migration_id": source_migration_id,
+        "execution_epoch": 2,
+        "session_id": "ses-e7",
+        "session_package_path": "/remote/session/e7.json",
+        "workspace": remote_workspace,
+        "workspace_digest": canonical_artifacts_digest(&artifacts),
+        "artifacts": artifacts,
+        "files": Value::Object(file_map),
+        "quiescent": true,
+        "zero_increment_claim": false
+    });
+    serde_json::to_vec(&bundle).expect("encode e7 reverse bundle")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn e7_job_from_views(
+    job_id: &str,
+    task_id: &str,
+    reverse_migration_id: &str,
+    priority: i64,
+    workspace: PathBuf,
+    attempt_id: &str,
+    source_migration_id: &str,
+    files: &[(String, String)],
+    migration_view: &Value,
+    task_view: &Value,
+) -> HandbackJob {
+    let remote_workspace = format!("/remote/workspace/{task_id}");
+    HandbackJob {
+        job_id: job_id.to_owned(),
+        task_id: task_id.to_owned(),
+        migration_id: reverse_migration_id.to_owned(),
+        priority,
+        workspace,
+        bundle_bytes: e7_reverse_bundle_bytes(
+            attempt_id,
+            source_migration_id,
+            &remote_workspace,
+            files,
+        ),
+        migration_response: migration_view.clone(),
+        task_response: task_view.clone(),
+        on_dispatched: None,
+    }
+}
+
+struct E7ReverseFlow {
+    forward: ReadyFlow,
+    reverse: ReadyFlow,
+    migration_view: Value,
+    task_view: Value,
+}
+
+fn e7_forward_resumed(
+    addr: SocketAddr,
+    token: &str,
+    pairing_token: &str,
+    prefix: &str,
+) -> ReadyFlow {
+    let forward = default_ready_flow(addr, token, pairing_token, prefix);
+    commit_released_flow(addr, token, &forward);
+    activate_target(addr, &forward);
+    forward
+}
+
+fn e7_complete_reverse_flow(
+    addr: SocketAddr,
+    token: &str,
+    pairing_token: &str,
+    prefix: &str,
+) -> E7ReverseFlow {
+    let forward = e7_forward_resumed(addr, token, pairing_token, prefix);
+    let reverse_prefix = format!("{prefix}-rv");
+    let reverse = prepare_reverse_flow(addr, token, pairing_token, &forward, &reverse_prefix);
+    let release = source_release_custom(
+        addr,
+        token,
+        &reverse.migration_id,
+        &reverse.source_runner_id,
+        2,
+        &reverse.manifest_digest,
+        &proof(&format!("{prefix}-rv-stop")),
+        &format!("release-{prefix}-rv"),
+    );
+    release.assert_ok();
+    assert_eq!(release.json["migration"]["phase"], "source_released");
+    let commit = commit_req(
+        addr,
+        token,
+        &reverse,
+        &reverse.ready_credential,
+        &format!("commit-{prefix}-rv"),
+        None,
+    );
+    commit.assert_ok();
+    assert_eq!(commit.json["migration"]["owner_epoch"], 3);
+    let migration_view = get_migration(addr, token, &reverse.migration_id).json;
+    let task_view = get_task(addr, token, &forward.task_id).json;
+    E7ReverseFlow {
+        forward,
+        reverse,
+        migration_view,
+        task_view,
+    }
+}
+
+fn e7_job(
+    job_id: &str,
+    fixture: &E7ReverseFlow,
+    priority: i64,
+    workspace: PathBuf,
+    files: &[(String, String)],
+) -> HandbackJob {
+    e7_job_from_views(
+        job_id,
+        fixture.forward.task_id.as_str(),
+        fixture.reverse.migration_id.as_str(),
+        priority,
+        workspace,
+        fixture.reverse.source_attempt_id.as_str(),
+        fixture.forward.migration_id.as_str(),
+        files,
+        &fixture.migration_view,
+        &fixture.task_view,
+    )
+}
+
+fn e7_generous_budget() -> HandbackBudget {
+    HandbackBudget::new(4, 64 * 1024 * 1024, 4096)
+}
+
+fn e7_report_summary(report: &HandbackBatchReport) -> String {
+    let outcomes: Vec<String> = report
+        .results
+        .iter()
+        .map(|result| match result {
+            HandbackJobResult::Succeeded(success) => format!(
+                "{}:ok(dispatch={},finish={},verified={},status={:?})",
+                success.job_id,
+                success.dispatch_index,
+                success.finish_index,
+                success.restore.verified_files,
+                success.restore.status
+            ),
+            HandbackJobResult::Failed(failure) => format!(
+                "{}:failed({}:dispatch={:?}:finish={:?})",
+                failure.job_id, failure.code, failure.dispatch_index, failure.finish_index
+            ),
+        })
+        .collect();
+    format!(
+        "outcomes=[{}] dispatch_order={:?} completion_order={:?} peak_concurrent={} peak_inflight_bytes={} peak_inflight_entries={} peak_queued={} contention_waits={} over_budget_rejections={}",
+        outcomes.join(","),
+        report.dispatch_order,
+        report.completion_order,
+        report.peak_concurrent,
+        report.peak_inflight_bytes,
+        report.peak_inflight_entries,
+        report.peak_queued,
+        report.contention_waits,
+        report.over_budget_rejections
+    )
+}
+
+fn e7_assert_local_owner(
+    ownership: &LocalOwnership,
+    task_id: &str,
+    runner_id: &str,
+    attempt_id: &str,
+) {
+    assert_eq!(ownership.task_id, task_id);
+    assert_eq!(ownership.owner_kind, "local_runner");
+    assert_eq!(ownership.owner_epoch, 3);
+    assert_eq!(ownership.previous_remote_epoch, 2);
+    assert_eq!(ownership.active_fenced_epochs, vec![1, 2]);
+    assert_eq!(ownership.runner_id, runner_id);
+    assert_eq!(ownership.attempt_id, attempt_id);
+    ownership
+        .admit_local_write(runner_id, attempt_id, 3)
+        .expect("local owner write at epoch 3 must be admitted");
+    assert_eq!(
+        ownership
+            .admit_local_write("other-runner", "other-attempt", 3)
+            .unwrap_err()
+            .code(),
+        "attempt_mismatch"
+    );
+    assert_eq!(
+        ownership
+            .admit_local_write(runner_id, attempt_id, 2)
+            .unwrap_err()
+            .code(),
+        "epoch_fenced"
+    );
+    assert_eq!(
+        ownership
+            .admit_remote_write(&ownership.previous_remote_runner_id, &ownership.previous_remote_attempt_id, 2)
+            .unwrap_err()
+            .code(),
+        "epoch_fenced"
+    );
+    assert_eq!(
+        ownership
+            .admit_remote_write("late-runner", "late-attempt", 3)
+            .unwrap_err()
+            .code(),
+        "remote_write_denied"
+    );
+}
+
+fn e7_assert_no_tmp(dir: &PathBuf) {
+    if !dir.exists() {
+        return;
+    }
+    let entries: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        entries.iter().all(|name| !name.ends_with(".tmp")),
+        "unexpected tmp entries in {}: {entries:?}",
+        dir.display()
+    );
+}
+
+fn e7_audit_for_migration(
+    addr: SocketAddr,
+    token: &str,
+    migration_id: &str,
+    operation: &str,
+    outcome: &str,
+) -> bool {
+    get_audit(addr, token).iter().any(|record| {
+        record["operation"] == operation
+            && record["outcome"] == outcome
+            && record["migration_id"] == migration_id
+    })
+}
+
+#[test]
+fn e7_fault_commit_abort_race_x_handback() {
+    let env = TestEnv::new("e7-race-handback");
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let policy = PackagePolicy::default();
+    let mut evidence = Vec::new();
+    evidence.push("scenario=commit/abort race x reverse handback".to_owned());
+
+    // Matrix row A: commit/abort race before reverse source-release. Commit
+    // cannot win without SourceReleased; abort applies; handback fails closed.
+    for round in 0..4 {
+        let prefix = format!("e7pr{round}");
+        let forward = e7_forward_resumed(addr, &env.token, &env.pairing_token, &prefix);
+        let reverse = prepare_reverse_flow(
+            addr,
+            &env.token,
+            &env.pairing_token,
+            &forward,
+            &format!("{prefix}-rv"),
+        );
+        let barrier = Arc::new(Barrier::new(2));
+        let commit_flow = reverse.clone_for_thread();
+        let commit_barrier = barrier.clone();
+        let commit_token = env.token.clone();
+        let commit = thread::spawn(move || {
+            commit_barrier.wait();
+            commit_req(
+                addr,
+                &commit_token,
+                &commit_flow,
+                &commit_flow.ready_credential,
+                &format!("race-pre-commit-{round}"),
+                None,
+            )
+        });
+        let abort_barrier = barrier.clone();
+        let abort_token = env.token.clone();
+        let abort_migration = reverse.migration_id.clone();
+        let abort = thread::spawn(move || {
+            abort_barrier.wait();
+            post_control(
+                addr,
+                &abort_token,
+                &format!("/v1/migrations/{abort_migration}/abort"),
+                control(json!({}), Some(&format!("race-pre-abort-{round}"))),
+            )
+        });
+        let commit_response = commit.join().unwrap();
+        let abort_response = abort.join().unwrap();
+        commit_response.assert_error(409, "not_committable");
+        abort_response.assert_ok();
+        assert_eq!(abort_response.json["migration"]["phase"], "aborted");
+        let migration = get_migration(addr, &env.token, &reverse.migration_id);
+        migration.assert_ok();
+        assert_eq!(migration.json["migration"]["phase"], "aborted");
+        assert!(e7_audit_for_migration(
+            addr,
+            &env.token,
+            &reverse.migration_id,
+            "abort",
+            "applied"
+        ));
+        let task = get_task(addr, &env.token, &forward.task_id);
+        task.assert_ok();
+
+        let workspace = env.dir.join("e7-workspaces").join(format!("pre-{round}"));
+        let job = e7_job_from_views(
+            &format!("pre-handback-{round}"),
+            &forward.task_id,
+            &reverse.migration_id,
+            1,
+            workspace.clone(),
+            &reverse.source_attempt_id,
+            &forward.migration_id,
+            &e7_files(&[("result.txt", "should-not-restore")]),
+            &migration.json,
+            &task.json,
+        );
+        let report =
+            execute_handback_batch(&env.dir.join("local"), vec![job], e7_generous_budget(), &policy)
+                .unwrap();
+        let failure = report.failure(&format!("pre-handback-{round}")).unwrap();
+        assert_eq!(failure.code, "handback_not_committed");
+        assert!(!workspace.exists());
+        assert!(report.dispatch_order.is_empty());
+        assert!(LocalOwnership::load_for_task(&env.dir.join("local"), &forward.task_id)
+            .unwrap()
+            .is_none());
+        evidence.push(format!(
+            "pre_release_round={round} commit=409:not_committable abort=200:aborted handback=handback_not_committed workspace_created=false"
+        ));
+    }
+
+    // Matrix row B: commit/abort race after reverse source-release. Commit is
+    // the single winner, abort is rejected through the transition table and
+    // audited, and the committed reverse views drive a clean local handback
+    // while old epoch 2 writes stay fenced.
+    for round in 0..4 {
+        let prefix = format!("e7po{round}");
+        let forward = e7_forward_resumed(addr, &env.token, &env.pairing_token, &prefix);
+        let reverse = prepare_reverse_flow(
+            addr,
+            &env.token,
+            &env.pairing_token,
+            &forward,
+            &format!("{prefix}-rv"),
+        );
+        let release = source_release_custom(
+            addr,
+            &env.token,
+            &reverse.migration_id,
+            &reverse.source_runner_id,
+            2,
+            &reverse.manifest_digest,
+            &proof(&format!("{prefix}-rv-stop")),
+            &format!("release-{prefix}-rv"),
+        );
+        release.assert_ok();
+        let barrier = Arc::new(Barrier::new(2));
+        let commit_flow = reverse.clone_for_thread();
+        let commit_barrier = barrier.clone();
+        let commit_token = env.token.clone();
+        let commit = thread::spawn(move || {
+            commit_barrier.wait();
+            commit_req(
+                addr,
+                &commit_token,
+                &commit_flow,
+                &commit_flow.ready_credential,
+                &format!("race-post-commit-{round}"),
+                None,
+            )
+        });
+        let abort_barrier = barrier.clone();
+        let abort_token = env.token.clone();
+        let abort_migration = reverse.migration_id.clone();
+        let abort = thread::spawn(move || {
+            abort_barrier.wait();
+            post_control(
+                addr,
+                &abort_token,
+                &format!("/v1/migrations/{abort_migration}/abort"),
+                control(json!({}), Some(&format!("race-post-abort-{round}"))),
+            )
+        });
+        let commit_response = commit.join().unwrap();
+        let abort_response = abort.join().unwrap();
+        commit_response.assert_ok();
+        assert_eq!(commit_response.json["migration"]["phase"], "committed");
+        assert_eq!(
+            commit_response.json["migration"]["owner"]["kind"],
+            "local_runner"
+        );
+        assert_eq!(commit_response.json["migration"]["owner_epoch"], 3);
+        abort_response.assert_error(409, "not_abortable");
+        assert!(e7_audit_for_migration(
+            addr,
+            &env.token,
+            &reverse.migration_id,
+            "abort",
+            "rejected:not_abortable"
+        ));
+
+        let migration = get_migration(addr, &env.token, &reverse.migration_id);
+        migration.assert_ok();
+        let task = get_task(addr, &env.token, &forward.task_id);
+        task.assert_ok();
+        assert_eq!(migration.json["migration"]["phase"], "committed");
+        assert_eq!(task.json["task"]["execution_epoch"], 3);
+        assert_eq!(
+            task.json["task"]["active_fenced_epochs"],
+            json!([1, 2])
+        );
+        assert_eq!(task.json["task"]["owner"]["kind"], "local_runner");
+
+        let workspace = env.dir.join("e7-workspaces").join(format!("post-{round}"));
+        let local_state = env.dir.join("local");
+        let content = format!("reverse-round-{round}");
+        let job = e7_job_from_views(
+            &format!("post-handback-{round}"),
+            &forward.task_id,
+            &reverse.migration_id,
+            5,
+            workspace.clone(),
+            &reverse.source_attempt_id,
+            &forward.migration_id,
+            &e7_files(&[("result.txt", content.as_str())]),
+            &migration.json,
+            &task.json,
+        );
+        let report = execute_handback_batch(
+            &local_state,
+            vec![job],
+            e7_generous_budget(),
+            &policy,
+        )
+        .unwrap();
+        let success = report.success(&format!("post-handback-{round}")).unwrap();
+        assert_eq!(success.restore.status, RestoreStatus::Clean);
+        assert_eq!(success.restore.verified_files, 1);
+        e7_assert_local_owner(
+            &success.ownership,
+            &forward.task_id,
+            &reverse.target_runner_id,
+            &reverse.target_attempt_id,
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("result.txt")).unwrap(),
+            content
+        );
+        let loaded = LocalOwnership::load_for_task(&local_state, &forward.task_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded, success.ownership);
+        assert_eq!(
+            loaded
+                .admit_remote_write(
+                    &reverse.source_runner_id,
+                    &reverse.source_attempt_id,
+                    2
+                )
+                .unwrap_err()
+                .code(),
+            "epoch_fenced"
+        );
+        let old_dispatch = dispatch_req(
+            addr,
+            &forward.target_token,
+            &forward.target_runner_id,
+            &forward.task_id,
+            &forward.target_attempt_id,
+            &forward.platform_instance_id,
+            2,
+            &format!("old-epoch-dispatch-{round}"),
+            "terminal_command",
+        );
+        old_dispatch.assert_error(409, "epoch_fenced");
+        let old_event = report_event_req(
+            addr,
+            &forward.target_token,
+            &forward.target_runner_id,
+            &forward.task_id,
+            &forward.execution_id,
+            &forward.target_attempt_id,
+            2,
+            "old_epoch_event",
+            json!({"round": round}),
+        );
+        old_event.assert_error(409, "epoch_fenced");
+        assert!(audit_has(addr, &env.token, "dispatch", "rejected:epoch_fenced"));
+        evidence.push(format!(
+            "post_release_round={round} commit=200:committed_epoch3 abort=409:not_abortable handback=ok verified=1 fences=[1,2] old_epoch_dispatch=409:epoch_fenced old_epoch_event=409:epoch_fenced"
+        ));
+    }
+    e7_evidence("fault-commit-abort-race-x-handback", &evidence);
+}
+
+#[test]
+fn e7_fault_node_loss_x_handback() {
+    let env = TestEnv::new("e7-node-loss");
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let policy = PackagePolicy::default();
+    let mut evidence = Vec::new();
+    evidence.push("scenario=node loss (lease expiry) x reverse handback".to_owned());
+
+    let prefix = "nl";
+    let forward = e7_forward_resumed(addr, &env.token, &env.pairing_token, prefix);
+    let beat = runner_heartbeat(addr, &forward.target_token, &forward.target_runner_id);
+    beat.assert_ok();
+    assert_eq!(beat.json["frozen"], false);
+    let heartbeat_at = env.now();
+
+    // Lease expiry simulates the remote node going silent.
+    env.advance(FREEZE_LEASE_MS + 1);
+    let lost_dispatch = dispatch_req(
+        addr,
+        &forward.target_token,
+        &forward.target_runner_id,
+        &forward.task_id,
+        &forward.target_attempt_id,
+        &forward.platform_instance_id,
+        2,
+        "lost-node-dispatch",
+        "terminal_command",
+    );
+    lost_dispatch.assert_error(423, "runner_frozen");
+    assert_eq!(lost_dispatch.json["details"]["lease_ms"], FREEZE_LEASE_MS);
+    assert!(audit_has(
+        addr,
+        &env.token,
+        "dispatch",
+        "rejected:runner_frozen"
+    ));
+    let report = freeze_report(addr, &forward.target_token, &forward.target_runner_id);
+    assert_eq!(report["frozen"], true);
+    assert_eq!(report["requires_reconcile"], true);
+    assert_eq!(
+        report["frozen_since_unix_ms"],
+        json!(heartbeat_at + FREEZE_LEASE_MS)
+    );
+    evidence.push(format!(
+        "lost_node_detected_at={} frozen_since={} lease_ms={} dispatch=423:runner_frozen",
+        env.now(),
+        report["frozen_since_unix_ms"],
+        FREEZE_LEASE_MS
+    ));
+
+    // Prepare the reverse migration while the remote node is lost.
+    let reverse = prepare_reverse_flow(
+        addr,
+        &env.token,
+        &env.pairing_token,
+        &forward,
+        "nl-rv",
+    );
+    let ready_migration = get_migration(addr, &env.token, &reverse.migration_id);
+    ready_migration.assert_ok();
+    assert_eq!(ready_migration.json["migration"]["phase"], "ready");
+    let ready_task = get_task(addr, &env.token, &forward.task_id);
+    ready_task.assert_ok();
+    let ready_workspace = env.dir.join("e7-workspaces").join("nl-ready");
+    let ready_job = e7_job_from_views(
+        "nl-handback-before-release",
+        &forward.task_id,
+        &reverse.migration_id,
+        1,
+        ready_workspace.clone(),
+        &reverse.source_attempt_id,
+        &forward.migration_id,
+        &e7_files(&[("result.txt", "must-not-write")]),
+        &ready_migration.json,
+        &ready_task.json,
+    );
+    let local_state = env.dir.join("local");
+    let ready_report = execute_handback_batch(
+        &local_state,
+        vec![ready_job],
+        e7_generous_budget(),
+        &policy,
+    )
+    .unwrap();
+    assert_eq!(
+        ready_report
+            .failure("nl-handback-before-release")
+            .unwrap()
+            .code,
+        "handback_not_committed"
+    );
+    assert!(!ready_workspace.exists());
+    assert!(LocalOwnership::load_for_task(&local_state, &forward.task_id)
+        .unwrap()
+        .is_none());
+    evidence.push(
+        "handback_before_source_release=handback_not_committed workspace_created=false ownership_persisted=false"
+            .to_owned(),
+    );
+
+    // Source-release while the node is silent, then handback still fails
+    // closed before the reverse commit persists.
+    let release = source_release_custom(
+        addr,
+        &env.token,
+        &reverse.migration_id,
+        &reverse.source_runner_id,
+        2,
+        &reverse.manifest_digest,
+        &proof("nl-rv-stop"),
+        "release-nl-rv",
+    );
+    release.assert_ok();
+    assert_eq!(release.json["migration"]["phase"], "source_released");
+    let released_migration = get_migration(addr, &env.token, &reverse.migration_id);
+    released_migration.assert_ok();
+    assert_eq!(
+        released_migration.json["migration"]["phase"],
+        "source_released"
+    );
+    let released_task = get_task(addr, &env.token, &forward.task_id);
+    released_task.assert_ok();
+    let released_workspace = env.dir.join("e7-workspaces").join("nl-released");
+    let released_job = e7_job_from_views(
+        "nl-handback-before-commit",
+        &forward.task_id,
+        &reverse.migration_id,
+        1,
+        released_workspace.clone(),
+        &reverse.source_attempt_id,
+        &forward.migration_id,
+        &e7_files(&[("result.txt", "must-not-write")]),
+        &released_migration.json,
+        &released_task.json,
+    );
+    let released_report = execute_handback_batch(
+        &local_state,
+        vec![released_job],
+        e7_generous_budget(),
+        &policy,
+    )
+    .unwrap();
+    assert_eq!(
+        released_report
+            .failure("nl-handback-before-commit")
+            .unwrap()
+            .code,
+        "handback_not_committed"
+    );
+    assert!(!released_workspace.exists());
+    evidence.push(
+        "handback_after_source_release_before_commit=handback_not_committed ownership_persisted=false"
+            .to_owned(),
+    );
+
+    // Reverse commit succeeds even though the old node is frozen/lost; the
+    // handback then restores local ownership and permanently fences epoch 2.
+    let commit = commit_req(
+        addr,
+        &env.token,
+        &reverse,
+        &reverse.ready_credential,
+        "commit-nl-rv",
+        None,
+    );
+    commit.assert_ok();
+    assert_eq!(commit.json["migration"]["phase"], "committed");
+    assert_eq!(commit.json["migration"]["owner"]["kind"], "local_runner");
+    assert_eq!(commit.json["migration"]["owner_epoch"], 3);
+    let migration_view = get_migration(addr, &env.token, &reverse.migration_id);
+    migration_view.assert_ok();
+    let task_view = get_task(addr, &env.token, &forward.task_id);
+    task_view.assert_ok();
+    assert_eq!(task_view.json["task"]["execution_epoch"], 3);
+    assert_eq!(
+        task_view.json["task"]["active_fenced_epochs"],
+        json!([1, 2])
+    );
+
+    let workspace = env.dir.join("e7-workspaces").join("nl-recovered");
+    let job = e7_job_from_views(
+        "nl-handback-committed",
+        &forward.task_id,
+        &reverse.migration_id,
+        5,
+        workspace.clone(),
+        &reverse.source_attempt_id,
+        &forward.migration_id,
+        &e7_files(&[("result.txt", "recovered-after-node-loss")]),
+        &migration_view.json,
+        &task_view.json,
+    );
+    let report =
+        execute_handback_batch(&local_state, vec![job], e7_generous_budget(), &policy).unwrap();
+    let success = report.success("nl-handback-committed").unwrap();
+    e7_assert_local_owner(
+            &success.ownership,
+            &forward.task_id,
+            &reverse.target_runner_id,
+            &reverse.target_attempt_id,
+        );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("result.txt")).unwrap(),
+        "recovered-after-node-loss"
+    );
+    let loaded = LocalOwnership::load_for_task(&local_state, &forward.task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded, success.ownership);
+    assert_eq!(
+        loaded
+            .admit_remote_write(
+                &forward.target_runner_id,
+                &forward.target_attempt_id,
+                2
+            )
+            .unwrap_err()
+            .code(),
+        "epoch_fenced"
+    );
+
+    // The lost node cannot write, reconcile or claim at its old epoch.
+    let old_dispatch = dispatch_req(
+        addr,
+        &forward.target_token,
+        &forward.target_runner_id,
+        &forward.task_id,
+        &forward.target_attempt_id,
+        &forward.platform_instance_id,
+        2,
+        "old-node-after-handback",
+        "terminal_command",
+    );
+    old_dispatch.assert_error(409, "epoch_fenced");
+    let old_reconcile = reconcile_req(
+        addr,
+        &forward.target_token,
+        &forward.target_runner_id,
+        &forward.task_id,
+        &forward.target_attempt_id,
+        &forward.platform_instance_id,
+        2,
+    );
+    old_reconcile.assert_error(409, "epoch_fenced");
+    let old_claim = claim_start_req(
+        addr,
+        &forward.target_token,
+        &forward.target_runner_id,
+        &reverse.migration_id,
+        2,
+        &reverse.target_attempt_id,
+        &reverse.platform_instance_id,
+    );
+    old_claim.assert_error(409, "epoch_fenced");
+    assert!(audit_has(addr, &env.token, "reconcile", "rejected:epoch_fenced"));
+    assert!(audit_has(addr, &env.token, "claim_start", "rejected:epoch_fenced"));
+    evidence.push(
+        "reverse_commit_while_node_lost=ok(committed epoch3) handback=ok ownership_epoch=3 prev_remote_epoch=2 fences=[1,2] local_write=admitted old_dispatch=409:epoch_fenced old_reconcile=409:epoch_fenced old_claim=409:epoch_fenced"
+            .to_owned(),
+    );
+    e7_evidence("fault-node-loss-x-handback", &evidence);
+}
+
+#[test]
+fn e7_fault_persistence_failure_x_handback() {
+    let env = TestEnv::new("e7-persist-handback");
+    let mut daemon = env.start();
+    let mut addr = daemon.addr();
+    let policy = PackagePolicy::default();
+    let mut evidence = Vec::new();
+    evidence.push("scenario=controller persistence failure x reverse handback".to_owned());
+    let local_state = env.dir.join("local");
+
+    // Matrix row A: persistence failure during reverse source-release.
+    {
+        let prefix = "psr";
+        let forward = e7_forward_resumed(addr, &env.token, &env.pairing_token, prefix);
+        let reverse = prepare_reverse_flow(
+            addr,
+            &env.token,
+            &env.pairing_token,
+            &forward,
+            &format!("{prefix}-rv"),
+        );
+        let before_migration = get_migration(addr, &env.token, &reverse.migration_id);
+        before_migration.assert_ok();
+        assert_eq!(before_migration.json["migration"]["phase"], "ready");
+        let before_version = before_migration.json["migration"]["state_version"].clone();
+        let before_task = get_task(addr, &env.token, &forward.task_id);
+        before_task.assert_ok();
+        assert_eq!(before_task.json["task"]["active_fenced_epochs"], json!([1]));
+
+        let state_path = env.data_path();
+        let original = std::fs::read(&state_path).unwrap();
+        std::fs::remove_file(&state_path).unwrap();
+        std::fs::create_dir(&state_path).unwrap();
+
+        let failed = source_release_custom(
+            addr,
+            &env.token,
+            &reverse.migration_id,
+            &reverse.source_runner_id,
+            2,
+            &reverse.manifest_digest,
+            &proof("psr-rv-stop"),
+            "release-psr-rv",
+        );
+        failed.assert_error(503, "persistence_failed");
+        assert_eq!(failed.json["authoritative_state_required"], true);
+        assert_eq!(failed.json["details"]["blocked"], true);
+        let retry = source_release_custom(
+            addr,
+            &env.token,
+            &reverse.migration_id,
+            &reverse.source_runner_id,
+            2,
+            &reverse.manifest_digest,
+            &proof("psr-rv-stop"),
+            "release-psr-rv",
+        );
+        retry.assert_error(503, "service_blocked");
+
+        let after_migration = get_migration(addr, &env.token, &reverse.migration_id);
+        after_migration.assert_ok();
+        assert_eq!(after_migration.json["migration"]["phase"], "ready");
+        assert_eq!(
+            after_migration.json["migration"]["state_version"],
+            before_version
+        );
+        assert!(after_migration.json["migration"]["source_release"].is_null());
+        let after_task = get_task(addr, &env.token, &forward.task_id);
+        after_task.assert_ok();
+        assert_eq!(after_task.json["task"]["active_fenced_epochs"], json!([1]));
+
+        let blocked_workspace = env.dir.join("e7-workspaces").join("psr-blocked");
+        let blocked_job = e7_job_from_views(
+            "psr-handback-blocked",
+            &forward.task_id,
+            &reverse.migration_id,
+            1,
+            blocked_workspace.clone(),
+            &reverse.source_attempt_id,
+            &forward.migration_id,
+            &e7_files(&[("result.txt", "must-not-write")]),
+            &after_migration.json,
+            &after_task.json,
+        );
+        let blocked_report = execute_handback_batch(
+            &local_state,
+            vec![blocked_job],
+            e7_generous_budget(),
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(
+            blocked_report
+                .failure("psr-handback-blocked")
+                .unwrap()
+                .code,
+            "handback_not_committed"
+        );
+        assert!(!blocked_workspace.exists());
+        assert!(LocalOwnership::load_for_task(&local_state, &forward.task_id)
+            .unwrap()
+            .is_none());
+
+        std::fs::remove_dir(&state_path).unwrap();
+        std::fs::write(&state_path, &original).unwrap();
+        daemon.shutdown();
+        daemon = env.start();
+        addr = daemon.addr();
+        let recovered = get_migration(addr, &env.token, &reverse.migration_id);
+        recovered.assert_ok();
+        assert_eq!(recovered.json["migration"]["phase"], "ready");
+        let release = source_release_custom(
+            addr,
+            &env.token,
+            &reverse.migration_id,
+            &reverse.source_runner_id,
+            2,
+            &reverse.manifest_digest,
+            &proof("psr-rv-stop"),
+            "release-psr-rv-after",
+        );
+        release.assert_ok();
+        assert_eq!(release.json["migration"]["phase"], "source_released");
+        let commit = commit_req(
+            addr,
+            &env.token,
+            &reverse,
+            &reverse.ready_credential,
+            "commit-psr-rv-after",
+            None,
+        );
+        commit.assert_ok();
+        let migration_view = get_migration(addr, &env.token, &reverse.migration_id);
+        migration_view.assert_ok();
+        let task_view = get_task(addr, &env.token, &forward.task_id);
+        task_view.assert_ok();
+        let workspace = env.dir.join("e7-workspaces").join("psr-recovered");
+        let job = e7_job_from_views(
+            "psr-handback-recovered",
+            &forward.task_id,
+            &reverse.migration_id,
+            5,
+            workspace.clone(),
+            &reverse.source_attempt_id,
+            &forward.migration_id,
+            &e7_files(&[("result.txt", "psr-recovered")]),
+            &migration_view.json,
+            &task_view.json,
+        );
+        let report = execute_handback_batch(
+            &local_state,
+            vec![job],
+            e7_generous_budget(),
+            &policy,
+        )
+        .unwrap();
+        let success = report.success("psr-handback-recovered").unwrap();
+        e7_assert_local_owner(
+            &success.ownership,
+            &forward.task_id,
+            &reverse.target_runner_id,
+            &reverse.target_attempt_id,
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("result.txt")).unwrap(),
+            "psr-recovered"
+        );
+        evidence.push(
+            "source_release_failure=503:persistence_failed retry=503:service_blocked memory_unchanged=ready handback_while_blocked=handback_not_committed reopen_commit=ok handback_recovered=ok"
+                .to_owned(),
+        );
+    }
+
+    // Matrix row B: persistence failure during reverse commit.
+    {
+        let prefix = "pcm";
+        let forward = e7_forward_resumed(addr, &env.token, &env.pairing_token, prefix);
+        let reverse = prepare_reverse_flow(
+            addr,
+            &env.token,
+            &env.pairing_token,
+            &forward,
+            &format!("{prefix}-rv"),
+        );
+        let release = source_release_custom(
+            addr,
+            &env.token,
+            &reverse.migration_id,
+            &reverse.source_runner_id,
+            2,
+            &reverse.manifest_digest,
+            &proof("pcm-rv-stop"),
+            "release-pcm-rv",
+        );
+        release.assert_ok();
+        let before_migration = get_migration(addr, &env.token, &reverse.migration_id);
+        before_migration.assert_ok();
+        assert_eq!(
+            before_migration.json["migration"]["phase"],
+            "source_released"
+        );
+        let before_version = before_migration.json["migration"]["state_version"].clone();
+        let before_task = get_task(addr, &env.token, &forward.task_id);
+        before_task.assert_ok();
+        assert_eq!(
+            before_task.json["task"]["active_fenced_epochs"],
+            json!([1, 2])
+        );
+
+        let state_path = env.data_path();
+        let original = std::fs::read(&state_path).unwrap();
+        std::fs::remove_file(&state_path).unwrap();
+        std::fs::create_dir(&state_path).unwrap();
+
+        let failed = commit_req(
+            addr,
+            &env.token,
+            &reverse,
+            &reverse.ready_credential,
+            "commit-pcm-rv",
+            None,
+        );
+        failed.assert_error(503, "persistence_failed");
+        assert_eq!(failed.json["authoritative_state_required"], true);
+        assert_eq!(failed.json["details"]["blocked"], true);
+        let retry = commit_req(
+            addr,
+            &env.token,
+            &reverse,
+            &reverse.ready_credential,
+            "commit-pcm-rv",
+            None,
+        );
+        retry.assert_error(503, "service_blocked");
+
+        let after_migration = get_migration(addr, &env.token, &reverse.migration_id);
+        after_migration.assert_ok();
+        assert_eq!(
+            after_migration.json["migration"]["phase"],
+            "source_released"
+        );
+        assert_eq!(
+            after_migration.json["migration"]["state_version"],
+            before_version
+        );
+        assert_eq!(
+            after_migration.json["migration"]["owner"]["kind"],
+            "remote_runner"
+        );
+        assert!(after_migration.json["migration"]["commit"].is_null());
+        let after_task = get_task(addr, &env.token, &forward.task_id);
+        after_task.assert_ok();
+        assert_eq!(after_task.json["task"]["execution_epoch"], 2);
+        assert_eq!(
+            after_task.json["task"]["active_fenced_epochs"],
+            json!([1, 2])
+        );
+
+        let blocked_workspace = env.dir.join("e7-workspaces").join("pcm-blocked");
+        let blocked_job = e7_job_from_views(
+            "pcm-handback-blocked",
+            &forward.task_id,
+            &reverse.migration_id,
+            1,
+            blocked_workspace.clone(),
+            &reverse.source_attempt_id,
+            &forward.migration_id,
+            &e7_files(&[("result.txt", "must-not-write")]),
+            &after_migration.json,
+            &after_task.json,
+        );
+        let blocked_report = execute_handback_batch(
+            &local_state,
+            vec![blocked_job],
+            e7_generous_budget(),
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(
+            blocked_report
+                .failure("pcm-handback-blocked")
+                .unwrap()
+                .code,
+            "handback_not_committed"
+        );
+        assert!(!blocked_workspace.exists());
+        assert!(LocalOwnership::load_for_task(&local_state, &forward.task_id)
+            .unwrap()
+            .is_none());
+
+        std::fs::remove_dir(&state_path).unwrap();
+        std::fs::write(&state_path, &original).unwrap();
+        daemon.shutdown();
+        daemon = env.start();
+        addr = daemon.addr();
+        let recovered = get_migration(addr, &env.token, &reverse.migration_id);
+        recovered.assert_ok();
+        assert_eq!(recovered.json["migration"]["phase"], "source_released");
+        let commit = commit_req(
+            addr,
+            &env.token,
+            &reverse,
+            &reverse.ready_credential,
+            "commit-pcm-rv-after",
+            None,
+        );
+        commit.assert_ok();
+        assert_eq!(commit.json["migration"]["phase"], "committed");
+        assert_eq!(commit.json["migration"]["owner"]["kind"], "local_runner");
+        let migration_view = get_migration(addr, &env.token, &reverse.migration_id);
+        migration_view.assert_ok();
+        let task_view = get_task(addr, &env.token, &forward.task_id);
+        task_view.assert_ok();
+        let workspace = env.dir.join("e7-workspaces").join("pcm-recovered");
+        let job = e7_job_from_views(
+            "pcm-handback-recovered",
+            &forward.task_id,
+            &reverse.migration_id,
+            5,
+            workspace.clone(),
+            &reverse.source_attempt_id,
+            &forward.migration_id,
+            &e7_files(&[("result.txt", "pcm-recovered")]),
+            &migration_view.json,
+            &task_view.json,
+        );
+        let report = execute_handback_batch(
+            &local_state,
+            vec![job],
+            e7_generous_budget(),
+            &policy,
+        )
+        .unwrap();
+        let success = report.success("pcm-handback-recovered").unwrap();
+        e7_assert_local_owner(
+            &success.ownership,
+            &forward.task_id,
+            &reverse.target_runner_id,
+            &reverse.target_attempt_id,
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("result.txt")).unwrap(),
+            "pcm-recovered"
+        );
+        // Runner credentials are revoked across controller restart; a fresh
+        // credential for the old node still cannot write at the fenced epoch.
+        let refreshed_old_token =
+            register_runner(addr, &env.pairing_token, &forward.target_runner_id);
+        let old_dispatch = dispatch_req(
+            addr,
+            &refreshed_old_token,
+            &forward.target_runner_id,
+            &forward.task_id,
+            &forward.target_attempt_id,
+            &forward.platform_instance_id,
+            2,
+            "pcm-old-dispatch",
+            "terminal_command",
+        );
+        old_dispatch.assert_error(409, "epoch_fenced");
+        evidence.push(
+            "reverse_commit_failure=503:persistence_failed retry=503:service_blocked memory_unchanged=source_released handback_while_blocked=handback_not_committed reopen_commit=ok handback_recovered=ok old_epoch=409:epoch_fenced"
+                .to_owned(),
+        );
+    }
+    e7_evidence("fault-persistence-failure-x-handback", &evidence);
+}
+
+#[cfg(unix)]
+#[test]
+fn e7_fault_local_persistence_failure_x_handback() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = TestEnv::new("e7-local-persist");
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let policy = PackagePolicy::default();
+    let mut evidence = Vec::new();
+    evidence.push("scenario=local persistence failure x reverse handback".to_owned());
+
+    let fixture = e7_complete_reverse_flow(addr, &env.token, &env.pairing_token, "lpf");
+    let local_state = env.dir.join("local");
+    let handback_dir = local_state.join("reverse-handback");
+    let baselines_dir = handback_dir.join("baselines");
+    std::fs::create_dir_all(&baselines_dir).unwrap();
+    std::fs::set_permissions(&baselines_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let workspace = env.dir.join("e7-workspaces").join("lpf");
+    let job = e7_job(
+        "lpf-job",
+        &fixture,
+        1,
+        workspace.clone(),
+        &e7_files(&[("result.txt", "local-persist-recovered")]),
+    );
+    let report = execute_handback_batch(
+        &local_state,
+        vec![job.clone()],
+        e7_generous_budget(),
+        &policy,
+    )
+    .unwrap();
+    std::fs::set_permissions(&baselines_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let failure = report.failure("lpf-job").unwrap();
+    assert_eq!(failure.code, "io");
+    assert_eq!(failure.dispatch_index, Some(0));
+    assert_eq!(failure.finish_index, Some(0));
+    assert!(
+        LocalBaseline::load_for_task(&local_state, &fixture.forward.task_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(LocalOwnership::load_for_task(&local_state, &fixture.forward.task_id)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("result.txt")).unwrap(),
+        "local-persist-recovered"
+    );
+    e7_assert_no_tmp(&baselines_dir);
+
+    let retry = execute_handback_batch(
+        &local_state,
+        vec![job],
+        e7_generous_budget(),
+        &policy,
+    )
+    .unwrap();
+    let success = retry.success("lpf-job").unwrap();
+    e7_assert_local_owner(
+        &success.ownership,
+        &fixture.forward.task_id,
+        &fixture.reverse.target_runner_id,
+        &fixture.reverse.target_attempt_id,
+    );
+    assert_eq!(
+        success.ownership.previous_remote_attempt_id,
+        fixture.reverse.source_attempt_id
+    );
+    assert!(LocalBaseline::load_for_task(&local_state, &fixture.forward.task_id)
+        .unwrap()
+        .is_some());
+    assert!(LocalOwnership::load_for_task(&local_state, &fixture.forward.task_id)
+        .unwrap()
+        .is_some());
+    evidence.push(format!(
+        "local_baseline_persist_failure=io dispatch=Some(0) finish=Some(0) ownership_unclaimed=true workspace_written=true retry=ok ownership_epoch=3 fences=[1,2] summary=[{}]",
+        e7_report_summary(&retry)
+    ));
+    e7_evidence("fault-local-persistence-failure-x-handback", &evidence);
+}
+
+fn e7_sized(label: &str, len: usize) -> String {
+    assert!(
+        label.len() <= len,
+        "label {label:?} is longer than the requested {len} bytes"
+    );
+    format!("{label}{}", "x".repeat(len - label.len()))
+}
+
+#[test]
+fn e7_stress_high_concurrency_handback_invariant() {
+    let env = TestEnv::new("e7-hc-handback");
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let policy = PackagePolicy::default();
+    let fixture = e7_complete_reverse_flow(addr, &env.token, &env.pairing_token, "hc");
+    let local_state = env.dir.join("local");
+    let workspace = env.dir.join("e7-workspaces").join("hc");
+    let files = e7_files(&[
+        ("result.txt", "high-concurrency-handback"),
+        ("nested/data.txt", "nested-payload"),
+    ]);
+    let job = e7_job("hc-job", &fixture, 10, workspace.clone(), &files);
+    let expected = LocalOwnership::acquire_from_authoritative_views(
+        &fixture.migration_view,
+        &fixture.task_view,
+    )
+    .unwrap();
+    assert_eq!(expected.migration_id, fixture.reverse.migration_id);
+    let threads = 16usize;
+    let rounds = 8usize;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::new();
+    for worker in 0..threads {
+        let barrier = barrier.clone();
+        let local_state = local_state.clone();
+        let job = job.clone();
+        let policy = policy.clone();
+        let expected = expected.clone();
+        handles.push(thread::spawn(move || {
+            let mut outcomes: Vec<(usize, String)> = Vec::new();
+            for round in 0..rounds {
+                barrier.wait();
+                let report = match execute_handback_batch(
+                    &local_state,
+                    vec![job.clone()],
+                    HandbackBudget::new(4, 64 * 1024 * 1024, 4096),
+                    &policy,
+                ) {
+                    Ok(report) => report,
+                    Err(error) => {
+                        outcomes.push((round, format!("batch_error:{}", error.code())));
+                        continue;
+                    }
+                };
+                if report.results.len() != 1 {
+                    outcomes.push((
+                        round,
+                        format!("bad_result_len:{}", report.results.len()),
+                    ));
+                    continue;
+                }
+                match &report.results[0] {
+                    HandbackJobResult::Succeeded(success) => {
+                        if success.ownership == expected
+                            && success.restore.verified_files == 2
+                            && success.restore.status == RestoreStatus::Clean
+                        {
+                            outcomes.push((round, "success".to_owned()));
+                        } else {
+                            outcomes.push((
+                                round,
+                                format!(
+                                    "bad_success:worker={worker}:ownership_equal={}:verified={}:status={:?}",
+                                    success.ownership == expected,
+                                    success.restore.verified_files,
+                                    success.restore.status
+                                ),
+                            ));
+                        }
+                    }
+                    HandbackJobResult::Failed(failure) => {
+                        outcomes.push((round, format!("failed:{}", failure.code)));
+                    }
+                }
+            }
+            outcomes
+        }));
+    }
+    let mut successes_by_round = vec![0usize; rounds];
+    let mut total_success = 0usize;
+    let mut total_busy = 0usize;
+    let mut unexpected = Vec::new();
+    for handle in handles {
+        for (round, outcome) in handle.join().expect("handback stress worker") {
+            match outcome.as_str() {
+                "success" => {
+                    successes_by_round[round] += 1;
+                    total_success += 1;
+                }
+                "failed:handback_busy" => {
+                    total_busy += 1;
+                }
+                _ => unexpected.push(format!("round={round}:{outcome}")),
+            }
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "unexpected handback outcomes: {unexpected:?}"
+    );
+    for (round, successes) in successes_by_round.iter().enumerate() {
+        assert!(
+            *successes >= 1,
+            "round {round} had no successful handback: {:?}",
+            successes_by_round
+        );
+    }
+    let persisted = LocalOwnership::load_for_task(&local_state, &fixture.forward.task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted, expected);
+    let baseline = LocalBaseline::load_for_task(&local_state, &fixture.forward.task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(baseline.files.len(), 2);
+    assert_eq!(
+        baseline.scope.as_ref().unwrap().migration_id,
+        fixture.forward.migration_id
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("result.txt")).unwrap(),
+        "high-concurrency-handback"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("nested/data.txt")).unwrap(),
+        "nested-payload"
+    );
+    let handback_dir = local_state.join("reverse-handback");
+    e7_assert_no_tmp(&handback_dir.join("ownership"));
+    e7_assert_no_tmp(&handback_dir.join("baselines"));
+    e7_assert_no_tmp(&workspace);
+    let lock_files: Vec<String> = std::fs::read_dir(handback_dir.join("locks"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        lock_files.len(),
+        2,
+        "task and workspace guards must be retained: {lock_files:?}"
+    );
+    assert!(lock_files.iter().all(|name| name.ends_with(".lock")));
+    let evidence = vec![format!(
+        "threads={threads} rounds={rounds} jobs={} total_success={total_success} total_busy={total_busy} per_round_success={successes_by_round:?} failure_codes=[handback_busy] unexpected=0 successful_ownership_all_equal=true final_ownership_epoch=3 fences=[1,2] workspace_exact=true tmp_files=0 retained_locks={} invariant=at_most_one_writer_per_task_and_workspace",
+        threads * rounds,
+        lock_files.len()
+    )];
+    e7_evidence("stress-high-concurrency-handback", &evidence);
+}
+
+#[test]
+fn e7_stress_large_artifact_bundle_restore() {
+    let env = TestEnv::new("e7-large-handback");
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let fixture = e7_complete_reverse_flow(addr, &env.token, &env.pairing_token, "large");
+    let file_count = 512usize;
+    let mut pairs = Vec::with_capacity(file_count);
+    let mut total_bytes = 0u64;
+    for index in 0..file_count {
+        let content = e7_sized(&format!("chunk-{index:03}:"), 4096);
+        total_bytes += content.len() as u64;
+        pairs.push((
+            format!("chunks/{:02}/payload-{index:03}.bin", index / 64),
+            content,
+        ));
+    }
+    assert_eq!(total_bytes, 512 * 4096);
+    let local_state = env.dir.join("local");
+    let workspace = env.dir.join("e7-workspaces").join("large");
+    let job = e7_job("large-job", &fixture, 5, workspace.clone(), &pairs);
+    let report = execute_handback_batch(
+        &local_state,
+        vec![job],
+        HandbackBudget::new(2, 16 * 1024 * 1024, 4096),
+        &PackagePolicy::default(),
+    )
+    .unwrap();
+    let success = report.success("large-job").unwrap();
+    assert_eq!(success.footprint_bytes, total_bytes);
+    assert_eq!(success.footprint_entries, file_count);
+    assert_eq!(success.restore.verified_files, file_count);
+    assert_eq!(success.restore.applied.len(), file_count);
+    assert_eq!(success.restore.status, RestoreStatus::Clean);
+    assert!(success.restore.conflicts.is_empty());
+    assert_eq!(report.peak_concurrent, 1);
+    assert_eq!(report.peak_inflight_bytes, total_bytes);
+    assert_eq!(report.peak_inflight_entries, file_count);
+    e7_assert_local_owner(
+        &success.ownership,
+        &fixture.forward.task_id,
+        &fixture.reverse.target_runner_id,
+        &fixture.reverse.target_attempt_id,
+    );
+    for (path, content) in &pairs {
+        assert_eq!(
+            std::fs::read_to_string(workspace.join(path)).unwrap(),
+            *content,
+            "path={path}"
+        );
+    }
+    let baseline = LocalBaseline::load_for_task(&local_state, &fixture.forward.task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(baseline.files.len(), file_count);
+    assert_eq!(
+        baseline.scope.as_ref().unwrap().migration_id,
+        fixture.forward.migration_id
+    );
+    let sample_path = &pairs[511].0;
+    let sample_hash = format!("sha256:{}", sha256_hex(pairs[511].1.as_bytes()));
+    assert_eq!(
+        baseline.files.get(sample_path).map(String::as_str),
+        Some(sample_hash.as_str())
+    );
+    let handback_dir = local_state.join("reverse-handback");
+    e7_assert_no_tmp(&workspace);
+    e7_assert_no_tmp(&handback_dir.join("baselines"));
+    e7_assert_no_tmp(&handback_dir.join("ownership"));
+
+    // The same bundle shape above the configured entry cap is rejected before
+    // dispatch and leaves both the workspace and the task baseline untouched.
+    let capped_policy = PackagePolicy {
+        max_artifact_entries: 8,
+        ..PackagePolicy::default()
+    };
+    let cap_files: Vec<(String, String)> = (0..9)
+        .map(|index| (format!("cap/{index}.txt"), e7_sized("cap-", 64)))
+        .collect();
+    let cap_workspace = env.dir.join("e7-workspaces").join("large-cap");
+    let cap_job = e7_job("large-cap", &fixture, 1, cap_workspace.clone(), &cap_files);
+    let cap_report = execute_handback_batch(
+        &local_state,
+        vec![cap_job],
+        HandbackBudget::new(1, 1024 * 1024, 32),
+        &capped_policy,
+    )
+    .unwrap();
+    let cap_failure = cap_report.failure("large-cap").unwrap();
+    assert_eq!(cap_failure.code, "bundle_invalid");
+    assert_eq!(cap_failure.dispatch_index, None);
+    assert_eq!(cap_failure.finish_index, None);
+    assert!(!cap_workspace.exists());
+    assert_eq!(
+        LocalBaseline::load_for_task(&local_state, &fixture.forward.task_id)
+            .unwrap()
+            .unwrap()
+            .files
+            .len(),
+        file_count
+    );
+    let evidence = vec![format!(
+        "files={file_count} file_bytes=4096 total_bytes={total_bytes} max_entries_policy=4096 verified_files={} applied_files={} conflicts=0 status={:?} footprint_bytes={} footprint_entries={} peak_inflight_bytes={} peak_inflight_entries={} all_files_content_and_hash_verified=true baseline_files={} cap_policy_entries=8 cap_bundle_files=9 cap_result=bundle_invalid:dispatch=None:workspace_absent=true baseline_unchanged=true summary=[{}]",
+        success.restore.verified_files,
+        success.restore.applied.len(),
+        success.restore.status,
+        success.footprint_bytes,
+        success.footprint_entries,
+        report.peak_inflight_bytes,
+        report.peak_inflight_entries,
+        baseline.files.len(),
+        e7_report_summary(&report)
+    )];
+    e7_evidence("stress-large-artifact-bundle", &evidence);
+}
+
+#[test]
+fn e7_stress_long_running_task_handback() {
+    let env = TestEnv::new("e7-longrun-handback");
+    let mut daemon = env.start();
+    let mut addr = daemon.addr();
+    let policy = PackagePolicy::default();
+    let forward = e7_forward_resumed(addr, &env.token, &env.pairing_token, "longrun");
+    runner_heartbeat(addr, &forward.target_token, &forward.target_runner_id).assert_ok();
+    let dispatches = 8usize;
+    let progress_events = 120usize;
+    let mut dispatched = 0usize;
+    let mut last_sequence = 0u64;
+    let mut first_progress_sequence = None;
+    for step in 0..progress_events {
+        if step % 15 == 0 && dispatched < dispatches {
+            let operation_id = format!("longrun-op-{dispatched}");
+            let dispatch = dispatch_req(
+                addr,
+                &forward.target_token,
+                &forward.target_runner_id,
+                &forward.task_id,
+                &forward.target_attempt_id,
+                &forward.platform_instance_id,
+                2,
+                &operation_id,
+                "terminal_command",
+            );
+            dispatch.assert_ok();
+            assert_eq!(dispatch.json["replayed"], false);
+            dispatched += 1;
+        }
+        if step == 60 {
+            runner_heartbeat(addr, &forward.target_token, &forward.target_runner_id).assert_ok();
+        }
+        let event = report_event_req(
+            addr,
+            &forward.target_token,
+            &forward.target_runner_id,
+            &forward.task_id,
+            &forward.execution_id,
+            &forward.target_attempt_id,
+            2,
+            &format!("progress-{step:03}"),
+            json!({"step": step, "total": progress_events}),
+        );
+        event.assert_ok();
+        let sequence = event.json["sequence"].as_u64().unwrap();
+        assert!(sequence > last_sequence);
+        first_progress_sequence.get_or_insert(sequence);
+        last_sequence = sequence;
+    }
+    assert_eq!(dispatched, dispatches);
+    assert_eq!(last_sequence - first_progress_sequence.unwrap() + 1, 120);
+
+    let reverse = prepare_reverse_flow(
+        addr,
+        &env.token,
+        &env.pairing_token,
+        &forward,
+        "longrun-rv",
+    );
+    let release = source_release_custom(
+        addr,
+        &env.token,
+        &reverse.migration_id,
+        &reverse.source_runner_id,
+        2,
+        &reverse.manifest_digest,
+        &proof("longrun-rv-stop"),
+        "release-longrun-rv",
+    );
+    release.assert_ok();
+    assert_eq!(release.json["migration"]["phase"], "source_released");
+    let commit = commit_req(
+        addr,
+        &env.token,
+        &reverse,
+        &reverse.ready_credential,
+        "commit-longrun-rv",
+        None,
+    );
+    commit.assert_ok();
+    assert_eq!(commit.json["migration"]["owner_epoch"], 3);
+    let migration_view = get_migration(addr, &env.token, &reverse.migration_id);
+    migration_view.assert_ok();
+    let task_view = get_task(addr, &env.token, &forward.task_id);
+    task_view.assert_ok();
+    let local_state = env.dir.join("local");
+    let workspace = env.dir.join("e7-workspaces").join("longrun");
+    let files = e7_files(&[
+        ("longrun.log", "120 progress events across 8 dispatches"),
+        (
+            "summary.json",
+            r#"{"progress_events":120,"dispatches":8,"handback":"verified"}"#,
+        ),
+    ]);
+    let job = e7_job_from_views(
+        "longrun-handback",
+        &forward.task_id,
+        &reverse.migration_id,
+        5,
+        workspace.clone(),
+        &reverse.source_attempt_id,
+        &forward.migration_id,
+        &files,
+        &migration_view.json,
+        &task_view.json,
+    );
+    let report =
+        execute_handback_batch(&local_state, vec![job], e7_generous_budget(), &policy).unwrap();
+    let success = report.success("longrun-handback").unwrap();
+    assert_eq!(success.restore.verified_files, 2);
+    assert_eq!(success.restore.status, RestoreStatus::Clean);
+    e7_assert_local_owner(
+        &success.ownership,
+        &forward.task_id,
+        &reverse.target_runner_id,
+        &reverse.target_attempt_id,
+    );
+    assert_eq!(success.ownership.migration_id, reverse.migration_id);
+    assert_eq!(
+        success.ownership.previous_remote_attempt_id,
+        reverse.source_attempt_id
+    );
+    assert_eq!(
+        success.ownership.admit_remote_write(
+            &reverse.source_runner_id,
+            &reverse.source_attempt_id,
+            2,
+        )
+        .unwrap_err()
+        .code(),
+        "epoch_fenced"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("summary.json")).unwrap(),
+        r#"{"progress_events":120,"dispatches":8,"handback":"verified"}"#
+    );
+
+    let late_event = report_event_req(
+        addr,
+        &forward.target_token,
+        &forward.target_runner_id,
+        &forward.task_id,
+        &forward.execution_id,
+        &forward.target_attempt_id,
+        2,
+        "late_after_handback",
+        json!({"late": true}),
+    );
+    late_event.assert_error(409, "epoch_fenced");
+    assert!(e7_audit_for_migration(
+        addr,
+        &env.token,
+        &reverse.migration_id,
+        "report_event",
+        "rejected:epoch_fenced"
+    ));
+
+    let events = http_request(
+        addr,
+        "GET",
+        &format!("/v1/tasks/{}/events", forward.task_id),
+        Some(&env.token),
+        &[],
+        &[],
+    );
+    events.assert_ok();
+    let progress: Vec<Value> = events.json["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| {
+            event["type"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("progress-"))
+        })
+        .cloned()
+        .collect();
+    assert_eq!(progress.len(), progress_events);
+    let mut previous_sequence = 0u64;
+    for (step, event) in progress.iter().enumerate() {
+        assert_eq!(event["type"], format!("progress-{step:03}"));
+        assert_eq!(event["payload"]["step"], step);
+        assert_eq!(event["payload"]["total"], progress_events);
+        assert_eq!(event["execution_epoch"], 2);
+        let sequence = event["sequence"].as_u64().unwrap();
+        assert!(sequence > previous_sequence);
+        previous_sequence = sequence;
+    }
+    assert!(!events.json["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["type"] == "late_after_handback"));
+
+    daemon.shutdown();
+    daemon = env.start();
+    addr = daemon.addr();
+    let events_after_restart = http_request(
+        addr,
+        "GET",
+        &format!("/v1/tasks/{}/events", forward.task_id),
+        Some(&env.token),
+        &[],
+        &[],
+    );
+    events_after_restart.assert_ok();
+    let progress_after_restart = events_after_restart.json["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| {
+            event["type"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("progress-"))
+        })
+        .count();
+    assert_eq!(progress_after_restart, progress_events);
+    let baseline_after_restart =
+        LocalBaseline::load_for_task(&local_state, &forward.task_id)
+            .unwrap()
+            .unwrap();
+    assert_eq!(baseline_after_restart.files.len(), 2);
+    assert_eq!(
+        LocalOwnership::load_for_task(&local_state, &forward.task_id)
+            .unwrap()
+            .unwrap(),
+        success.ownership
+    );
+    let refreshed_old_token =
+        register_runner(addr, &env.pairing_token, &forward.target_runner_id);
+    let late_after_restart = report_event_req(
+        addr,
+        &refreshed_old_token,
+        &forward.target_runner_id,
+        &forward.task_id,
+        &forward.execution_id,
+        &forward.target_attempt_id,
+        2,
+        "late_after_restart",
+        json!({"late": true}),
+    );
+    late_after_restart.assert_error(409, "epoch_fenced");
+    e7_assert_no_tmp(&workspace);
+    e7_assert_no_tmp(&local_state.join("reverse-handback").join("baselines"));
+    let evidence = vec![format!(
+        "dispatches={dispatches} progress_events={progress_events} sequence_span={} handback_verified=2 handback_status={:?} ownership_epoch=3 fences=[1,2] late_event=409:epoch_fenced late_event_audited=rejected:epoch_fenced progress_events_preserved_after_handback=true progress_events_preserved_after_restart=true old_epoch_after_restart=409:epoch_fenced summary=[{}]",
+        last_sequence - first_progress_sequence.unwrap() + 1,
+        success.restore.status,
+        e7_report_summary(&report)
+    )];
+    e7_evidence("stress-long-running-task-handback", &evidence);
+}
+
+#[test]
+fn e7_scale_multi_task_handback_priority_and_resource_contention() {
+    let env = TestEnv::new("e7-mt-handback");
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let policy = PackagePolicy::default();
+    let priorities = [1i64, 6, 3, 8, 2, 5];
+    struct MtCase {
+        fixture: E7ReverseFlow,
+        expected: LocalOwnership,
+        workspace: PathBuf,
+        files: Vec<(String, String)>,
+    }
+    let mut cases = Vec::new();
+    for index in 0..priorities.len() {
+        let fixture = e7_complete_reverse_flow(
+            addr,
+            &env.token,
+            &env.pairing_token,
+            &format!("mt{index}"),
+        );
+        let files = vec![
+            (
+                format!("task-{index}/result.txt"),
+                e7_sized(&format!("mt-result-{index}:"), 250),
+            ),
+            (
+                format!("task-{index}/notes.txt"),
+                e7_sized(&format!("mt-notes-{index}:"), 250),
+            ),
+        ];
+        assert_eq!(files[0].1.len() + files[1].1.len(), 500);
+        let expected = LocalOwnership::acquire_from_authoritative_views(
+            &fixture.migration_view,
+            &fixture.task_view,
+        )
+        .unwrap();
+        let workspace = env.dir.join("e7-workspaces").join(format!("mt-{index}"));
+        cases.push(MtCase {
+            fixture,
+            expected,
+            workspace,
+            files,
+        });
+    }
+    let mut jobs = Vec::new();
+    for (index, case) in cases.iter().enumerate() {
+        jobs.push(e7_job(
+            &format!("mt-job-{index}"),
+            &case.fixture,
+            priorities[index],
+            case.workspace.clone(),
+            &case.files,
+        ));
+    }
+
+    // Highest-priority job with an authoritative view that does not prove a
+    // committed local reverse migration: must fail closed during prevalidation
+    // and consume no scheduling budget.
+    let poison_workspace = env.dir.join("e7-workspaces").join("mt-poison");
+    let mut poison_views = cases[0].fixture.migration_view.clone();
+    poison_views["migration"]["phase"] = json!("aborted");
+    let poison_job = e7_job_from_views(
+        "mt-poison",
+        &cases[0].fixture.forward.task_id,
+        &cases[0].fixture.reverse.migration_id,
+        99,
+        poison_workspace.clone(),
+        &cases[0].fixture.reverse.source_attempt_id,
+        &cases[0].fixture.forward.migration_id,
+        &e7_files(&[("poison.txt", "must-not-write")]),
+        &poison_views,
+        &cases[0].fixture.task_view,
+    );
+    jobs.push(poison_job);
+
+    // Individually above the 1100-byte batch budget (5 files x 250 bytes).
+    let oversize_workspace = env.dir.join("e7-workspaces").join("mt-oversize");
+    let oversize_files: Vec<(String, String)> = (0..5)
+        .map(|file| {
+            (
+                format!("oversize/{file}.txt"),
+                e7_sized(&format!("over-{file}:"), 250),
+            )
+        })
+        .collect();
+    let oversize_job = e7_job_from_views(
+        "mt-oversize",
+        &cases[0].fixture.forward.task_id,
+        &cases[0].fixture.reverse.migration_id,
+        7,
+        oversize_workspace.clone(),
+        &cases[0].fixture.reverse.source_attempt_id,
+        &cases[0].fixture.forward.migration_id,
+        &oversize_files,
+        &cases[0].fixture.migration_view,
+        &cases[0].fixture.task_view,
+    );
+    jobs.push(oversize_job);
+
+    let local_state = env.dir.join("local");
+    let report = execute_handback_batch(
+        &local_state,
+        jobs,
+        HandbackBudget::new(3, 1100, 20),
+        &policy,
+    )
+    .unwrap();
+    let mut ranked: Vec<(i64, String)> = priorities
+        .iter()
+        .enumerate()
+        .map(|(index, priority)| (*priority, format!("mt-job-{index}")))
+        .collect();
+    ranked.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    let expected_order: Vec<String> = ranked.into_iter().map(|(_, job_id)| job_id).collect();
+    assert_eq!(report.results.len(), 8);
+    assert_eq!(report.dispatch_order, expected_order);
+    assert_eq!(report.completion_order.len(), 6);
+    assert_eq!(report.peak_concurrent, 2);
+    assert_eq!(report.peak_inflight_bytes, 1000);
+    assert_eq!(report.peak_inflight_entries, 4);
+    assert_eq!(report.peak_queued, 7);
+    assert_eq!(report.contention_waits, 4);
+    assert_eq!(report.over_budget_rejections, 1);
+
+    let poison = report.failure("mt-poison").unwrap();
+    assert_eq!(poison.code, "handback_not_committed");
+    assert_eq!(poison.priority, 99);
+    assert_eq!(poison.dispatch_index, None);
+    assert_eq!(poison.finish_index, None);
+    assert!(!poison_workspace.exists());
+
+    let oversize = report.failure("mt-oversize").unwrap();
+    assert_eq!(oversize.code, "resource_budget_exceeded");
+    assert_eq!(oversize.priority, 7);
+    assert_eq!(oversize.dispatch_index, None);
+    assert_eq!(oversize.finish_index, None);
+    assert!(!oversize_workspace.exists());
+
+    let mut ownership_paths = Vec::new();
+    let mut baseline_paths = Vec::new();
+    for (index, case) in cases.iter().enumerate() {
+        let job_id = format!("mt-job-{index}");
+        let success = report.success(&job_id).unwrap();
+        assert_eq!(success.task_id, case.fixture.forward.task_id);
+        assert_eq!(success.migration_id, case.fixture.reverse.migration_id);
+        assert_eq!(success.priority, priorities[index]);
+        assert_eq!(
+            success.dispatch_index,
+            expected_order
+                .iter()
+                .position(|expected| expected == &job_id)
+                .unwrap()
+        );
+        assert_eq!(success.footprint_bytes, 500);
+        assert_eq!(success.footprint_entries, 2);
+        assert_eq!(success.restore.verified_files, 2);
+        assert_eq!(success.restore.status, RestoreStatus::Clean);
+        assert!(success.restore.conflicts.is_empty());
+        e7_assert_local_owner(
+            &success.ownership,
+            &case.fixture.forward.task_id,
+            &case.fixture.reverse.target_runner_id,
+            &case.fixture.reverse.target_attempt_id,
+        );
+        assert_eq!(success.ownership.migration_id, case.fixture.reverse.migration_id);
+        assert_eq!(
+            success.ownership.previous_remote_runner_id,
+            case.fixture.reverse.source_runner_id
+        );
+        assert_eq!(
+            success.ownership.previous_remote_attempt_id,
+            case.fixture.reverse.source_attempt_id
+        );
+        assert_eq!(
+            success
+                .ownership
+                .admit_remote_write(
+                    &case.fixture.reverse.source_runner_id,
+                    &case.fixture.reverse.source_attempt_id,
+                    2,
+                )
+                .unwrap_err()
+                .code(),
+            "epoch_fenced"
+        );
+        for (path, content) in &case.files {
+            assert_eq!(
+                std::fs::read_to_string(case.workspace.join(path)).unwrap(),
+                *content,
+                "task {index} path {path}"
+            );
+        }
+        let ownership_path =
+            LocalOwnership::ownership_path_for_task(&local_state, &case.fixture.forward.task_id)
+                .unwrap();
+        let baseline_path =
+            LocalBaseline::baseline_path_for_task(&local_state, &case.fixture.forward.task_id)
+                .unwrap();
+        assert!(ownership_path.exists());
+        assert!(baseline_path.exists());
+        assert!(ownership_path.starts_with(local_state.join("reverse-handback").join("ownership")));
+        assert!(baseline_path.starts_with(local_state.join("reverse-handback").join("baselines")));
+        let persisted_ownership =
+            LocalOwnership::load_for_task(&local_state, &case.fixture.forward.task_id)
+                .unwrap()
+                .unwrap();
+        assert_eq!(persisted_ownership, case.expected);
+        let persisted_baseline =
+            LocalBaseline::load_for_task(&local_state, &case.fixture.forward.task_id)
+                .unwrap()
+                .unwrap();
+        assert_eq!(persisted_baseline.files.len(), 2);
+        assert_eq!(
+            persisted_baseline.scope.as_ref().unwrap().migration_id,
+            case.fixture.forward.migration_id
+        );
+        e7_assert_no_tmp(&case.workspace);
+        ownership_paths.push(ownership_path);
+        baseline_paths.push(baseline_path);
+    }
+    ownership_paths.sort();
+    ownership_paths.dedup();
+    baseline_paths.sort();
+    baseline_paths.dedup();
+    assert_eq!(ownership_paths.len(), cases.len());
+    assert_eq!(baseline_paths.len(), cases.len());
+    let mut listed_tasks: Vec<String> = LocalOwnership::list_task_ownerships(&local_state)
+        .unwrap()
+        .into_iter()
+        .map(|ownership| ownership.task_id)
+        .collect();
+    let mut expected_tasks: Vec<String> = cases
+        .iter()
+        .map(|case| case.fixture.forward.task_id.clone())
+        .collect();
+    listed_tasks.sort();
+    expected_tasks.sort();
+    assert_eq!(listed_tasks, expected_tasks);
+    let handback_dir = local_state.join("reverse-handback");
+    e7_assert_no_tmp(&handback_dir.join("ownership"));
+    e7_assert_no_tmp(&handback_dir.join("baselines"));
+    let lock_files: Vec<String> = std::fs::read_dir(handback_dir.join("locks"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(lock_files.len(), 12);
+    assert!(lock_files.iter().all(|name| name.ends_with(".lock")));
+    let evidence = vec![format!(
+        "tasks=6 priorities={priorities:?} budget=max_concurrent:3,max_inflight_bytes:1100,max_inflight_entries:20 job_footprint=500B/2entries poison_priority=99 poison_code=handback_not_committed poison_dispatch=None oversize_priority=7 oversize_footprint=1250B oversize_code=resource_budget_exceeded oversize_dispatch=None dispatch_order={:?} completion_order={:?} peak_concurrent={} peak_inflight_bytes={} peak_inflight_entries={} peak_queued={} contention_waits={} over_budget_rejections={} per_task_ownership_stores={} per_task_baseline_stores={} distinct_ownership_paths={} distinct_baseline_paths={} retained_locks={} baselines_scoped_to_forward_migration=true local_admit=ok remote_admit=epoch_fenced:denied summary=[{}]",
+        report.dispatch_order,
+        report.completion_order,
+        report.peak_concurrent,
+        report.peak_inflight_bytes,
+        report.peak_inflight_entries,
+        report.peak_queued,
+        report.contention_waits,
+        report.over_budget_rejections,
+        listed_tasks.len(),
+        baseline_paths.len(),
+        ownership_paths.len(),
+        baseline_paths.len(),
+        lock_files.len(),
+        e7_report_summary(&report)
+    )];
+    e7_evidence("scale-multi-task-handback-priority-budget", &evidence);
 }
