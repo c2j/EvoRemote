@@ -10954,3 +10954,447 @@ fn answer_rejects_reconciled_invalid_state_without_mutating_record() {
     assert_eq!(get_audit(addr, &env.token).len(), audit_before);
     assert_eq!(approval_state(&env, "inv-answer").unwrap()["state"], "invalid");
 }
+
+// ---------------------------------------------------------------------------
+// M2 r2 review fixes: answer migration selection (Major-1) and legacy
+// no-policy state-gate ordering/regression (Minor-1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn answer_in_reverse_preparing_window_uses_forward_policy_same_process_and_after_restart() {
+    let env = TestEnv::new("rpans");
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "rpans");
+    commit_released_flow(addr, &env.token, &flow);
+    activate_target(addr, &flow);
+
+    for approval_id in ["rpans-same", "rpans-restart"] {
+        let pending = create_approval_custom(
+            addr,
+            &flow.target_token,
+            &flow.target_runner_id,
+            &flow,
+            approval_id,
+            browser_scope()[0].clone(),
+            auto_options(),
+            env.now() + 120_000,
+            Some(&format!("{approval_id}-create")),
+        );
+        pending.assert_ok();
+        assert_eq!(pending.json["status"], "pending");
+        assert_eq!(pending.json["state"], "pending");
+    }
+
+    // Append an uncommitted reverse migration in Preparing while the forward
+    // migration remains Resumed and owns the pending approvals.
+    let reverse = reverse_migration_req(
+        addr,
+        &env.token,
+        &flow,
+        "rpans-rev-mig",
+        "rpans-rev-runner",
+        "rpans-rev-attempt",
+        "rpans-rev-platform",
+    );
+    reverse.assert_ok();
+    assert_eq!(reverse.json["migration"]["phase"], "preparing");
+
+    let same = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "rpans-same",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "rpans-same-answer",
+    );
+    same.assert_ok();
+    assert_eq!(same.json["answered"], true);
+    assert_eq!(same.json["state"], "approved");
+    assert_eq!(same.json["decision_kind"], "human_answered");
+    assert_eq!(same.json["lease"]["migration_id"], flow.migration_id);
+    assert_eq!(same.json["lease"]["state"], "issued");
+    let same_lease_id = same.json["lease"]["lease_id"]
+        .as_str()
+        .expect("same lease id")
+        .to_owned();
+    let same_record = approval_state(&env, "rpans-same").expect("same record");
+    assert_eq!(same_record["state"], "approved");
+    assert_eq!(same_record["decision_kind"], "human_answered");
+    assert_eq!(same_record["answered_option"], "approve");
+    assert!(same_record["answered_at_unix_ms"].is_u64());
+    assert_eq!(
+        lease_state(&env, &same_lease_id).expect("same lease")["migration_id"],
+        flow.migration_id
+    );
+
+    // Restart while reverse is still Preparing: the second pending must be
+    // preserved by reconciliation and then answered through the forward M1
+    // policy path, never the legacy no-policy branch.
+    daemon.shutdown();
+    let restarted = env.start();
+    let addr = restarted.addr();
+    assert_eq!(
+        get_migration(addr, &env.token, "rpans-rev-mig").json["migration"]["phase"],
+        "preparing"
+    );
+    let retained = approval_state(&env, "rpans-restart").expect("retained pending record");
+    assert_eq!(retained["state"], "pending");
+    assert!(retained["decision_kind"].is_null());
+    assert!(retained["answered_option"].is_null());
+
+    let after = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "rpans-restart",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "rpans-restart-answer",
+    );
+    after.assert_ok();
+    assert_eq!(after.json["answered"], true);
+    assert_eq!(after.json["state"], "approved");
+    assert_eq!(after.json["decision_kind"], "human_answered");
+    assert_eq!(after.json["lease"]["migration_id"], flow.migration_id);
+    assert_eq!(after.json["lease"]["state"], "issued");
+    let after_lease_id = after.json["lease"]["lease_id"]
+        .as_str()
+        .expect("after lease id")
+        .to_owned();
+    let after_record = approval_state(&env, "rpans-restart").expect("after record");
+    assert_eq!(after_record["state"], "approved");
+    assert_eq!(after_record["decision_kind"], "human_answered");
+    assert_eq!(after_record["answered_option"], "approve");
+    assert!(after_record["answered_at_unix_ms"].is_u64());
+    assert_eq!(
+        lease_state(&env, &after_lease_id).expect("after lease")["migration_id"],
+        flow.migration_id
+    );
+
+    let state = state_json(&env);
+    let leases = state["approval_domain"]["leases"].as_array().unwrap();
+    assert_eq!(leases.len(), 2);
+    assert!(leases
+        .iter()
+        .all(|lease| lease["migration_id"] == flow.migration_id));
+    // No contradictory `state=pending && answered_option != null` record.
+    assert!(state["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|record| !(record["state"] == "pending" && !record["answered_option"].is_null())));
+}
+
+#[test]
+fn answer_in_reverse_ready_window_uses_forward_policy_then_reverse_commit_rejects_stale_epoch() {
+    let env = TestEnv::new("rrwin");
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "rrwin");
+    commit_released_flow(addr, &env.token, &flow);
+    activate_target(addr, &flow);
+
+    for approval_id in ["rrwin-ready", "rrwin-commit"] {
+        let pending = create_approval_custom(
+            addr,
+            &flow.target_token,
+            &flow.target_runner_id,
+            &flow,
+            approval_id,
+            browser_scope()[0].clone(),
+            auto_options(),
+            env.now() + 180_000,
+            Some(&format!("{approval_id}-create")),
+        );
+        pending.assert_ok();
+        assert_eq!(pending.json["status"], "pending");
+        assert_eq!(pending.json["state"], "pending");
+    }
+
+    // Validating the reverse migration advances it to Ready and registers a
+    // policy for the reverse migration id as well.
+    let reverse = prepare_reverse_flow(addr, &env.token, &env.pairing_token, &flow, "rrwinrv");
+    assert_eq!(
+        get_migration(addr, &env.token, &reverse.migration_id).json["migration"]["phase"],
+        "ready"
+    );
+    let policies = state_json(&env)["approval_domain"]["policies"].as_array().unwrap().clone();
+    assert!(policies
+        .iter()
+        .any(|policy| policy["migration_id"] == flow.migration_id.as_str()));
+    assert!(policies
+        .iter()
+        .any(|policy| policy["migration_id"] == reverse.migration_id.as_str()));
+
+    // Answer during reverse Ready still selects the forward executing
+    // migration and its M1 policy, issuing a lease bound to the forward id.
+    let answered = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "rrwin-ready",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "rrwin-ready-answer",
+    );
+    answered.assert_ok();
+    assert_eq!(answered.json["answered"], true);
+    assert_eq!(answered.json["state"], "approved");
+    assert_eq!(answered.json["decision_kind"], "human_answered");
+    assert_eq!(answered.json["lease"]["migration_id"], flow.migration_id);
+    assert_eq!(answered.json["lease"]["state"], "issued");
+    let lease_id = answered.json["lease"]["lease_id"]
+        .as_str()
+        .expect("ready lease id")
+        .to_owned();
+    let record = approval_state(&env, "rrwin-ready").expect("ready record");
+    assert_eq!(record["state"], "approved");
+    assert_eq!(record["decision_kind"], "human_answered");
+    assert_eq!(record["answered_option"], "approve");
+    assert_eq!(
+        lease_state(&env, &lease_id).expect("ready lease")["migration_id"],
+        flow.migration_id
+    );
+
+    let release = source_release_custom(
+        addr,
+        &env.token,
+        &reverse.migration_id,
+        &reverse.source_runner_id,
+        2,
+        &reverse.manifest_digest,
+        &proof("rrwin-stop"),
+        "release-rrwin-reverse",
+    );
+    release.assert_ok();
+    assert_eq!(release.json["migration"]["phase"], "source_released");
+    assert_eq!(
+        approval_state(&env, "rrwin-commit").unwrap()["state"],
+        "pending"
+    );
+
+    // Reverse commit creates epoch 3; the old epoch-2 pending must still be
+    // rejected as stale_epoch instead of answering through any policy.
+    let commit = commit_req(
+        addr,
+        &env.token,
+        &reverse,
+        &reverse.ready_credential,
+        "commit-rrwin-reverse",
+        None,
+    );
+    commit.assert_ok();
+    assert_eq!(commit.json["migration"]["owner_epoch"], 3);
+    let late = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "rrwin-commit",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "rrwin-commit-answer",
+    );
+    late.assert_error(409, "approval_rejected");
+    assert_eq!(late.json["details"]["reason"], "stale_epoch");
+}
+
+#[test]
+fn legacy_answer_state_gate_preserves_expired_revoked_invalid_and_legacy_success() {
+    let env = TestEnv::new("legans");
+    let daemon = env.start();
+    let addr = daemon.addr();
+    let flow = default_ready_flow(addr, &env.token, &env.pairing_token, "legans");
+    commit_released_flow(addr, &env.token, &flow);
+    activate_target(addr, &flow);
+
+    let template = create_approval_custom(
+        addr,
+        &flow.target_token,
+        &flow.target_runner_id,
+        &flow,
+        "legans-template",
+        browser_scope()[0].clone(),
+        auto_options(),
+        env.now() + 120_000,
+        Some("legans-template-create"),
+    );
+    template.assert_ok();
+    assert_eq!(template.json["state"], "pending");
+
+    daemon.shutdown();
+    let future = env.now() + 120_000;
+    let short_expiry = env.now() + 100;
+    let past = env.now() - 1;
+    let template_approval = approval_state(&env, "legans-template").expect("template approval");
+    rewrite_authority_state(&env, |state| {
+        // Simulate a true legacy migration with no stored M1 approval policy.
+        state["approval_domain"]["policies"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|policy| policy["migration_id"] != flow.migration_id.as_str());
+        let approvals = state["approvals"].as_array_mut().unwrap();
+        let legacy_record = |approval_id: &str,
+                             state_value: Value,
+                             decision_kind: Value,
+                             expires: u64| {
+            let mut record = template_approval.clone();
+            record["approval_id"] = json!(approval_id);
+            record["expires_at_unix_ms"] = json!(expires);
+            record["answered_option"] = Value::Null;
+            record["answered_at_unix_ms"] = Value::Null;
+            record["state"] = state_value;
+            record["decision_kind"] = decision_kind;
+            record["policy_version"] = Value::Null;
+            record["policy_digest"] = Value::Null;
+            record
+        };
+        approvals.push(legacy_record("legans-invalid", json!("invalid"), json!("rejected"), future));
+        approvals.push(legacy_record("legans-revoked", json!("revoked"), json!("rejected"), future));
+        approvals.push(legacy_record("legans-invalid-expired", json!("invalid"), json!("rejected"), past));
+        approvals.push(legacy_record("legans-expired-reconciled", Value::Null, Value::Null, past));
+        approvals.push(legacy_record("legans-expired-answer", json!("pending"), Value::Null, short_expiry));
+        approvals.push(legacy_record("legans-live", Value::Null, Value::Null, future));
+    });
+
+    let restarted = env.start();
+    let addr = restarted.addr();
+    let reconciled = approval_state(&env, "legans-expired-reconciled").expect("reconciled legacy");
+    assert_eq!(reconciled["state"], "expired");
+    assert_eq!(reconciled["decision_kind"], "expired");
+    assert!(approval_state(&env, "legans-live").unwrap()["state"].is_null());
+
+    let invalid = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "legans-invalid",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "legans-invalid-answer",
+    );
+    invalid.assert_error(409, "approval_rejected");
+    assert_eq!(invalid.json["details"]["reason"], "invalid_state");
+    assert_eq!(invalid.json["details"]["details"]["state"], "invalid");
+    let invalid_record = approval_state(&env, "legans-invalid").unwrap();
+    assert_eq!(invalid_record["state"], "invalid");
+    assert!(invalid_record["answered_option"].is_null());
+
+    let revoked = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "legans-revoked",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "legans-revoked-answer",
+    );
+    revoked.assert_error(409, "approval_rejected");
+    assert_eq!(revoked.json["details"]["reason"], "revoked");
+    let revoked_record = approval_state(&env, "legans-revoked").unwrap();
+    assert_eq!(revoked_record["state"], "revoked");
+    assert!(revoked_record["answered_option"].is_null());
+
+    // Expired precedes the non-pending state gate, and writeback never
+    // overwrites a closed invalid state.
+    let invalid_expired = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "legans-invalid-expired",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "legans-invalid-expired-answer",
+    );
+    invalid_expired.assert_error(409, "approval_rejected");
+    assert_eq!(invalid_expired.json["details"]["reason"], "expired");
+    let invalid_expired_record = approval_state(&env, "legans-invalid-expired").unwrap();
+    assert_eq!(invalid_expired_record["state"], "invalid");
+    assert!(invalid_expired_record["answered_option"].is_null());
+
+    let expired_reconciled = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "legans-expired-reconciled",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "legans-expired-reconciled-answer",
+    );
+    expired_reconciled.assert_error(409, "approval_rejected");
+    assert_eq!(expired_reconciled.json["details"]["reason"], "expired");
+    let expired_reconciled_record = approval_state(&env, "legans-expired-reconciled").unwrap();
+    assert_eq!(expired_reconciled_record["state"], "expired");
+    assert_eq!(expired_reconciled_record["decision_kind"], "expired");
+    assert!(expired_reconciled_record["answered_option"].is_null());
+
+    // A live legacy state=None record still answers through the legacy path.
+    let live = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "legans-live",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "legans-live-answer",
+    );
+    live.assert_ok();
+    assert_eq!(live.json["answered"], true);
+    assert_eq!(live.json["option_id"], "approve");
+    assert!(live.json.get("state").is_none());
+    assert!(live.json.get("lease").is_none());
+    let live_record = approval_state(&env, "legans-live").unwrap();
+    assert!(live_record["state"].is_null());
+    assert_eq!(live_record["answered_option"], "approve");
+    assert!(live_record["answered_at_unix_ms"].is_u64());
+
+    // Legacy pending that expires after restart writes back expired on answer.
+    env.advance(101);
+    let expired_answer = answer_approval_key(
+        addr,
+        &env.token,
+        &flow.task_id,
+        "legans-expired-answer",
+        "approve",
+        2,
+        &flow.target_attempt_id,
+        flow.grant_version,
+        "legans-expired-answer-answer",
+    );
+    expired_answer.assert_error(409, "approval_rejected");
+    assert_eq!(expired_answer.json["details"]["reason"], "expired");
+    let expired_answer_record = approval_state(&env, "legans-expired-answer").unwrap();
+    assert_eq!(expired_answer_record["state"], "expired");
+    assert_eq!(expired_answer_record["decision_kind"], "expired");
+    assert!(expired_answer_record["answered_option"].is_null());
+
+    assert!(state_json(&env)["approval_domain"]["leases"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(audit_has(
+        addr,
+        &env.token,
+        "answer_approval",
+        "rejected:approval_rejected"
+    ));
+}

@@ -639,22 +639,9 @@ impl Authority {
             // Once a newer epoch commits (reverse Committed/Resumed with a
             // higher owner epoch), the highest-epoch executing migration wins
             // and the old approval is fenced as stale.
-            let current_executing = task_migrations
-                .iter()
-                .copied()
-                .filter(|&migration_index| {
-                    matches!(
-                        state.migrations[migration_index].phase,
-                        MigrationPhase::Committed | MigrationPhase::Resumed
-                    )
-                })
-                .max_by_key(|&migration_index| {
-                    (
-                        state.migrations[migration_index].owner.execution_epoch,
-                        migration_index,
-                    )
-                });
-            let Some(current_index) = current_executing else {
+            let Some(current_index) =
+                Authority::executing_task_index(state, &approval.tenant_id, &approval.task_id)
+            else {
                 if let Some(&aborted_index) = task_migrations
                     .iter()
                     .rev()
@@ -1247,6 +1234,36 @@ impl Authority {
             .migrations
             .iter()
             .rposition(|m| m.tenant_id == *tenant_id && m.task_id == *task_id)
+    }
+
+    /// Select the task's current executing migration: among
+    /// `Committed`/`Resumed` migrations of the task, the one with the highest
+    /// `(owner.execution_epoch, index)`. An uncommitted reverse migration
+    /// (`Preparing..SourceReleased`) is appended while the forward migration
+    /// is still `Committed`/`Resumed` with the same owner/epoch and must not
+    /// supersede it; once a reverse commit lands (higher epoch, `Committed`),
+    /// the new migration becomes executing and fences the old owner. Shared
+    /// by startup reconciliation and the answer path so both choose the same
+    /// ownership/policy.
+    fn executing_task_index(
+        state: &AuthorityState,
+        tenant_id: &TenantId,
+        task_id: &TaskId,
+    ) -> Option<usize> {
+        state
+            .migrations
+            .iter()
+            .enumerate()
+            .filter(|(_, migration)| {
+                migration.tenant_id == *tenant_id
+                    && migration.task_id == *task_id
+                    && matches!(
+                        migration.phase,
+                        MigrationPhase::Committed | MigrationPhase::Resumed
+                    )
+            })
+            .max_by_key(|(index, migration)| (migration.owner.execution_epoch, *index))
+            .map(|(index, _)| index)
     }
 
     fn latest_task_exec_index(
@@ -5019,8 +5036,23 @@ impl Authority {
                 now,
             );
         };
-        let Some(migration_index) = Self::latest_task_index(&self.state, &device.tenant_id, task_id)
-        else {
+        // Select the task's current executing migration with the same
+        // Committed/Resumed (owner epoch, index) rule used by startup
+        // reconciliation. Never let the most recently appended uncommitted
+        // reverse migration pick the approval policy (a reverse Preparing
+        // migration has no policy and would drop a legitimate forward M1
+        // pending into the legacy no-policy branch).
+        let task_migrations: Vec<usize> = self
+            .state
+            .migrations
+            .iter()
+            .enumerate()
+            .filter(|(_, migration)| {
+                migration.tenant_id == device.tenant_id && migration.task_id == *task_id
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let Some(&fallback_index) = task_migrations.last() else {
             return self.reject_audited(
                 &device.tenant_id,
                 actor,
@@ -5031,6 +5063,10 @@ impl Authority {
                 now,
             );
         };
+        let executing_index =
+            Self::executing_task_index(&self.state, &device.tenant_id, task_id);
+        let executing = executing_index.is_some();
+        let migration_index = executing_index.unwrap_or(fallback_index);
         let approval = self.state.approvals[approval_index].clone();
         let migration = self.state.migrations[migration_index].clone();
         let policy = self
@@ -5067,16 +5103,23 @@ impl Authority {
             )
         };
         if policy.is_none() {
+            let approval_state = approval.state.as_deref();
+            let revoked = approval_state == Some("revoked")
+                || migration.phase == MigrationPhase::Aborted;
+            // Preserve legacy reason priorities: already_answered → revoked
+            // → expired → other non-pending (invalid_state) → stale epoch /
+            // attempt / grant version / option → non-executing. Expiry is
+            // checked before the state gate so a reconciled/expired record
+            // still reports `expired`; the expired writeback only touches
+            // state None/pending so closed states (invalid/revoked) are kept.
             let reject_reason = if approval.answered_option.is_some() {
                 Some("already_answered")
-            } else if approval
-                .state
-                .as_deref()
-                .is_some_and(|state| state != "pending")
-            {
-                Some("invalid_state")
+            } else if revoked {
+                Some("revoked")
             } else if now > approval.expires_at_unix_ms {
                 Some("expired")
+            } else if approval_state.is_some_and(|state| state != "pending") {
+                Some("invalid_state")
             } else if body.execution_epoch != approval.execution_epoch
                 || body.execution_epoch != migration.owner.execution_epoch
             {
@@ -5089,17 +5132,48 @@ impl Authority {
                 Some("stale_grant_version")
             } else if !approval.options.iter().any(|option| option.option_id == body.option_id) {
                 Some("unknown_option")
+            } else if !executing {
+                Some("invalid_state")
             } else {
                 None
             };
             if let Some(reason) = reject_reason {
+                let details = if reason == "invalid_state" {
+                    json!({"state": approval.state})
+                } else {
+                    Value::Null
+                };
+                let error = reject_answer(reason, details);
+                if reason == "expired" {
+                    let mut candidate = self.state.clone();
+                    if approval.state.as_deref().is_none()
+                        || approval.state.as_deref() == Some("pending")
+                    {
+                        candidate.approvals[approval_index].state = Some("expired".to_owned());
+                        candidate.approvals[approval_index].decision_kind =
+                            Some("expired".to_owned());
+                    }
+                    Self::audit_push(
+                        &mut candidate,
+                        &device.tenant_id,
+                        actor,
+                        Some(task_id),
+                        Some(&migration.migration_id),
+                        "answer_approval",
+                        AuditOutcome::Rejected(error.code.clone()),
+                        error.message.clone(),
+                        now,
+                    );
+                    self.commit_state(candidate)?;
+                    return Err(error);
+                }
                 return self.reject_audited(
                     &device.tenant_id,
                     actor,
                     Some(task_id),
                     Some(&migration.migration_id),
                     "answer_approval",
-                    reject_answer(reason, Value::Null),
+                    error,
                     now,
                 );
             }
@@ -5336,11 +5410,14 @@ impl Authority {
             );
         }
         // Only pending records (explicit M1 pending or legacy state=None
-        // unanswered) may be answered. Records closed by restart
-        // reconciliation (e.g. invalid) or otherwise non-pending must be
-        // rejected explicitly instead of falling through to lease issuance.
-        if approval.state.as_deref() != Some("pending")
-            && !(approval.state.is_none() && approval.answered_option.is_none())
+        // unanswered) owned by the task's current executing migration may be
+        // answered. Records closed by restart reconciliation (e.g. invalid),
+        // otherwise non-pending, or with no executing migration (an
+        // uncommitted/aborted task) must be rejected explicitly instead of
+        // falling through to lease issuance.
+        if !executing
+            || (approval.state.as_deref() != Some("pending")
+                && !(approval.state.is_none() && approval.answered_option.is_none()))
         {
             let state = approval.state.clone();
             return self.reject_candidate(
