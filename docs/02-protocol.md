@@ -67,7 +67,11 @@ Rust crate 版本另行管理。共同使用 Rust 类型并不能替代 wire 兼
 | `GET /v1/tasks/{id}/events` | SSE 与持久事件重放 |
 | `POST /v1/tasks/{id}/messages` | 发送新的用户消息 |
 | `POST /v1/tasks/{id}/cancel` | 请求取消，不等于已经确认停止 |
+| `GET /v1/tasks/{id}/approvals` | 只读查询未关闭 pending 审批队列（支持 `?attempt_id=` 过滤，跨租户返回 404） |
+| `POST /v1/tasks/{id}/approvals/batch-answer` | 次日批量作答（最多 64 条；逐条独立经单条作答门校验/幂等提交，部分失败逐项显式回报） |
 | `POST /v1/tasks/{id}/approvals/{approval}/answer` | 带版本和范围的审批回答 |
+| `GET /v1/alerts` | 只读查询持久化失败次日可见告警队列（`blocked=true` 时仍可读） |
+| `POST /v1/alerts/{id}/ack` | 幂等确认持久化失败告警（不清除 `blocked` 锁存） |
 | `GET /v1/tasks/{id}/attempts/{attempt}/barrier` | 查询撤销屏障（draining / drained / unknown_effect_escalated） |
 | `POST /v1/tasks/{id}/lease-timeout-sweep` | 触发执行租约与待决审批的到期扫描（超时转未知效果复核） |
 | `POST /v1/migrations/{id}/grant` | 签发绑定迁移/策略/TTL 的预执行 grant |
@@ -82,6 +86,8 @@ Rust crate 版本另行管理。共同使用 Rust 类型并不能替代 wire 兼
 M1 实跑在 Controller 实现中新增的内部 Runner 路由（仅供已认证 Runner，不对外暴露）：`POST /internal/runners/{id}/approvals`、`POST /internal/runners/{id}/leases/{lease}/begin`、`POST /internal/runners/{id}/leases/{lease}/settle`。完整外部/内部路由表与 `/v1/capabilities` 输出以 `crates/evoremote-controller/src/daemon.rs` 的 `EXTERNAL_ROUTES` / `INTERNAL_RUNNER_ROUTES` 为准；审批/租约语义与验收见 [docs/17](17-m1-approval-semantics.md) 与 [docs/19](19-m1-run-report.md)。
 
 M3-A 生产化扩展在现有 Controller 上新增只读 `GET /v1/observability` 路由（与 `GET /v1/audit` 一样按已认证设备令牌的租户作用域返回，不暴露跨租户聚合），并在 `POST /v1/migrations` 与 `POST /v1/tasks/{id}/reverse-migrations` 准入路径上返回 429 `quota_exceeded`（拒绝落审计；反向迁移准入额外把仍处于 `Resumed` 的源迁移计为占用 1，见 [docs/20](20-m3-production-expansion.md)）。观测字段、配额策略、部署清单 schema 与验收见 [docs/20](20-m3-production-expansion.md)。
+
+M2 Controller 硬化在现有外部路由上新增：`GET /v1/tasks/{id}/approvals`、`POST /v1/tasks/{id}/approvals/batch-answer`（`BatchAnswerApprovalsBody`，单批上限 `MAX_BATCH_APPROVAL_ANSWERS = 64`）、`GET /v1/alerts`、`POST /v1/alerts/{id}/ack`（`AcknowledgeAlertBody`），并引入服务器侧策略 ceiling 模型（`Authority::register_policy_ceiling`；仅限运维/服务器配置，不可由包声明调用）。详情与未验证边界见 [docs/23](23-m2-controller-hardening.md)。
 
 文件接口接受逻辑 artifact ID，不开放任意宿主绝对路径读取。服务器仍需在实际访问时校验任务授权、对象身份/版本及路径边界。
 
