@@ -1,0 +1,15 @@
+{
+  "matches": [
+    {
+      "artifact": {
+        "name": "openssl",
+        "version": "3.0.11"
+      },
+      "vulnerability": {
+        "id": "CVE-2024-9999",
+        "severity": "Critical"
+      },
+      "matchDetails": []
+    }
+  ]
+}

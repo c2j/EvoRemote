@@ -1,0 +1,7 @@
+supply-chain --self-test                             expect=0 got=0  ok
+supply-chain good+strict => pending(2)               expect=2 got=2  ok
+supply-chain good+sig-optional => pass(0)            expect=0 got=0  ok
+supply-chain bad-vuln => fail(1)                     expect=1 got=1  ok
+supply-chain missing record => usage(64)             expect=64 got=64  ok
+mars-egress --self-test                              expect=0 got=0  ok
+mars-egress --validate-config                        expect=0 got=0  ok

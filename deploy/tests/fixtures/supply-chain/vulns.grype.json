@@ -1,0 +1,15 @@
+{
+  "matches": [
+    {
+      "artifact": {
+        "name": "libc6",
+        "version": "2.36-9"
+      },
+      "vulnerability": {
+        "id": "CVE-2024-0000",
+        "severity": "Low"
+      },
+      "matchDetails": []
+    }
+  ]
+}

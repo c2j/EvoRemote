@@ -1,0 +1,49 @@
+{
+  "generated_by": "deploy/tests/run-m2-gates-self-tests.sh",
+  "total": 7,
+  "failed": 0,
+  "cases": [
+    {
+      "name": "supply-chain --self-test",
+      "expected": "0",
+      "got": "0",
+      "pass": true
+    },
+    {
+      "name": "supply-chain good+strict => pending(2)",
+      "expected": "2",
+      "got": "2",
+      "pass": true
+    },
+    {
+      "name": "supply-chain good+sig-optional => pass(0)",
+      "expected": "0",
+      "got": "0",
+      "pass": true
+    },
+    {
+      "name": "supply-chain bad-vuln => fail(1)",
+      "expected": "1",
+      "got": "1",
+      "pass": true
+    },
+    {
+      "name": "supply-chain missing record => usage(64)",
+      "expected": "64",
+      "got": "64",
+      "pass": true
+    },
+    {
+      "name": "mars-egress --self-test",
+      "expected": "0",
+      "got": "0",
+      "pass": true
+    },
+    {
+      "name": "mars-egress --validate-config",
+      "expected": "0",
+      "got": "0",
+      "pass": true
+    }
+  ]
+}

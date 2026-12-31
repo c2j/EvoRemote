@@ -1,0 +1,19 @@
+{
+  "spdxVersion": "SPDX-2.3",
+  "dataLicense": "CC0-1.0",
+  "SPDXID": "SPDXRef-DOCUMENT",
+  "name": "evoremote-rust-bookworm",
+  "documentNamespace": "https://evoremote.example/sbom/evoremote-rust-bookworm",
+  "creationInfo": {
+    "created": "2026-12-31T00:00:00Z",
+    "creators": ["Tool: syft-1.0.0"]
+  },
+  "packages": [
+    {
+      "name": "debian-bookworm",
+      "SPDXID": "SPDXRef-Package-base",
+      "versionInfo": "12",
+      "downloadLocation": "NOASSERTION"
+    }
+  ]
+}

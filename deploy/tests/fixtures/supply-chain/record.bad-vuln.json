@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "image": {
+    "name": "evoremote-rust",
+    "tag": "bookworm"
+  },
+  "image_digest": "sha256:abababababababababababababababababababababababababababababababab",
+  "digest_evidence": {
+    "kind": "attestation",
+    "ref": "digest.attest.json",
+    "source": "registry"
+  },
+  "signatures": [
+    {
+      "kind": "cosign_detached",
+      "ref": "sig.cosign.sig"
+    }
+  ],
+  "sbom": {
+    "ref": "sbom.spdx.json",
+    "format": "spdx",
+    "artifact_ref": "sha256:abababababababababababababababababababababababababababababababab",
+    "artifact_ref_kind": "image_digest"
+  },
+  "vulnerabilities": {
+    "ref": "vulns.bad.grype.json",
+    "scanner": "grype"
+  }
+}

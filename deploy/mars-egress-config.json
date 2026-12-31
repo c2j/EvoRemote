@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "gate_id": "m2-egress-mars-v1",
+  "probe_script_ref": "experiments/m1/egress-whitelist/probe_egress.py",
+  "probe_script_sha256": "sha256:65740899503693d5f78d7adba023a97c8b9724822271ebc6473696ef4000aae5",
+  "whitelist_ref": "experiments/m1/egress-whitelist/whitelist.m1-isolated.json",
+  "expect_policy_digest": "sha256:02f1905d3d225b4a0e9548bc21ffcd71cc560d3d02746f5a0fe810a3a51f5871",
+  "expect_config_sha256": "453647db116029c1b35bd7563fccc7f879d9ca8e6b4b215a39db02e202d6691d",
+  "deployment": {
+    "target": "mars_real_machine",
+    "real_host": false,
+    "enforcement_point": "TODO: describe the real Mars production enforcement point (host nftables/iptables/network-policy) that default-denies container egress",
+    "resolver_host": "TODO: real Mars container-internal resolver. If != 127.0.0.11, update probe code baseline + recompute pins + re-review (docs/18 rev 7)"
+  },
+  "attestation": {
+    "status": "pending_mars",
+    "attested_by": null,
+    "notes": "M1 isolated-container run is evidence for Gate 3 partial coverage only; a Mars real-machine run is required before this gate records PASS."
+  }
+}

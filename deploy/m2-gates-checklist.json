@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "checklist_id": "m2-security-gates",
+  "title": "M2 pre-production security gates (threat model / secret scope / egress / supply-chain)",
+  "as_of_baseline": "origin/main cd6a571",
+  "doc_ref": "docs/24-m2-security-gates.md",
+  "gates": {
+    "gate1_threat_model": {
+      "title": "Threat model finalization (docs/01 §10.2)",
+      "status": "finalized_document_only",
+      "trust_levels": [
+        "user_code / agent / plugin / mcp / image_builder / runner / control_plane"
+      ],
+      "residual_risks_listed": true,
+      "container_isolation_evaluated": "gvisor_kata_not_yet_measured",
+      "note": "Document-enumerated trust levels, threats and residual risks are final as a paper gate only; gVisor/Kata/UVM isolation is NOT measured yet and is listed as an open residual risk, not as accepted."
+    },
+    "gate2_secret_scope": {
+      "title": "Secret injection scope control table",
+      "status": "finalized_document_only",
+      "injectable_ref_types": [
+        "provider_api_key",
+        "git_test_token"
+      ],
+      "authority_split": "source_side_packaging_reference / server_side_resolution_injection",
+      "prohibited": [
+        "no_secret_values_in_manifest",
+        "no_secret_values_in_logs_or_command_lines",
+        "no_secret_values_in_approval_dto",
+        "no_whole_home_copy",
+        "no_physical_credential_migration"
+      ],
+      "aligned_with": "docs/12 (Secret Service semantics) + docs/02 §9 + docs/14 §2 gap-4",
+      "note": "Scope is documented and aligned with docs/12; server-side Runner/toolhost secret-ref resolution and injection code is NOT yet implemented (product wiring gap)."
+    },
+    "gate3_egress": {
+      "title": "Network egress enforcement boundary + Mars re-verification",
+      "status": "partial_isolated_container_only",
+      "enforced": [
+        "isolated_container_enforcement_point (iptables/ip6tables + SNI passthrough proxy)"
+      ],
+      "not_enforced": [
+        "mars_real_host_production_enforcement_point",
+        "transparent_proxy_detection",
+        "icmpv6_and_other_icmp_types",
+        "dns_tunnel_content"
+      ],
+      "probe_script": "experiments/m1/egress-whitelist/probe_egress.py",
+      "deploy_gate": "deploy/mars-egress-probe.py",
+      "deploy_config": "deploy/mars-egress-config.json",
+      "mars_required": true,
+      "note": "M1 isolated-container two-phase run passed (28 cases: 4 allow/DNS + 24 deny); this is NOT a Mars real-machine run. deploy/mars-egress-probe.py normalizes PASS only for a Mars real-machine + Owner attestation; container substitute normalizes to PENDING."
+    },
+    "gate4_supply_chain": {
+      "title": "Image supply-chain gate (digest/signature/SBOM/vulnerability)",
+      "status": "gate_script_offline_only",
+      "digest_pin_precedent": "docs/09 §1 evoremote-rust:bookworm digest pin (content addressing only)",
+      "signature_verification": "offline_detached_blob_when_key_present; registry signature NOT yet verified",
+      "sbom_generation": "not_yet_generated_for_production_image",
+      "vulnerability_scan": "not_yet_run_against_production_image",
+      "fail_closed_rules": [
+        "no_digest -> FAIL",
+        "malformed_digest -> FAIL",
+        "signature_required_but_missing -> FAIL",
+        "signature_unverifiable_offline -> PENDING (never PASS)",
+        "no_sbom -> FAIL",
+        "sbom_schema_or_artifact_mismatch -> FAIL",
+        "unknown_scanner_or_over_threshold -> FAIL"
+      ],
+      "gate_script": "deploy/supply-chain-gate.py",
+      "example_config": "deploy/supply-chain-gate-config.example.json",
+      "note": "The gate predicate/script and offline fixtures are delivered; no real production image signature, SBOM or vulnerability scan has been produced or verified yet. digest pin alone (docs/09) does not satisfy the signature/SBOM/vuln requirements."
+    }
+  }
+}
