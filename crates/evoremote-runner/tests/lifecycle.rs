@@ -225,6 +225,8 @@ fn permission_modes_auto_approve_and_fail_closed_are_audited_and_enforced() {
     let allow_dir = env.dir.join("runner-allow");
     let mut allow_config = runner_config(addr, &allow_flow, allow_dir, env.runner_clock());
     allow_config.permission_mode = PermissionMode::AutoApprove;
+    allow_config.controller_approval =
+        Some(evoremote_runner::ControllerApprovalConfig::legacy_local_auto_approve_for_tests());
     let mut allow_runner = Runner::open(allow_config).expect("open auto-approve runner");
     let allow_info = match allow_runner
         .begin_attempt(begin_request(&allow_flow))

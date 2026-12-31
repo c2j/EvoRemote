@@ -1765,7 +1765,11 @@ impl RunnerStore {
             .cloned()
     }
 
-    pub fn has_unresolved_pending_approval(&self, attempt_id: &AttemptId) -> bool {
+    pub fn has_unresolved_pending_approval(
+        &self,
+        attempt_id: &AttemptId,
+        execution_epoch: u64,
+    ) -> bool {
         let now = (self.clock)();
         self.inner
             .lock()
@@ -1775,6 +1779,7 @@ impl RunnerStore {
             .iter()
             .any(|record| {
                 &record.attempt_id == attempt_id
+                    && record.execution_epoch == execution_epoch
                     && record.state == "pending"
                     && now <= record.expires_at_unix_ms
             })
@@ -1957,7 +1962,9 @@ impl RunnerStore {
             }
         }
 
-        // 2. Reconcile issued and active leases.
+        // 2. Reconcile issued leases (active leases are collected after step 3
+        //    so leases escalated/expired by a timed-out barrier are not also
+        //    sent to Controller settle(unknown)).
         for index in 0..candidate.leases.len() {
             let lease_state = candidate.leases[index].state.clone();
             let lease_id = candidate.leases[index].lease_id.clone();
@@ -1992,8 +1999,6 @@ impl RunnerStore {
                         .push((lease_id, reason.to_string()));
                     changed = true;
                 }
-            } else if lease_state == "active" {
-                report.active_leases_needing_settle.push(lease_id);
             }
         }
 
@@ -2040,6 +2045,7 @@ impl RunnerStore {
                 changed = true;
             } else if now >= deadline {
                 let mut review_ids = candidate.barriers[index].unknown_effect_review_ids.clone();
+                let mut escalated_leases: Vec<(String, String)> = Vec::new();
                 for lease_id in &remaining {
                     let review_id = format!("rev-{barrier_id}-{lease_id}");
                     if !review_ids.contains(&review_id) {
@@ -2051,8 +2057,32 @@ impl RunnerStore {
                         .find(|item| &item.lease_id == lease_id && item.state != "settled")
                     {
                         lease.state = "expired".to_string();
-                        lease.unknown_effect_review_id = Some(review_id);
+                        lease.unknown_effect_review_id = Some(review_id.clone());
+                        escalated_leases.push((lease_id.clone(), review_id));
                     }
+                }
+                for (lease_id, review_id) in escalated_leases {
+                    push_audit(
+                        &mut candidate,
+                        Some(attempt_id.clone()),
+                        "lease_reconcile",
+                        "escalated:expired",
+                        format!(
+                            "{lease_id} escalated on barrier {barrier_id} timeout; review={review_id}"
+                        ),
+                        now,
+                    );
+                    push_event_record(
+                        &mut candidate,
+                        Some(attempt_id.clone()),
+                        "lease_unknown_effect_escalated",
+                        serde_json::json!({
+                            "barrier_id": barrier_id,
+                            "lease_id": lease_id,
+                            "unknown_effect_review_id": review_id,
+                        }),
+                        now,
+                    );
                 }
                 candidate.barriers[index].pending_lease_ids = remaining;
                 candidate.barriers[index].state = "unknown_effect_escalated".to_string();
@@ -2082,8 +2112,18 @@ impl RunnerStore {
                 escalated_any = true;
                 changed = true;
             } else {
-                candidate.barriers[index].pending_lease_ids = remaining;
+                if candidate.barriers[index].pending_lease_ids != remaining {
+                    candidate.barriers[index].pending_lease_ids = remaining;
+                    changed = true;
+                }
                 report.draining_barriers.push(barrier_id);
+            }
+        }
+
+        // Collect remaining `active` leases (excluding any already expired/escalated above).
+        for lease in &candidate.leases {
+            if lease.state == "active" {
+                report.active_leases_needing_settle.push(lease.lease_id.clone());
             }
         }
 

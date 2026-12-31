@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::client::{ControllerClient, LeaseBeginView, LeaseSettleView, LeaseView};
 use crate::effects::{ApplyError, EffectGate};
-use crate::error::RunnerError;
+use crate::error::{EffectError, RunnerError};
 use crate::fsutil::{resolve_workspace_path, sha256_prefixed};
 use crate::runtime::RuntimeState;
 use crate::state::{
@@ -106,15 +106,15 @@ impl LeaseSettlement {
 }
 
 /// Configuration for Controller-enforced approvals on M1/M2 profiles.
-/// Local `PermissionMode::AutoApprove` is forbidden when
-/// `allow_local_auto_approve` is `false` (the default).
+/// Local `PermissionMode::AutoApprove` is forbidden unless
+/// `allow_local_auto_approve` is explicitly `true` (legacy/test-only opt-in).
+/// Execution lease begin is always required on `ControllerEnforced` paths.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControllerApprovalConfig {
     pub grant_version: u64,
     pub policy_version: Option<u64>,
     pub policy_digest: Option<String>,
     pub approval_ttl_ms: u64,
-    pub require_lease_begin: bool,
     pub allow_local_auto_approve: bool,
 }
 
@@ -129,8 +129,19 @@ impl ControllerApprovalConfig {
             policy_version: Some(policy_version),
             policy_digest: Some(policy_digest.into()),
             approval_ttl_ms: 300_000,
-            require_lease_begin: true,
             allow_local_auto_approve: false,
+        }
+    }
+
+    /// Explicit opt-in for legacy/test-only local `PermissionMode::AutoApprove`.
+    /// Must never be used for M1/M2 controller-enforced profiles.
+    pub fn legacy_local_auto_approve_for_tests() -> Self {
+        Self {
+            grant_version: 1,
+            policy_version: None,
+            policy_digest: None,
+            approval_ttl_ms: 300_000,
+            allow_local_auto_approve: true,
         }
     }
 }
@@ -235,6 +246,7 @@ pub struct ToolHost {
     pub controller_approval: Option<ControllerApprovalConfig>,
     terminal_effects: Arc<Mutex<BTreeMap<String, OperationId>>>,
     approval_seq: Arc<Mutex<u64>>,
+    answer_consume_lock: Arc<Mutex<()>>,
     lifecycle: LifecycleHandle,
 }
 
@@ -259,6 +271,7 @@ impl ToolHost {
             controller_approval: None,
             terminal_effects: Arc::new(Mutex::new(BTreeMap::new())),
             approval_seq: Arc::new(Mutex::new(0)),
+            answer_consume_lock: Arc::new(Mutex::new(())),
             lifecycle: Arc::new((Mutex::new(HostLifecycle::default()), Condvar::new())),
         }
     }
@@ -269,6 +282,12 @@ impl ToolHost {
     }
 
     fn ensure_effects_allowed(&self) -> Result<(), RpcError> {
+        if self.store.blocked() {
+            return Err(RpcError::new(
+                -32000,
+                "effect_error:persistence_blocked: local store persistence is blocked",
+            ));
+        }
         if let Some(attempt) = self.store.attempt() {
             match attempt.state {
                 RuntimeState::Running => Ok(()),
@@ -287,6 +306,20 @@ impl ToolHost {
         } else {
             Ok(())
         }
+    }
+
+    fn settle_active_lease_for_effect(
+        &self,
+        settlement: LeaseSettlement,
+    ) -> Result<(), RpcError> {
+        if self.permission_mode != PermissionMode::ControllerEnforced {
+            return Ok(());
+        }
+        let Some(active) = self.store.active_lease_for_attempt(&self.ctx.attempt_id) else {
+            return Ok(());
+        };
+        self.settle_active_lease(&active.lease_id, settlement)
+            .map(|_| ())
     }
 
     fn next_approval_id(&self, tool_call: &Value) -> (ApprovalId, IdempotencyKey) {
@@ -489,6 +522,7 @@ impl ToolHost {
             .fs_write(&self.ctx, &self.workspace, &relative, content.as_bytes())
         {
             Ok((outcome, record)) => {
+                self.settle_active_lease_for_effect(LeaseSettlement::Applied)?;
                 self.emit_event(
                     "fs_write",
                     json!({
@@ -501,10 +535,24 @@ impl ToolHost {
                 );
                 Ok(Value::Null)
             }
-            Err(err) => Err(RpcError::new(
-                -32000,
-                format!("effect_error:{}: {}", err.code(), err.message()),
-            )),
+            Err(err) => {
+                let settlement = classify_effect_error_settlement(&err);
+                if let Err(settle_err) = self.settle_active_lease_for_effect(settlement) {
+                    return Err(RpcError::new(
+                        -32000,
+                        format!(
+                            "effect_error:{}: {} (lease_settle_failed: {})",
+                            err.code(),
+                            err.message(),
+                            settle_err.message
+                        ),
+                    ));
+                }
+                Err(RpcError::new(
+                    -32000,
+                    format!("effect_error:{}: {}", err.code(), err.message()),
+                ))
+            }
         }
     }
 
@@ -646,6 +694,7 @@ impl ToolHost {
             });
         match result {
             Ok((handle, record)) => {
+                self.settle_active_lease_for_effect(LeaseSettlement::Applied)?;
                 self.emit_event(
                     "terminal_spawned",
                     json!({
@@ -658,10 +707,24 @@ impl ToolHost {
                 );
                 Ok(json!({"terminalId": handle.terminal_id}))
             }
-            Err(err) => Err(RpcError::new(
-                -32000,
-                format!("effect_error:{}: {}", err.code(), err.message()),
-            )),
+            Err(err) => {
+                let settlement = classify_effect_error_settlement(&err);
+                if let Err(settle_err) = self.settle_active_lease_for_effect(settlement) {
+                    return Err(RpcError::new(
+                        -32000,
+                        format!(
+                            "effect_error:{}: {} (lease_settle_failed: {})",
+                            err.code(),
+                            err.message(),
+                            settle_err.message
+                        ),
+                    ));
+                }
+                Err(RpcError::new(
+                    -32000,
+                    format!("effect_error:{}: {}", err.code(), err.message()),
+                ))
+            }
         }
     }
 
@@ -913,18 +976,19 @@ impl ToolHost {
             return self.handle_controller_permission(params);
         }
         if self.permission_mode == PermissionMode::AutoApprove
-            && self
+            && !self
                 .controller_approval
                 .as_ref()
-                .is_some_and(|cfg| !cfg.allow_local_auto_approve)
+                .is_some_and(|cfg| cfg.allow_local_auto_approve)
         {
-            let _ = self.store.record_audit(
-                Some(self.ctx.attempt_id.clone()),
-                "permission",
-                "rejected:local_auto_approve_forbidden",
-                "local AutoApprove is forbidden for M1/M2 controller-enforced profiles"
-                    .to_string(),
-            );
+            self.store
+                .record_audit(
+                    Some(self.ctx.attempt_id.clone()),
+                    "permission",
+                    "rejected:local_auto_approve_forbidden",
+                    "local AutoApprove is forbidden without explicit legacy opt-in".to_string(),
+                )
+                .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
             return Ok(json!({
                 "outcome": {
                     "outcome": "cancelled",
@@ -1024,25 +1088,28 @@ impl ToolHost {
         Ok(response)
     }
 
-    fn parse_approval_scope(&self, params: &Value, tool_call: &Value) -> ApprovalScope {
-        if let Some(scope_value) = params.get("scope") {
-            if let Ok(scope) = serde_json::from_value::<ApprovalScope>(scope_value.clone()) {
-                return scope;
-            }
-        }
+    fn parse_approval_scope(
+        &self,
+        params: &Value,
+        tool_call: &Value,
+    ) -> Result<ApprovalScope, String> {
         let raw_class = tool_call
             .get("toolClass")
             .or_else(|| tool_call.get("kind"))
             .and_then(Value::as_str)
-            .unwrap_or("fs_write");
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing_tool_class".to_string())?;
         let mapped = match raw_class {
             "edit" | "write" | "fs_write" => "fs_write",
+            "read" | "fs_read" => "fs_read",
             "execute" | "bash" | "terminal" => "terminal",
             "network" | "fetch" => "network",
-            other => other,
+            "browser" => "browser",
+            _ => return Err("unknown_tool_class".to_string()),
         };
-        let tool_class = ToolClass::new(mapped)
-            .unwrap_or_else(|_| ToolClass::new("fs_write").expect("valid tool class"));
+        let tool_class =
+            ToolClass::new(mapped).map_err(|_| "unknown_tool_class".to_string())?;
         let logical_path_prefix = tool_call
             .get("logicalPathPrefix")
             .or_else(|| tool_call.get("path"))
@@ -1050,10 +1117,18 @@ impl ToolHost {
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .map(str::to_string);
-        ApprovalScope {
+        let derived = ApprovalScope {
             tool_class,
             logical_path_prefix,
+        };
+        if let Some(scope_value) = params.get("scope") {
+            let supplied = serde_json::from_value::<ApprovalScope>(scope_value.clone())
+                .map_err(|_| "invalid_supplied_scope".to_string())?;
+            if supplied != derived {
+                return Err("scope_override_rejected".to_string());
+            }
         }
+        Ok(derived)
     }
 
     fn parse_approval_options(&self, params: &Value) -> Vec<ApprovalOption> {
@@ -1137,6 +1212,40 @@ impl ToolHost {
         begin_idempotency_key: Option<String>,
         settle_idempotency_key: Option<String>,
     ) -> Result<(), RunnerError> {
+        if let Some(existing) = self.store.lease(&lease.lease_id) {
+            if is_terminal_lease_state(&existing.state) && !is_terminal_lease_state(&lease.state) {
+                return Err(RunnerError::Protocol(format!(
+                    "refusing to overwrite terminal lease {} state={} with {}",
+                    lease.lease_id, existing.state, lease.state
+                )));
+            }
+            let merged_begin_key = begin_idempotency_key.or(existing.begin_idempotency_key);
+            let merged_settle_key = settle_idempotency_key.or(existing.settle_idempotency_key);
+            return self.store.upsert_lease(LeaseTrackingRecord {
+                lease_id: lease.lease_id.clone(),
+                approval_id: lease.approval_id.clone(),
+                task_id: lease.task_id.clone(),
+                migration_id: lease.migration_id.clone(),
+                attempt_id: lease.attempt_id.clone(),
+                execution_epoch: lease.execution_epoch,
+                grant_id: lease.grant_id.clone(),
+                grant_version: lease.grant_version,
+                policy_version: lease.policy_version,
+                policy_digest: lease.policy_digest.clone(),
+                option_id: lease.option_id.clone(),
+                option_fingerprint: lease.option_fingerprint.clone(),
+                fence_token: lease.fence_token,
+                state: lease.state.clone(),
+                settlement: lease.settlement.clone(),
+                expires_at_unix_ms: lease.expires_at_unix_ms,
+                begun_at_unix_ms: lease.begun_at_unix_ms,
+                settled_at_unix_ms: lease.settled_at_unix_ms,
+                revoke_requested_at_unix_ms: lease.revoke_requested_at_unix_ms,
+                unknown_effect_review_id: lease.unknown_effect_review_id.clone(),
+                begin_idempotency_key: merged_begin_key,
+                settle_idempotency_key: merged_settle_key,
+            });
+        }
         self.store.upsert_lease(LeaseTrackingRecord {
             lease_id: lease.lease_id.clone(),
             approval_id: lease.approval_id.clone(),
@@ -1169,7 +1278,25 @@ impl ToolHost {
         })?;
         let tool_call = params.get("toolCall").cloned().unwrap_or(Value::Null);
         let options = self.parse_approval_options(params);
-        let scope = self.parse_approval_scope(params, &tool_call);
+        let scope = match self.parse_approval_scope(params, &tool_call) {
+            Ok(scope) => scope,
+            Err(reason) => {
+                self.store
+                    .record_audit(
+                        Some(self.ctx.attempt_id.clone()),
+                        "approval_scope",
+                        &format!("rejected:{reason}"),
+                        format!("rejected toolCall scope derivation: {reason}"),
+                    )
+                    .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
+                return Ok(json!({
+                    "outcome": {
+                        "outcome": "cancelled",
+                        "reason": reason,
+                    }
+                }));
+            }
+        };
         let description = tool_call
             .get("title")
             .or_else(|| tool_call.get("description"))
@@ -1200,11 +1327,18 @@ impl ToolHost {
             .and_then(Value::as_u64)
             .unwrap_or_else(|| now.saturating_add(cfg.approval_ttl_ms));
 
-        if self
+        if let Err(err) = self
             .store
             .transition_attempt(&self.ctx.attempt_id, RuntimeState::WaitingApproval)
-            .is_err()
         {
+            if matches!(
+                err,
+                RunnerError::Persistence(_) | RunnerError::PersistenceBlocked
+            ) {
+                return Err(RpcError::internal(format!(
+                    "waiting_approval_persist_failed: {err}"
+                )));
+            }
             return Ok(json!({
                 "outcome": {
                     "outcome": "cancelled",
@@ -1260,17 +1394,23 @@ impl ToolHost {
                 tracking.last_error = Some(err.code.clone());
                 tracking.updated_at_unix_ms = self.store.now();
                 if err.is_transport() || err.is_frozen_response() {
-                    let _ = self.store.upsert_approval(tracking);
-                    let _ = self.store.freeze_locally(&format!(
-                        "controller_approval_unreachable:{}",
-                        err.code
-                    ));
-                    let _ = self.store.record_audit(
-                        Some(self.ctx.attempt_id.clone()),
-                        "approval_create",
-                        &format!("frozen:{}", err.code),
-                        err.message,
-                    );
+                    self.store
+                        .upsert_approval(tracking)
+                        .map_err(|e| RpcError::internal(format!("approval_persist_failed: {e}")))?;
+                    self.store
+                        .freeze_locally(&format!(
+                            "controller_approval_unreachable:{}",
+                            err.code
+                        ))
+                        .map_err(|e| RpcError::internal(format!("freeze_persist_failed: {e}")))?;
+                    self.store
+                        .record_audit(
+                            Some(self.ctx.attempt_id.clone()),
+                            "approval_create",
+                            &format!("frozen:{}", err.code),
+                            err.message,
+                        )
+                        .map_err(|e| RpcError::internal(format!("audit_persist_failed: {e}")))?;
                     return Ok(json!({
                         "outcome": {
                             "outcome": "cancelled",
@@ -1286,21 +1426,29 @@ impl ToolHost {
                     _ => "rejected".to_string(),
                 };
                 tracking.decision_kind = Some("rejected".to_string());
-                let _ = self.store.upsert_approval(tracking);
-                let _ = self.store.record_audit(
-                    Some(self.ctx.attempt_id.clone()),
-                    "approval_create",
-                    &format!("rejected:{}", err.code),
-                    err.message,
-                );
+                self.store
+                    .upsert_approval(tracking)
+                    .map_err(|e| RpcError::internal(format!("approval_persist_failed: {e}")))?;
+                self.store
+                    .record_audit(
+                        Some(self.ctx.attempt_id.clone()),
+                        "approval_create",
+                        &format!("rejected:{}", err.code),
+                        err.message,
+                    )
+                    .map_err(|e| RpcError::internal(format!("audit_persist_failed: {e}")))?;
                 if matches!(err.code.as_str(), "service_blocked" | "persistence_failed") {
-                    let _ = self
-                        .store
-                        .transition_attempt(&self.ctx.attempt_id, RuntimeState::Blocked);
+                    self.store
+                        .transition_attempt(&self.ctx.attempt_id, RuntimeState::Blocked)
+                        .map_err(|e| {
+                            RpcError::internal(format!("transition_persist_failed: {e}"))
+                        })?;
                 } else {
-                    let _ = self
-                        .store
-                        .transition_attempt(&self.ctx.attempt_id, RuntimeState::Running);
+                    self.store
+                        .transition_attempt(&self.ctx.attempt_id, RuntimeState::Running)
+                        .map_err(|e| {
+                            RpcError::internal(format!("transition_persist_failed: {e}"))
+                        })?;
                 }
                 return Ok(json!({
                     "outcome": {
@@ -1383,9 +1531,9 @@ impl ToolHost {
                     }));
                 }
             };
-            let _ = self
-                .store
-                .transition_attempt(&self.ctx.attempt_id, RuntimeState::Running);
+            self.store
+                .transition_attempt(&self.ctx.attempt_id, RuntimeState::Running)
+                .map_err(|err| RpcError::internal(format!("transition_persist_failed: {err}")))?;
             self.emit_event(
                 "approval_resolved",
                 json!({
@@ -1441,16 +1589,20 @@ impl ToolHost {
         tracking.last_error = Some(reason.to_string());
         tracking.updated_at_unix_ms = self.store.now();
         let approval_id = tracking.approval_id.clone();
-        let _ = self.store.upsert_approval(tracking);
-        let _ = self.store.record_audit(
-            Some(self.ctx.attempt_id.clone()),
-            "approval_verify",
-            &format!("rejected:{reason}"),
-            detail.to_string(),
-        );
-        let _ = self
-            .store
-            .transition_attempt(&self.ctx.attempt_id, RuntimeState::Running);
+        self.store
+            .upsert_approval(tracking)
+            .map_err(|err| RpcError::internal(format!("approval_persist_failed: {err}")))?;
+        self.store
+            .record_audit(
+                Some(self.ctx.attempt_id.clone()),
+                "approval_verify",
+                &format!("rejected:{reason}"),
+                detail.to_string(),
+            )
+            .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
+        self.store
+            .transition_attempt(&self.ctx.attempt_id, RuntimeState::Running)
+            .map_err(|err| RpcError::internal(format!("transition_persist_failed: {err}")))?;
         Ok(json!({
             "outcome": {
                 "outcome": "cancelled",
@@ -1462,9 +1614,34 @@ impl ToolHost {
 
     /// Begin an issued execution lease on the Controller before any side effect
     /// starts. Persists the lease locally before and after the Controller call.
+    /// Never resurrects a locally settled/expired/revoked/invalid lease.
     pub fn begin_tracked_lease(&self, lease: &LeaseView) -> Result<LeaseBeginView, RpcError> {
-        let begin_key = IdempotencyKey::new(format!("begin-{}", lease.lease_id))
-            .unwrap_or_else(|_| IdempotencyKey::new("begin-lease").expect("valid key"));
+        if let Some(existing) = self.store.lease(&lease.lease_id) {
+            if is_terminal_lease_state(&existing.state) {
+                self.store
+                    .record_audit(
+                        Some(self.ctx.attempt_id.clone()),
+                        "lease_begin",
+                        &format!("rejected:lease_terminal_{}", existing.state),
+                        format!(
+                            "refusing to begin lease {} already in terminal state {}",
+                            lease.lease_id, existing.state
+                        ),
+                    )
+                    .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
+                return Err(RpcError::new(
+                    -32000,
+                    format!("lease_already_{}", existing.state),
+                ));
+            }
+        }
+        let raw_begin_key = format!(
+            "begin-{}-e{}-f{}",
+            lease.lease_id, lease.execution_epoch, lease.fence_token
+        );
+        let begin_key = IdempotencyKey::new(raw_begin_key).map_err(|err| {
+            RpcError::invalid_params(format!("invalid_lease_id_for_begin_key: {err}"))
+        })?;
         self.persist_lease_view(lease, Some(begin_key.as_str().to_string()), None)
             .map_err(|err| RpcError::internal(format!("lease_persist_failed: {err}")))?;
         let body = LeaseBeginBody {
@@ -1477,24 +1654,32 @@ impl ToolHost {
         match self.client.begin_lease(&lease.lease_id, &body) {
             Ok(begun) => {
                 if begun.status != "active" || begun.lease.state != "active" {
-                    let _ = self.store.record_audit(
-                        Some(self.ctx.attempt_id.clone()),
-                        "lease_begin",
-                        "rejected:lease_not_active",
-                        format!("lease {} returned status {}", lease.lease_id, begun.status),
-                    );
+                    self.store
+                        .record_audit(
+                            Some(self.ctx.attempt_id.clone()),
+                            "lease_begin",
+                            "rejected:lease_not_active",
+                            format!("lease {} returned status {}", lease.lease_id, begun.status),
+                        )
+                        .map_err(|err| {
+                            RpcError::internal(format!("audit_persist_failed: {err}"))
+                        })?;
                     return Err(RpcError::new(-32000, "lease_not_active"));
                 }
                 if begun.lease.fence_token != lease.fence_token {
-                    let _ = self.store.record_audit(
-                        Some(self.ctx.attempt_id.clone()),
-                        "lease_begin",
-                        "rejected:fence_mismatch",
-                        format!(
-                            "lease {} fence changed from {} to {}",
-                            lease.lease_id, lease.fence_token, begun.lease.fence_token
-                        ),
-                    );
+                    self.store
+                        .record_audit(
+                            Some(self.ctx.attempt_id.clone()),
+                            "lease_begin",
+                            "rejected:fence_mismatch",
+                            format!(
+                                "lease {} fence changed from {} to {}",
+                                lease.lease_id, lease.fence_token, begun.lease.fence_token
+                            ),
+                        )
+                        .map_err(|err| {
+                            RpcError::internal(format!("audit_persist_failed: {err}"))
+                        })?;
                     return Err(RpcError::new(-32000, "fence_mismatch"));
                 }
                 self.persist_lease_view(
@@ -1503,15 +1688,17 @@ impl ToolHost {
                     None,
                 )
                 .map_err(|err| RpcError::internal(format!("lease_persist_failed: {err}")))?;
-                let _ = self.store.record_audit(
-                    Some(self.ctx.attempt_id.clone()),
-                    "lease_begin",
-                    "applied:active",
-                    format!(
-                        "lease {} active immutable_fence={}",
-                        begun.lease.lease_id, begun.lease.fence_token
-                    ),
-                );
+                self.store
+                    .record_audit(
+                        Some(self.ctx.attempt_id.clone()),
+                        "lease_begin",
+                        "applied:active",
+                        format!(
+                            "lease {} active immutable_fence={}",
+                            begun.lease.lease_id, begun.lease.fence_token
+                        ),
+                    )
+                    .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
                 self.emit_event(
                     "lease_begun",
                     json!({
@@ -1531,21 +1718,24 @@ impl ToolHost {
                     "fence_mismatch" => "revoked".to_string(),
                     _ => updated.state,
                 };
-                let _ = self.persist_lease_view(
+                self.persist_lease_view(
                     &updated,
                     Some(begin_key.as_str().to_string()),
                     None,
-                );
-                let _ = self.store.record_audit(
-                    Some(self.ctx.attempt_id.clone()),
-                    "lease_begin",
-                    &format!("rejected:{}", err.code),
-                    err.message.clone(),
-                );
+                )
+                .map_err(|e| RpcError::internal(format!("lease_persist_failed: {e}")))?;
+                self.store
+                    .record_audit(
+                        Some(self.ctx.attempt_id.clone()),
+                        "lease_begin",
+                        &format!("rejected:{}", err.code),
+                        err.message.clone(),
+                    )
+                    .map_err(|e| RpcError::internal(format!("audit_persist_failed: {e}")))?;
                 if err.is_transport() || err.is_frozen_response() {
-                    let _ = self
-                        .store
-                        .freeze_locally(&format!("controller_lease_begin_failed:{}", err.code));
+                    self.store
+                        .freeze_locally(&format!("controller_lease_begin_failed:{}", err.code))
+                        .map_err(|e| RpcError::internal(format!("freeze_persist_failed: {e}")))?;
                 }
                 Err(RpcError::new(-32000, err.code))
             }
@@ -1554,19 +1744,26 @@ impl ToolHost {
 
     /// Consume a delivered human approval answer for a persisted pending
     /// approval. Enforces exact option/provider-kind, epoch/attempt/grant/
-    /// policy binding, expiry, and `lease.begin` before unfreezing side effects.
+    /// policy binding, expiry, `decision_kind`, terminal lease guard, and
+    /// `lease.begin` before unfreezing side effects.
     pub fn consume_approval_answer(
         &self,
         answer: &ApprovalAnswerDelivery,
     ) -> Result<ConsumedApproval, RpcError> {
+        let _guard = self
+            .answer_consume_lock
+            .lock()
+            .expect("answer consume mutex");
         let now = self.store.now();
         let Some(mut record) = self.store.approval(&answer.approval_id) else {
-            let _ = self.store.record_audit(
-                Some(self.ctx.attempt_id.clone()),
-                "approval_answer",
-                "rejected:approval_not_found",
-                format!("unknown approval {}", answer.approval_id),
-            );
+            self.store
+                .record_audit(
+                    Some(self.ctx.attempt_id.clone()),
+                    "approval_answer",
+                    "rejected:approval_not_found",
+                    format!("unknown approval {}", answer.approval_id),
+                )
+                .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
             return Err(RpcError::new(-32000, "approval_not_found"));
         };
         if record.task_id != answer.task_id
@@ -1574,41 +1771,71 @@ impl ToolHost {
             || answer.task_id != self.ctx.task_id
             || answer.attempt_id != self.ctx.attempt_id
         {
-            let _ = self.store.record_audit(
-                Some(self.ctx.attempt_id.clone()),
-                "approval_answer",
-                "rejected:stale_attempt",
-                format!("approval {} attempt/task mismatch", answer.approval_id),
-            );
+            self.store
+                .record_audit(
+                    Some(self.ctx.attempt_id.clone()),
+                    "approval_answer",
+                    "rejected:stale_attempt",
+                    format!("approval {} attempt/task mismatch", answer.approval_id),
+                )
+                .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
             return Err(RpcError::new(-32000, "stale_attempt"));
         }
         if record.execution_epoch != answer.execution_epoch
             || answer.execution_epoch != self.ctx.execution_epoch
         {
-            let _ = self.store.record_audit(
-                Some(self.ctx.attempt_id.clone()),
-                "approval_answer",
-                "rejected:stale_epoch",
-                format!("approval {} epoch mismatch", answer.approval_id),
-            );
+            self.store
+                .record_audit(
+                    Some(self.ctx.attempt_id.clone()),
+                    "approval_answer",
+                    "rejected:stale_epoch",
+                    format!("approval {} epoch mismatch", answer.approval_id),
+                )
+                .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
             return Err(RpcError::new(-32000, "stale_epoch"));
         }
         if record.state == "revoked" {
-            let _ = self.store.record_audit(
-                Some(self.ctx.attempt_id.clone()),
-                "approval_answer",
-                "rejected:revoked",
-                format!("approval {} already revoked", answer.approval_id),
-            );
+            self.store
+                .record_audit(
+                    Some(self.ctx.attempt_id.clone()),
+                    "approval_answer",
+                    "rejected:revoked",
+                    format!("approval {} already revoked", answer.approval_id),
+                )
+                .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
             return Err(RpcError::new(-32000, "revoked"));
         }
+        if record.state == "expired" {
+            self.store
+                .record_audit(
+                    Some(self.ctx.attempt_id.clone()),
+                    "approval_answer",
+                    "rejected:expired",
+                    format!("approval {} already expired", answer.approval_id),
+                )
+                .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
+            return Err(RpcError::new(-32000, "expired"));
+        }
+        if record.state == "approved" || record.state == "rejected" {
+            self.store
+                .record_audit(
+                    Some(self.ctx.attempt_id.clone()),
+                    "approval_answer",
+                    "rejected:already_answered",
+                    format!("approval {} already {}", answer.approval_id, record.state),
+                )
+                .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
+            return Err(RpcError::new(-32000, "already_answered"));
+        }
         if record.state != "pending" {
-            let _ = self.store.record_audit(
-                Some(self.ctx.attempt_id.clone()),
-                "approval_answer",
-                "rejected:invalid_state",
-                format!("approval {} state is {}", answer.approval_id, record.state),
-            );
+            self.store
+                .record_audit(
+                    Some(self.ctx.attempt_id.clone()),
+                    "approval_answer",
+                    "rejected:invalid_state",
+                    format!("approval {} state is {}", answer.approval_id, record.state),
+                )
+                .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
             return Err(RpcError::new(-32000, "invalid_state"));
         }
         if now > record.expires_at_unix_ms {
@@ -1616,25 +1843,31 @@ impl ToolHost {
             record.decision_kind = Some("expired".to_string());
             record.last_error = Some("expired".to_string());
             record.updated_at_unix_ms = now;
-            let _ = self.store.upsert_approval(record);
-            let _ = self.store.record_audit(
-                Some(self.ctx.attempt_id.clone()),
-                "approval_answer",
-                "rejected:expired",
-                format!("approval {} expired before answer consumption", answer.approval_id),
-            );
+            self.store
+                .upsert_approval(record)
+                .map_err(|err| RpcError::internal(format!("approval_persist_failed: {err}")))?;
+            self.store
+                .record_audit(
+                    Some(self.ctx.attempt_id.clone()),
+                    "approval_answer",
+                    "rejected:expired",
+                    format!("approval {} expired before answer consumption", answer.approval_id),
+                )
+                .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
             return Err(RpcError::new(-32000, "expired"));
         }
         if record.grant_version != answer.grant_version {
-            let _ = self.store.record_audit(
-                Some(self.ctx.attempt_id.clone()),
-                "approval_answer",
-                "rejected:stale_grant_version",
-                format!(
-                    "approval {} grant_version {} != {}",
-                    answer.approval_id, record.grant_version, answer.grant_version
-                ),
-            );
+            self.store
+                .record_audit(
+                    Some(self.ctx.attempt_id.clone()),
+                    "approval_answer",
+                    "rejected:stale_grant_version",
+                    format!(
+                        "approval {} grant_version {} != {}",
+                        answer.approval_id, record.grant_version, answer.grant_version
+                    ),
+                )
+                .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
             return Err(RpcError::new(-32000, "stale_grant_version"));
         }
         if record.policy_version.is_some() && record.policy_version != answer.policy_version {
@@ -1644,12 +1877,14 @@ impl ToolHost {
             return Err(RpcError::new(-32000, "fingerprint_changed"));
         }
         if let Err(reason) = validate_provider_options(&record.options) {
-            let _ = self.store.record_audit(
-                Some(self.ctx.attempt_id.clone()),
-                "approval_answer",
-                &format!("rejected:{reason}"),
-                format!("approval {} options invalid: {reason}", answer.approval_id),
-            );
+            self.store
+                .record_audit(
+                    Some(self.ctx.attempt_id.clone()),
+                    "approval_answer",
+                    &format!("rejected:{reason}"),
+                    format!("approval {} options invalid: {reason}", answer.approval_id),
+                )
+                .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
             return Err(RpcError::new(-32000, reason));
         }
         let Some(selected) = record
@@ -1658,15 +1893,17 @@ impl ToolHost {
             .find(|option| option.option_id == answer.option_id)
             .cloned()
         else {
-            let _ = self.store.record_audit(
-                Some(self.ctx.attempt_id.clone()),
-                "approval_answer",
-                "rejected:unknown_option",
-                format!(
-                    "approval {} unknown option {}",
-                    answer.approval_id, answer.option_id
-                ),
-            );
+            self.store
+                .record_audit(
+                    Some(self.ctx.attempt_id.clone()),
+                    "approval_answer",
+                    "rejected:unknown_option",
+                    format!(
+                        "approval {} unknown option {}",
+                        answer.approval_id, answer.option_id
+                    ),
+                )
+                .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
             return Err(RpcError::new(-32000, "unknown_option"));
         };
         let kind = selected
@@ -1674,6 +1911,26 @@ impl ToolHost {
             .as_deref()
             .and_then(AcpPermissionOptionKind::parse)
             .ok_or_else(|| RpcError::new(-32000, "unknown_permission_kind"))?;
+
+        let valid_decision_kind = if kind.is_allow() {
+            answer.decision_kind == "human_answered"
+        } else {
+            matches!(answer.decision_kind.as_str(), "human_answered" | "rejected")
+        };
+        if !valid_decision_kind {
+            self.store
+                .record_audit(
+                    Some(self.ctx.attempt_id.clone()),
+                    "approval_answer",
+                    "rejected:invalid_decision_kind",
+                    format!(
+                        "approval {} unexpected decision_kind {}",
+                        answer.approval_id, answer.decision_kind
+                    ),
+                )
+                .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
+            return Err(RpcError::new(-32000, "invalid_decision_kind"));
+        }
 
         if !kind.is_allow() {
             record.state = "rejected".to_string();
@@ -1683,23 +1940,27 @@ impl ToolHost {
             self.store
                 .upsert_approval(record)
                 .map_err(|err| RpcError::internal(format!("approval_persist_failed: {err}")))?;
-            let _ = self.store.record_audit(
-                Some(self.ctx.attempt_id.clone()),
-                "approval_answer",
-                "applied:rejected_option",
-                format!(
-                    "approval {} rejected with option {}",
-                    answer.approval_id, selected.option_id
-                ),
-            );
+            self.store
+                .record_audit(
+                    Some(self.ctx.attempt_id.clone()),
+                    "approval_answer",
+                    "applied:rejected_option",
+                    format!(
+                        "approval {} rejected with option {}",
+                        answer.approval_id, selected.option_id
+                    ),
+                )
+                .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
             if self
                 .store
                 .attempt()
                 .is_some_and(|attempt| attempt.state == RuntimeState::WaitingApproval)
             {
-                let _ = self
-                    .store
-                    .transition_attempt(&self.ctx.attempt_id, RuntimeState::Running);
+                self.store
+                    .transition_attempt(&self.ctx.attempt_id, RuntimeState::Running)
+                    .map_err(|err| {
+                        RpcError::internal(format!("transition_persist_failed: {err}"))
+                    })?;
             }
             return Ok(ConsumedApproval::Rejected {
                 approval_id: answer.approval_id.clone(),
@@ -1711,6 +1972,25 @@ impl ToolHost {
         let Some(lease) = answer.lease.as_ref() else {
             return Err(RpcError::new(-32000, "missing_execution_lease"));
         };
+        if let Some(existing_lease) = self.store.lease(&lease.lease_id) {
+            if is_terminal_lease_state(&existing_lease.state) {
+                self.store
+                    .record_audit(
+                        Some(self.ctx.attempt_id.clone()),
+                        "approval_answer",
+                        &format!("rejected:lease_already_{}", existing_lease.state),
+                        format!(
+                            "approval {} cannot replay answer for terminal lease {} state={}",
+                            answer.approval_id, existing_lease.lease_id, existing_lease.state
+                        ),
+                    )
+                    .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
+                return Err(RpcError::new(
+                    -32000,
+                    format!("lease_already_{}", existing_lease.state),
+                ));
+            }
+        }
         let cfg = self
             .controller_approval
             .clone()
@@ -1719,21 +1999,22 @@ impl ToolHost {
                 policy_version: record.policy_version,
                 policy_digest: record.policy_digest.clone(),
                 approval_ttl_ms: 300_000,
-                require_lease_begin: true,
                 allow_local_auto_approve: false,
             });
         if let Err(reason) =
             self.verify_lease_binding(lease, &answer.approval_id, &selected.option_id, &cfg, now)
         {
-            let _ = self.store.record_audit(
-                Some(self.ctx.attempt_id.clone()),
-                "approval_answer",
-                &format!("rejected:{reason}"),
-                format!(
-                    "approval {} lease binding failed: {reason}",
-                    answer.approval_id
-                ),
-            );
+            self.store
+                .record_audit(
+                    Some(self.ctx.attempt_id.clone()),
+                    "approval_answer",
+                    &format!("rejected:{reason}"),
+                    format!(
+                        "approval {} lease binding failed: {reason}",
+                        answer.approval_id
+                    ),
+                )
+                .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
             return Err(RpcError::new(-32000, reason));
         }
 
@@ -1750,9 +2031,9 @@ impl ToolHost {
             .attempt()
             .is_some_and(|attempt| attempt.state == RuntimeState::WaitingApproval)
         {
-            let _ = self
-                .store
-                .transition_attempt(&self.ctx.attempt_id, RuntimeState::Running);
+            self.store
+                .transition_attempt(&self.ctx.attempt_id, RuntimeState::Running)
+                .map_err(|err| RpcError::internal(format!("transition_persist_failed: {err}")))?;
         }
         self.emit_event(
             "approval_resolved",
@@ -1784,12 +2065,14 @@ impl ToolHost {
             return Err(RpcError::new(-32000, "lease_not_found"));
         };
         if tracked.state != "active" && tracked.state != "settled" {
-            let _ = self.store.record_audit(
-                Some(self.ctx.attempt_id.clone()),
-                "lease_settle",
-                "rejected:lease_not_active",
-                format!("lease {lease_id} state is {}", tracked.state),
-            );
+            self.store
+                .record_audit(
+                    Some(self.ctx.attempt_id.clone()),
+                    "lease_settle",
+                    "rejected:lease_not_active",
+                    format!("lease {lease_id} state is {}", tracked.state),
+                )
+                .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
             return Err(RpcError::new(-32000, "lease_not_active"));
         }
         let settle_key = tracked
@@ -1797,7 +2080,9 @@ impl ToolHost {
             .clone()
             .unwrap_or_else(|| format!("settle-{lease_id}-{}", settlement.as_str()));
         tracked.settle_idempotency_key = Some(settle_key.clone());
-        let _ = self.store.upsert_lease(tracked.clone());
+        self.store
+            .upsert_lease(tracked.clone())
+            .map_err(|err| RpcError::internal(format!("lease_persist_failed: {err}")))?;
 
         let body = LeaseSettleBody {
             task_id: tracked.task_id.clone(),
@@ -1809,11 +2094,12 @@ impl ToolHost {
         };
         match self.client.settle_lease(lease_id, &body) {
             Ok(settled) => {
-                let _ = self.persist_lease_view(
+                self.persist_lease_view(
                     &settled.lease,
                     tracked.begin_idempotency_key.clone(),
                     Some(settle_key),
-                );
+                )
+                .map_err(|err| RpcError::internal(format!("lease_persist_failed: {err}")))?;
                 let barriers: Vec<BarrierTrackingRecord> = settled
                     .barriers
                     .iter()
@@ -1832,19 +2118,23 @@ impl ToolHost {
                     })
                     .collect();
                 if !barriers.is_empty() {
-                    let _ = self
-                        .store
-                        .replace_barriers_for_attempt(&tracked.attempt_id, barriers);
+                    self.store
+                        .replace_barriers_for_attempt(&tracked.attempt_id, barriers)
+                        .map_err(|err| {
+                            RpcError::internal(format!("barrier_persist_failed: {err}"))
+                        })?;
                 }
-                let _ = self.store.record_audit(
-                    Some(self.ctx.attempt_id.clone()),
-                    "lease_settle",
-                    "applied:settled",
-                    format!(
-                        "lease {lease_id} settled={} immutable_fence={} drained={}",
-                        settled.settlement, settled.lease.fence_token, settled.drained
-                    ),
-                );
+                self.store
+                    .record_audit(
+                        Some(self.ctx.attempt_id.clone()),
+                        "lease_settle",
+                        "applied:settled",
+                        format!(
+                            "lease {lease_id} settled={} immutable_fence={} drained={}",
+                            settled.settlement, settled.lease.fence_token, settled.drained
+                        ),
+                    )
+                    .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
                 self.emit_event(
                     "lease_settled",
                     json!({
@@ -1858,20 +2148,40 @@ impl ToolHost {
                 Ok(settled)
             }
             Err(err) => {
-                let _ = self.store.record_audit(
-                    Some(self.ctx.attempt_id.clone()),
-                    "lease_settle",
-                    &format!("rejected:{}", err.code),
-                    err.message.clone(),
-                );
+                self.store
+                    .record_audit(
+                        Some(self.ctx.attempt_id.clone()),
+                        "lease_settle",
+                        &format!("rejected:{}", err.code),
+                        err.message.clone(),
+                    )
+                    .map_err(|e| RpcError::internal(format!("audit_persist_failed: {e}")))?;
                 if err.is_transport() || err.is_frozen_response() {
-                    let _ = self
-                        .store
-                        .freeze_locally(&format!("controller_lease_settle_failed:{}", err.code));
+                    self.store
+                        .freeze_locally(&format!("controller_lease_settle_failed:{}", err.code))
+                        .map_err(|e| RpcError::internal(format!("freeze_persist_failed: {e}")))?;
                 }
                 Err(RpcError::new(-32000, err.code))
             }
         }
+    }
+}
+
+fn is_terminal_lease_state(state: &str) -> bool {
+    matches!(state, "settled" | "expired" | "revoked" | "invalid")
+}
+
+fn classify_effect_error_settlement(err: &EffectError) -> LeaseSettlement {
+    match err {
+        EffectError::SimulatedCrash { .. } | EffectError::Persistence { .. } => {
+            LeaseSettlement::Unknown
+        }
+        EffectError::ApplyFailed { code, .. } if code == "apply_outcome_unknown" => {
+            LeaseSettlement::Unknown
+        }
+        EffectError::LocalFrozen { .. }
+        | EffectError::Rejected { .. }
+        | EffectError::ApplyFailed { .. } => LeaseSettlement::NotApplied,
     }
 }
 

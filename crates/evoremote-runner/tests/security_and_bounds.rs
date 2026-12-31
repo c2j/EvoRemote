@@ -290,6 +290,8 @@ fn auto_approve_uses_explicit_permission_kind_and_rejects_spoof_or_unknown_kinds
     let state_dir = env.dir.join("runner-state");
     let mut config = runner_config(addr, &flow, state_dir, env.runner_clock());
     config.permission_mode = PermissionMode::AutoApprove;
+    config.controller_approval =
+        Some(evoremote_runner::ControllerApprovalConfig::legacy_local_auto_approve_for_tests());
     let mut runner = Runner::open(config).expect("open auto-approve runner");
     let info = match runner.begin_attempt(begin_request(&flow)).expect("begin") {
         AttemptStart::Running(info) => info,

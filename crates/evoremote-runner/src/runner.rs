@@ -401,13 +401,13 @@ impl Runner {
             )));
         }
         if config.permission_mode == PermissionMode::AutoApprove
-            && config
+            && !config
                 .controller_approval
                 .as_ref()
-                .is_some_and(|cfg| !cfg.allow_local_auto_approve)
+                .is_some_and(|cfg| cfg.allow_local_auto_approve)
         {
             return Err(RunnerError::InvalidConfig(
-                "local PermissionMode::AutoApprove is forbidden for M1/M2 controller-enforced profiles"
+                "local PermissionMode::AutoApprove is forbidden without explicit legacy opt-in"
                     .to_string(),
             ));
         }
@@ -537,7 +537,7 @@ impl Runner {
                             unknown_effect_review_id: settled.lease.unknown_effect_review_id.clone(),
                             ..tracked.clone()
                         };
-                        let _ = self.shared.store.upsert_lease(updated);
+                        self.shared.store.upsert_lease(updated)?;
                         if !settled.barriers.is_empty() {
                             let barriers: Vec<BarrierTrackingRecord> = settled
                                 .barriers
@@ -556,12 +556,11 @@ impl Runner {
                                     unknown_effect_review_ids: b.unknown_effect_review_ids.clone(),
                                 })
                                 .collect();
-                            let _ = self
-                                .shared
+                            self.shared
                                 .store
-                                .replace_barriers_for_attempt(&tracked.attempt_id, barriers);
+                                .replace_barriers_for_attempt(&tracked.attempt_id, barriers)?;
                         }
-                        let _ = self.shared.store.record_audit(
+                        self.shared.store.record_audit(
                             Some(tracked.attempt_id.clone()),
                             "lease_reconcile",
                             "applied:settled_unknown",
@@ -569,11 +568,11 @@ impl Runner {
                                 "lease {lease_id} settled as unknown on restart immutable_fence={}",
                                 tracked.fence_token
                             ),
-                        );
+                        )?;
                     }
                     Err(err) => {
                         blocked_any = true;
-                        let _ = self.shared.store.record_audit(
+                        self.shared.store.record_audit(
                             Some(tracked.attempt_id.clone()),
                             "lease_reconcile",
                             &format!("rejected:{}", err.code),
@@ -581,12 +580,12 @@ impl Runner {
                                 "lease {lease_id} could not settle unknown on restart: {}",
                                 err.message
                             ),
-                        );
+                        )?;
                         if err.is_transport() || err.is_frozen_response() {
-                            let _ = self.shared.store.freeze_locally(&format!(
+                            self.shared.store.freeze_locally(&format!(
                                 "restart_active_lease_settle_failed:{}",
                                 err.code
-                            ));
+                            ))?;
                         }
                     }
                 }
@@ -597,10 +596,9 @@ impl Runner {
                         attempt.state,
                         RuntimeState::Running | RuntimeState::WaitingApproval
                     ) {
-                        let _ = self
-                            .shared
+                        self.shared
                             .store
-                            .transition_attempt(&attempt.attempt_id, RuntimeState::Blocked);
+                            .transition_attempt(&attempt.attempt_id, RuntimeState::Blocked)?;
                     }
                 }
             }
@@ -1105,6 +1103,8 @@ impl Runner {
             );
             return Err(RunnerError::AttemptConflict(detail));
         }
+        let _approval_report = self.reconcile_approvals_on_restart()?;
+        let existing = self.shared.store.attempt().unwrap_or(existing);
         let recovery = self.shared.recover_in_flight()?;
         if !recovery.report.reviews.is_empty() {
             return Ok(AttemptStart::BlockedForReview {
@@ -1249,7 +1249,10 @@ impl Runner {
             let keep_waiting = self
                 .shared
                 .store
-                .has_unresolved_pending_approval(&assignment.attempt_id)
+                .has_unresolved_pending_approval(
+                    &assignment.attempt_id,
+                    assignment.execution_epoch,
+                )
                 || self
                     .shared
                     .store
