@@ -5294,6 +5294,153 @@ impl Authority {
         Err(error)
     }
 
+    /// Read-only listing of unresolved pending approvals for a task, optionally
+    /// filtered by `attempt_id`. Cross-tenant callers receive `404 task_not_found`
+    /// with no existence oracle.
+    pub fn list_pending_approvals(
+        &self,
+        device: &DevicePrincipal,
+        task_id: &TaskId,
+        attempt_id: Option<&AttemptId>,
+    ) -> Result<Value, ProtocolError> {
+        if Self::latest_task_index(&self.state, &device.tenant_id, task_id).is_none() {
+            return Err(ProtocolError::not_found("task_not_found", "task not found"));
+        }
+        let now = self.now();
+        let pending: Vec<Value> = self
+            .state
+            .approvals
+            .iter()
+            .filter(|record| {
+                record.tenant_id == device.tenant_id
+                    && record.task_id == *task_id
+                    && approval_is_unresolved_pending(record)
+                    && attempt_id.is_none_or(|filter| record.attempt_id == *filter)
+            })
+            .map(|record| {
+                json!({
+                    "approval_id": record.approval_id,
+                    "task_id": record.task_id,
+                    "attempt_id": record.attempt_id,
+                    "execution_epoch": record.execution_epoch,
+                    "grant_version": record.grant_version,
+                    "scope": record.scope,
+                    "description": record.description,
+                    "options": record.options,
+                    "state": record.state.as_deref().unwrap_or("pending"),
+                    "expires_at_unix_ms": record.expires_at_unix_ms,
+                    "expired": now > record.expires_at_unix_ms,
+                    "policy_version": record.policy_version,
+                    "policy_digest": record.policy_digest,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "task_id": task_id,
+            "attempt_id": attempt_id,
+            "count": pending.len(),
+            "pending": pending,
+        }))
+    }
+
+    /// Next-day batch approval answering (docs/21 §1.1, docs/17 §5.3/§6).
+    /// Evaluates every item independently through [`Self::answer_approval_with_key`]
+    /// with its own epoch/attempt/grant_version/state-gate/idempotency key.
+    /// Partial failures are reported explicitly per item without rolling back
+    /// or suppressing already-committed items.
+    pub fn batch_answer_approvals(
+        &mut self,
+        device: &DevicePrincipal,
+        task_id: &TaskId,
+        body: evoremote_protocol::e2::BatchAnswerApprovalsBody,
+    ) -> Result<Value, ProtocolError> {
+        self.check_blocked()?;
+        if Self::latest_task_index(&self.state, &device.tenant_id, task_id).is_none() {
+            return Err(ProtocolError::not_found("task_not_found", "task not found"));
+        }
+        if body.answers.len() > evoremote_protocol::e2::MAX_BATCH_APPROVAL_ANSWERS {
+            let now = self.now();
+            let err = ProtocolError::new(
+                "batch_too_large",
+                400,
+                format!(
+                    "batch contains {} answers, maximum is {}",
+                    body.answers.len(),
+                    evoremote_protocol::e2::MAX_BATCH_APPROVAL_ANSWERS
+                ),
+                false,
+                json!({
+                    "count": body.answers.len(),
+                    "max_batch_size": evoremote_protocol::e2::MAX_BATCH_APPROVAL_ANSWERS,
+                }),
+            );
+            self.audit_reject_only(
+                &device.tenant_id,
+                device.device_id.as_str(),
+                Some(task_id),
+                None,
+                "approval_batch_answer",
+                &err,
+                now,
+            )?;
+            return Err(err);
+        }
+        let mut results = Vec::with_capacity(body.answers.len());
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+        for (index, item) in body.answers.into_iter().enumerate() {
+            let approval_id = item.approval_id.clone();
+            let single = AnswerApprovalBody {
+                option_id: item.option_id,
+                execution_epoch: item.execution_epoch,
+                attempt_id: item.attempt_id,
+                grant_version: item.grant_version,
+            };
+            match self.answer_approval_with_key(
+                device,
+                task_id,
+                &approval_id,
+                single,
+                Some(&item.idempotency_key),
+            ) {
+                Ok(value) => {
+                    succeeded += 1;
+                    results.push(json!({
+                        "index": index,
+                        "approval_id": approval_id,
+                        "ok": true,
+                        "status": 200,
+                        "response": value,
+                    }));
+                }
+                Err(err) => {
+                    // Persistence failure / blocked authority halts the batch
+                    // immediately (fail-closed; no further mutations attempted).
+                    if err.code == "service_blocked" || err.code == "persistence_failed" {
+                        return Err(err);
+                    }
+                    failed += 1;
+                    results.push(json!({
+                        "index": index,
+                        "approval_id": approval_id,
+                        "ok": false,
+                        "status": err.status,
+                        "code": err.code,
+                        "message": err.message,
+                        "details": err.details,
+                    }));
+                }
+            }
+        }
+        Ok(json!({
+            "task_id": task_id,
+            "total": succeeded + failed,
+            "succeeded": succeeded,
+            "failed": failed,
+            "results": results,
+        }))
+    }
+
     pub fn answer_approval(
         &mut self,
         device: &DevicePrincipal,
