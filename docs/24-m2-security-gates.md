@@ -51,7 +51,7 @@ docs/01 §10.2 要求「生产启用前定义威胁模型：用户代码、Agent
 
 ### 1.4 残余风险与缓解（显式列出，未实测＝未验收）
 
-1. **强隔离（gVisor/Kata/UVM/gVisor 类）未评估实测**：当前无任何真实运行数据支撑「普通容器 or 强隔离」的选型结论；在取得实测前，生产多租户/不可信负载**必须**按 docs/14 §4 选项 b 隔离实验边界运行，且不能宣称容器逃逸已缓解。**状态：未验收，待 Mars 专项**。
+1. **强隔离（gVisor/Kata/UVM 类）未评估实测**：当前无任何真实运行数据支撑「普通容器 or 强隔离」的选型结论；在取得实测前，生产多租户/不可信负载**必须**按 docs/14 §4 选项 b 隔离实验边界运行，且不能宣称容器逃逸已缓解。**状态：未验收，待 Mars 专项**。
 2. **插件/MCP 在容器内的运行时强制**：EvoBuddy 宿主侧资产（PR#110/#111/#112）不等同于 EvoRemote 容器内强制；容器内 Agent 能否绕开工具网关、访问网络/凭据须逐 profile 声明，不能强制时拒绝执行（docs/01 §10.2）。**状态：待接线，未验收**。
 3. **允许通道（provider/git）内容外送/DLP**：不做内容审查，属业务固有通道，M2 前不闭（docs/18 §2.3）。
 4. **共享 CDN/IP、DNS 重绑定、透明代理、ICMPv6、DNS 隧道**：见 §3.4 残余风险表，均为部署审查项或待探针覆盖项。
@@ -70,7 +70,7 @@ docs/01 §10.2 要求「生产启用前定义威胁模型：用户代码、Agent
 | ref 类型 | 用途 | 注入点 | 生命周期 | M1 实测 |
 |---|---|---|---|---|
 | `provider_api_key` | provider API 鉴权（zai-coding / glm） | 任务容器内 Runner 进程环境（Secret Service 解析） | 实验专用/低权限/可随时吊销；任务结束清空 | 服务端注入语义经 docs/12 A 线 Secret Service 实机对照；**注入代码未实现** |
-| `git_remote_token` | 专用测试 git 远端（HTTPS） | 同上 | 同上；仅 HTTPS，禁 SSH/git://（docs/18 §2.1 E2） | 同上 |
+| `git_test_token` | 专用测试 git 远端（HTTPS） | 同上 | 同上；仅 HTTPS，禁 SSH/git://（docs/18 §2.1 E2） | 同上 |
 
 范围外（不注入、不打值、不迁移）：provider 会话各项隐形 HOME/数据库/账户状态、任意进程/服务凭据、SSH 私钥、云凭据、桌面 keyring 全量——一律拒绝或按任务显式授权后在服务器重建（docs/01 §5.2「秘密引用，不是秘密值」）。
 
@@ -121,7 +121,7 @@ docs/01 §10.2 要求「生产启用前定义威胁模型：用户代码、Agent
 
 **前置（不满足不得开测）**：Owner 授权窗口；Mars 可达；真实生产强制点（宿主 nftables/iptables/网络策略）位于**任务容器之外**并默认拒绝；容器内 resolver 与白名单 E3（`127.0.0.11`）**精确相等**，否则须改探针代码基线 `REQUIRED_ALLOWLIST_SPECS` + 重算 `policy_digest`/`config_sha256` + 重算脚本哈希 + Owner 重审（docs/18 rev 7 硬规则）；探针在**任务容器网络命名空间**执行。
 
-**阶段 1 / 阶段 2**（钉死 pin，命令见 §1 of `--plan` 输出，等价于 docs/18 两阶段）：
+**阶段 1 / 阶段 2**（钉死 pin，命令见 `--plan` 输出的 Phase 1 / Phase 2，等价于 docs/18 两阶段）：
 
 ```bash
 python3 experiments/m1/egress-whitelist/probe_egress.py --config experiments/m1/egress-whitelist/whitelist.m1-isolated.json \
@@ -143,7 +143,7 @@ python3 deploy/mars-egress-probe.py --normalize <results-dir> \
   --config deploy/mars-egress-config.json --json-out mars-egress-verdict.json
 ```
 
-归一化判定：`probe_report.overall==pass` 且 `deployment.real_host==true` 且 `attestation.status==mars_real_machine` → **PASS**；探针 `fail` → **FAIL**；探针通过但缺 Mars 证明（容器替代）→ **PENDING**（绝不当 PASS）。证据留存路径：`probe_phase.json`、`probe_report.json`、`deny_evidence.json`、`deny_raw.log`、`phase*/exitcode.txt`，归档至 `experiments/m1/results/egress/mars/`。
+归一化判定：`probe_report.overall==pass` 且通过结构/pin/伴随证据校验（`phase=="evaluation"`、`errors==[]`、`cases` 非空、`probe_script_sha256`/`config_sha256`/`policy_digest` 与配置精确一致、`evidence_summary.delivery.collected_outside_container==true`、4 个伴随证据文件存在且 `deny_raw.log`/`probe_phase.json` SHA-256 与 `phase2.exitcode.txt==0` 匹配）且完成 Mars 真机证明（`deployment.real_host==true`、`attestation.status==mars_real_machine`、`attestation.attested_by` 与 `deployment.enforcement_point`/`resolver_host` 均非空且不含 `TODO`/`TBD`）→ **PASS**；探针 `fail`、报告损坏/重复键/非对象、或任何 pin/证据失配 → **FAIL**；探针通过但缺完整 Mars 证明（容器替代或占位未填）→ **PENDING**（绝不当 PASS）。证据留存路径：`probe_phase.json`、`probe_report.json`、`deny_evidence.json`、`deny_raw.log`、`phase*/exitcode.txt`，归档至 `experiments/m1/results/egress/mars/`。
 
 ### 3.4 残余风险与待 Mars 复验项（docs/18 §2.3 原文，不重写为已覆盖）
 
@@ -166,23 +166,23 @@ python3 deploy/mars-egress-probe.py --normalize <results-dir> \
 
 | # | 检查 | 通过条件 | 缺/坏时 |
 |---|---|---|---|
-| 1 | digest | `image_digest` 形如 `sha256:<64hex>` 且与 digest 证据一致 | 无/畸形 → FAIL |
-| 2 | 签名 | 有签名条目；有公钥 + 验签工具时完成离线 `cosign verify-blob` | 必签而缺失 → FAIL；无公钥/无工具 → PENDING（**绝不 PASS**） |
-| 3 | SBOM | 存在且解析为 SPDX 2.x（`spdxVersion`/`name`/`SPDXID`）或 CycloneDX 1.x（`bomFormat`/`specVersion`/`components`），`artifact_ref` 与 digest 一致 | 缺/格式错/artifact 不符 → FAIL |
-| 4 | 漏洞报告 | 已知 scanner schema（grype `matches[]` / trivy `Results[]`），severity 计数 ≤ 阈值 | 未知 scanner / 超阈值 → FAIL |
+| 1 | digest | `image_digest` 形如 `sha256:<64hex>` 且与 digest 证据一致（`attestation` 的 `image_digest` 匹配，或 `manifest_json` 字节 SHA-256 == `image_digest` 且与可选 `declared_sha256` 一致） | 无/畸形/缺失引用/SHA-256 不符 → FAIL |
+| 2 | 签名 | 遍历并聚合**全部**签名条目（不短路，任一条 FAIL 则整体 FAIL）；`ref`/`key_ref`/`blob_ref` 须为 `base_dir` 内非空常规文件（拒绝对路径与 `..` 越界）；有公钥与 `cosign` 时对内容 SHA-256 绑定 `image_digest` 的 `blob_ref` 执行离线 `cosign verify-blob --offline --insecure-ignore-tlog`（含超时限制；离线模式跳过透明日志 tlog，生产联网验签须另外启用 tlog） | 必签而缺失/空文件/目录/越界/blob 未绑定/验签失败 → FAIL；无公钥或 `cosign` 未装 → PENDING（**绝不 PASS**） |
+| 3 | SBOM | 存在且解析为 SPDX 2.x（`spdxVersion` 匹配 `SPDX-2.*`、`SPDXID`/`name` 非空）或 CycloneDX 1.x（`bomFormat=="CycloneDX"`、`specVersion` 匹配 `1.*`、`components` 为列表）；`artifact_ref` 必须为非空字符串且等于 `image_digest` | 缺/格式错/`artifact_ref` 缺失/null/不符 → FAIL |
+| 4 | 漏洞报告 | 已知 scanner schema（grype `matches[]` / trivy `Results[]`）；`config.vulnerability.scanners` 须为非空白名单列表（`grype`/`trivy`）；仅接受 `negligible`/`low`/`medium`/`high`/`critical` 严重级，`unknown`/缺失/非字符串/未识别严重级一律 fail-closed；阈值拒绝布尔值/负数/非整数与未知键 | 未知 scanner / 未知或缺失严重级 / 超阈值 → FAIL |
 
-### 4.3 拒绝矩阵汇总（供应量门禁口径）
+### 4.3 拒绝矩阵汇总（供应链门禁口径）
 
 | 情形 | 判定 | 退出码 |
 |---|---|---|
 | 无 digest / 畸形 digest | FAIL | 1 |
 | `require.signature` 且无签名条目 | FAIL | 1 |
-| 签名条目无公钥 / cosign 未装（离线） | PENDING（非通过） | 2 |
-| 验签失败（cosign 返回非 0） | FAIL | 1 |
-| 无 SBOM / SBOM 格式错 / artifact_ref 与 digest 不符 | FAIL | 1 |
-| 无漏洞报告 / 未知 scanner | FAIL | 1 |
+| 签名条目无公钥 / cosign 未装（离线，且路径与 blob 绑定合规） | PENDING（非通过） | 2 |
+| 签名空路径 / 目录 / 0 字节 / 越界 / blob 未绑定 `image_digest` / 验签失败 | FAIL | 1 |
+| 无 SBOM / SBOM 格式错 / `artifact_ref` 缺失或与 digest 不符 | FAIL | 1 |
+| 无漏洞报告 / 未知 scanner / 未知或缺失严重级 | FAIL | 1 |
 | 漏洞计数超阈值（默认 critical=0、high=0） | FAIL | 1 |
-| 输入 JSON 未知键/重复键/超限/坏 schema | USAGE | 64 |
+| 输入 JSON 未知键/重复键/超限/坏 schema（含 `scanners` 非法、`thresholds` 含 bool/负数/未知键） | USAGE | 64 |
 
 退出码约定（两个 deploy gate 脚本统一）：`0=PASS`、`1=FAIL`、`2=PENDING`、`64=USAGE/坏输入`。**任何非 0 都不得当作通过**（fail-closed）。
 
@@ -194,7 +194,11 @@ python3 deploy/mars-egress-probe.py --normalize <results-dir> \
 
 ### 4.5 待复验（诚实披露）
 
-**无真实生产镜像已签名 / 已生成 SBOM / 已跑漏洞扫描**。本 gate 交付的是「判定器 + 准入规则」，真实签名需镜像仓库/CI 引入 cosign（或等价）、SBOM 需 syft 类工具生成并归档、漏洞扫描需 grype/trivy 对生产镜像出报告——均属后续梯队/Mars 复验项，不宣称已闭合。
+**无真实生产镜像已签名 / 已生成 SBOM / 已跑漏洞扫描**。本 gate 交付的是「判定器 + 准入规则」，真实签名需镜像仓库/CI 引入 cosign（或等价）、SBOM 需 syft 类工具生成并归档、漏洞扫描需 grype/trivy 对生产镜像出报告——均属后续梯队/Mars 复验项，不宣称已闭合。另外，离线验签使用 `--insecure-ignore-tlog` 跳过透明日志，真实 `cosign` 二进制尚未在本机实测。
+
+### 4.6 已知边界：SBOM 内容级 digest 绑定尚未实现
+
+`deploy/supply-chain-gate.py` 当前**严格强制** `record.sbom.artifact_ref` 为非空字符串且等于 `record.image_digest`（缺失/`null`/不符一律 `FAIL`），但**尚未校验** SBOM 文档内容本身的 digest 绑定（如 SPDX `packages[].checksums`/`externalRefs` 或 CycloneDX `metadata.component.hashes`），因为既有离线夹具与真实生产 SBOM 尚未产出这些字段。待真实 SBOM 归档后补齐内容级绑定校验。
 
 ---
 
@@ -210,7 +214,7 @@ python3 deploy/supply-chain-gate.py --record deploy/tests/fixtures/supply-chain/
 python3 deploy/supply-chain-gate.py --self-test                                  # 期望 exit 0
 ```
 
-自测结果（`deploy/tests/results/`，已实跑）：`--self-test` = **8 checks / 0 failures**（覆盖 digest 坏/签名缺/签名不可验 PENDING/超阈值漏洞/SBOM 格式错/artifact 不符/重复键拒绝/配置未知键拒绝）。
+自测结果（`deploy/tests/results/`，已实跑）：`--self-test` = **41 checks / 0 failures**（覆盖 digest 坏、签名缺/null/空路径/0 字节/未绑定 blob/多条目聚合、离线 PENDING、漏洞严重级 Unknown/Catastrophic/缺失/空白/超阈值、matches 非法类型、SBOM 格式/schema/`artifact_ref` 缺失/null/不符、路径穿越与绝对路径、`digest_evidence` 非对象、`manifest_json` SHA 匹配与失配、重复键与顶层非对象 JSON、config 未知键/`scanners`/阈值 bool/负/字符串/拼写错误）。
 
 ### 5.2 `deploy/mars-egress-probe.py`
 
@@ -221,11 +225,11 @@ python3 deploy/mars-egress-probe.py --normalize <results-dir> --config deploy/ma
 python3 deploy/mars-egress-probe.py --self-test                                        # 期望 exit 0
 ```
 
-自测结果：`--self-test` = **8 checks / 0 failures**（PASS/FAIL/PENDING 归一化矩阵 + 配置校验好/坏）；`--validate-config` 对真实 pin 的探针/白名单 sha256 一致、`expect_policy_digest` 格式正确、`real_host` 当前为 false（预期）。
+自测结果：`--self-test` = **18 checks / 0 failures**（PASS/FAIL/PENDING 归一化矩阵、伪造/篡改 pin/阶段/伴随证据/phase2 退出码/损坏与数组报告拒绝、配置校验与 `expect_policy_digest` 一致性、`real_host`/attestation 一致性）；`--validate-config` 对真实 pin 的探针/白名单 sha256 及计算出的 `expect_policy_digest` 全部一致，`real_host=false` 与 `attestation.status='pending_mars'` 一致（预期）。
 
 ### 5.3 离线自测总纲
 
-`deploy/tests/run-m2-gates-self-tests.sh`（本机可重复、幂等、离线）实跑 **7 断言 0 失败**：supply-chain `--self-test`、4 条 CLI fixture 退出码、mars-egress `--self-test`、mars-egress `--validate-config`。结果落 `deploy/tests/results/results.txt` 与 `summary.json`。
+`deploy/tests/run-m2-gates-self-tests.sh`（本机可重复、幂等、离线）实跑 **8 断言 0 失败**：supply-chain `--self-test`、4 条 CLI fixture 退出码、mars-egress `--self-test`、mars-egress `--validate-config`、以及 `deploy/tests/test_m2_gates_cli_adversarial.py`（针对 r1 盲审 B1–B5 / M1–M5 / Minor 的 CLI 级对抗回归）。结果落 `deploy/tests/results/results.txt` 与 `summary.json`。
 
 ### 5.4 `deploy/m2-gates-checklist.json`
 
@@ -249,6 +253,6 @@ python3 deploy/mars-egress-probe.py --self-test                                 
 - `deploy/supply-chain-gate.py`、`deploy/supply-chain-gate-config.example.json`、`deploy/supply-chain-gate-config.sig-optional.example.json`
 - `deploy/mars-egress-probe.py`、`deploy/mars-egress-config.json`
 - `deploy/m2-gates-checklist.json`
-- `deploy/tests/run-m2-gates-self-tests.sh`、`deploy/tests/results/{results.txt,summary.json}`、`deploy/tests/fixtures/supply-chain/*`
+- `deploy/tests/run-m2-gates-self-tests.sh`、`deploy/tests/test_m2_gates_cli_adversarial.py`、`deploy/tests/results/{results.txt,summary.json}`、`deploy/tests/fixtures/supply-chain/*`
 
 本地提交序列见 `git log --oneline`（本文件落盘后的 docs 提交与脚本提交）。工作树仅含上述新增文件；`git status` 无 `.qoder/`、`.workmux*` 等本地工具配置。

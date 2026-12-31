@@ -1,6 +1,6 @@
 {
   "generated_by": "deploy/tests/run-m2-gates-self-tests.sh",
-  "total": 7,
+  "total": 8,
   "failed": 0,
   "cases": [
     {
@@ -41,6 +41,12 @@
     },
     {
       "name": "mars-egress --validate-config",
+      "expected": "0",
+      "got": "0",
+      "pass": true
+    },
+    {
+      "name": "m2-gates CLI adversarial suite",
       "expected": "0",
       "got": "0",
       "pass": true

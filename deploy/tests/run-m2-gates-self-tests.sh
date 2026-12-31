@@ -6,6 +6,7 @@
 #   2. deploy/supply-chain-gate.py  CLI against fixtures (PASS / FAIL / PENDING / 64)
 #   3. deploy/mars-egress-probe.py  --self-test
 #   4. deploy/mars-egress-probe.py  --validate-config against the real pinned config
+#   5. deploy/tests/test_m2_gates_cli_adversarial.py  CLI adversarial regressions (B1-B5, M1-M5, Minor)
 #
 # Exit 0 iff every assertion matches its expectation. Writes a machine-readable
 # summary to deploy/tests/results/summary.json plus a per-case log.
@@ -53,15 +54,21 @@ record "mars-egress --self-test" 0 "$(run python3 "$DEPLOY/mars-egress-probe.py"
 record "mars-egress --validate-config" 0 "$(run python3 "$DEPLOY/mars-egress-probe.py" \
   --validate-config "$DEPLOY/mars-egress-config.json")"
 
+# --- 5. CLI adversarial regression suite (B1-B5 / M1-M5 / Minor) -----------
+record "m2-gates CLI adversarial suite" 0 "$(run python3 "$DEPLOY/tests/test_m2_gates_cli_adversarial.py")"
+
 # --- write results ----------------------------------------------------------
 fail=0
 TSV="$(mktemp)"
+: > "$OUT/results.txt"
 for i in "${!NAMES[@]}"; do
   mark="ok"
   [[ "${PASS[$i]}" == "0" ]] && mark="FAIL" && fail=1
-  printf '%-52s expect=%s got=%s  %s\n' "${NAMES[$i]}" "${EXPECT[$i]}" "${GOT[$i]}" "$mark"
+  line="$(printf '%-52s expect=%s got=%s  %s' "${NAMES[$i]}" "${EXPECT[$i]}" "${GOT[$i]}" "$mark")"
+  printf '%s\n' "$line"
+  printf '%s\n' "$line" >> "$OUT/results.txt"
   printf '%s\t%s\t%s\n' "${NAMES[$i]}" "${EXPECT[$i]}" "${GOT[$i]}" >> "$TSV"
-done | tee "$OUT/results.txt"
+done
 
 python3 - "$TSV" "$SUMMARY" "$fail" <<'PY'
 import json, sys
