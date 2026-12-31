@@ -830,6 +830,149 @@ impl Authority {
         );
     }
 
+    /// Registers or replaces a server-side policy ceiling for a tenant or a
+    /// tenant+task scope (docs/17 §3.3 step 5). Never callable from a package:
+    /// operator configuration only. Rejects inconsistent tenant/task stacks
+    /// fail-closed and audits both accepted and rejected updates.
+    pub fn register_policy_ceiling(
+        &mut self,
+        tenant_id: &TenantId,
+        scope: approval::CeilingScope,
+        policy: approval::ApprovalPolicy,
+        ceiling_id: &str,
+        note: impl Into<String>,
+    ) -> Result<Value, ProtocolError> {
+        self.check_blocked()?;
+        let now = self.now();
+        let actor = "operator.policy_ceiling";
+        let task_ref = match &scope {
+            approval::CeilingScope::Tenant => None,
+            approval::CeilingScope::Task(task_id) => Some(task_id),
+        };
+        if let Err(error) = approval::validate_policy(&policy) {
+            let err = ProtocolError::new(
+                error.detail,
+                422,
+                error.message,
+                false,
+                json!({"reason": error.detail, "policy_error": error.code}),
+            );
+            self.audit_reject_only(
+                tenant_id,
+                actor,
+                task_ref,
+                None,
+                "policy_ceiling_register",
+                &err,
+                now,
+            )?;
+            return Err(err);
+        }
+        let digest = approval::policy_digest(&policy).map_err(|error| {
+            ProtocolError::new(
+                error.detail,
+                422,
+                error.message,
+                false,
+                json!({"reason": error.detail, "policy_error": error.code}),
+            )
+        })?;
+        let record = approval::PolicyCeiling {
+            ceiling_id: ceiling_id.to_owned(),
+            tenant_id: tenant_id.clone(),
+            scope: scope.clone(),
+            policy,
+            policy_digest: digest.clone(),
+            registered_at_unix_ms: now,
+            note: note.into(),
+        };
+        let mut candidate = self.state.clone();
+        if let Some(pos) = candidate
+            .approval_domain
+            .policy_ceilings
+            .iter()
+            .position(|existing| existing.tenant_id == *tenant_id && existing.scope == scope)
+        {
+            candidate.approval_domain.policy_ceilings[pos] = record.clone();
+        } else {
+            if candidate.approval_domain.policy_ceilings.len() >= approval::MAX_POLICY_CEILINGS {
+                let err = ProtocolError::conflict_details(
+                    "policy_ceiling_limit_reached",
+                    format!(
+                        "policy ceiling store reached maximum {}",
+                        approval::MAX_POLICY_CEILINGS
+                    ),
+                    json!({"max_policy_ceilings": approval::MAX_POLICY_CEILINGS}),
+                );
+                self.audit_reject_only(
+                    tenant_id,
+                    actor,
+                    task_ref,
+                    None,
+                    "policy_ceiling_register",
+                    &err,
+                    now,
+                )?;
+                return Err(err);
+            }
+            candidate.approval_domain.policy_ceilings.push(record.clone());
+        }
+        // Validate that the registered stack stays self-consistent: every
+        // task-scope ceiling under this tenant must not relax the tenant
+        // ceiling.
+        let tenant_ceiling = candidate
+            .approval_domain
+            .ceiling_for(tenant_id, &approval::CeilingScope::Tenant)
+            .cloned();
+        if let Some(upper) = tenant_ceiling {
+            for lower in candidate.approval_domain.policy_ceilings.iter().filter(|c| {
+                c.tenant_id == *tenant_id && matches!(c.scope, approval::CeilingScope::Task(_))
+            }) {
+                if let Err(error) = approval::intersect_ceilings(&upper, lower) {
+                    let err = ProtocolError::conflict_details(
+                        error.detail,
+                        error.message,
+                        json!({"reason": error.detail, "ceiling_id": lower.ceiling_id}),
+                    );
+                    self.audit_reject_only(
+                        tenant_id,
+                        actor,
+                        task_ref,
+                        None,
+                        "policy_ceiling_register",
+                        &err,
+                        now,
+                    )?;
+                    return Err(err);
+                }
+            }
+        }
+        let response = json!({
+            "ceiling_id": record.ceiling_id,
+            "tenant_id": record.tenant_id,
+            "scope": record.scope.describe(),
+            "policy_digest": record.policy_digest,
+            "registered_at_unix_ms": record.registered_at_unix_ms,
+        });
+        Self::audit_apply(
+            &mut candidate,
+            tenant_id,
+            actor,
+            task_ref,
+            None,
+            "policy_ceiling_register",
+            format!(
+                "registered policy ceiling {} for scope {} (digest {})",
+                record.ceiling_id,
+                record.scope.describe(),
+                digest
+            ),
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(response)
+    }
+
     pub fn now(&self) -> u64 {
         (self.clock)()
     }
@@ -1099,6 +1242,7 @@ impl Authority {
             key,
             body_value,
             &error,
+            migration_id,
             now,
         );
         self.commit_state(candidate)?;
@@ -1140,6 +1284,7 @@ impl Authority {
             key,
             body_value,
             &error,
+            migration_id,
             now,
         );
         self.commit_state(candidate)?;
@@ -2815,7 +2960,32 @@ impl Authority {
                     }
                 }
             }
-            (policy, digest, profile.lease_begin_supported)
+            // Server-side policy ceiling (docs/17 §3.3 step 5). The declared
+            // policy may only equal or tighten the operator-registered
+            // tenant/task ceilings: an explicit relaxation is rejected
+            // fail-closed (never silently clipped) and audited through the
+            // validate rejection below; silence is intersected into the
+            // effective policy recorded with the bound policy. Checked after
+            // the version/widening rules so their error precedence is kept.
+            let ceiling_application = match self
+                .state
+                .approval_domain
+                .folded_ceiling(&device.tenant_id, &migration.task_id)
+            {
+                Ok(None) => None,
+                Ok(Some(folded)) => match approval::apply_policy_ceiling(&policy, &folded) {
+                    Ok(application) => Some((folded, application)),
+                    Err(error) => {
+                        let rejection = reject_invalid(error.message.clone(), Some(error.detail));
+                        return self.reject_package(device, actor, &migration, migration_id, &rejection, now);
+                    }
+                },
+                Err(error) => {
+                    let rejection = reject_invalid(error.message.clone(), Some(error.detail));
+                    return self.reject_package(device, actor, &migration, migration_id, &rejection, now);
+                }
+            };
+            (policy, digest, profile.lease_begin_supported, ceiling_application)
         };
         let mut candidate = self.state.clone();
         if candidate.migrations[index].phase == MigrationPhase::Exporting {
@@ -2891,8 +3061,9 @@ impl Authority {
             now,
         )?;
         let policy_digest_value = Some(parsed_policy.1.clone());
+        let ceiling_report = ceiling_view(parsed_policy.3.as_ref());
         {
-            let (policy, digest, profile_supports_lease_begin) = &parsed_policy;
+            let (policy, digest, profile_supports_lease_begin, ceiling_application) = &parsed_policy;
             candidate.approval_domain.policies.push(approval::StoredApprovalPolicy {
                 tenant_id: device.tenant_id.clone(),
                 task_id: migration.task_id.clone(),
@@ -2900,6 +3071,16 @@ impl Authority {
                 policy_version: migration.policy_version,
                 policy_digest: digest.clone(),
                 policy: policy.clone(),
+                effective_policy: ceiling_application
+                    .as_ref()
+                    .map(|(_, application)| application.effective_policy.clone()),
+                effective_policy_digest: ceiling_application
+                    .as_ref()
+                    .map(|(_, application)| application.effective_digest.clone()),
+                ceiling_sources: ceiling_application
+                    .as_ref()
+                    .map(|(folded, _)| folded.sources.clone())
+                    .unwrap_or_default(),
                 profile_supports_lease_begin: *profile_supports_lease_begin,
                 registered_at_unix_ms: now,
             });
@@ -2938,6 +3119,7 @@ impl Authority {
             "replayed": false,
             "tool_call_count": validation.tool_call_count,
             "non_retryable_tool_calls": validation.non_retryable_tool_calls,
+            "policy_ceiling": ceiling_report,
         });
         Self::audit_apply(
             &mut candidate,
@@ -2946,7 +3128,14 @@ impl Authority {
             Some(&migration.task_id),
             Some(migration_id),
             "validate",
-            "package accepted; Ready credential issued",
+            if parsed_policy.3.is_some() {
+                format!(
+                    "package accepted; Ready credential issued; policy ceiling applied: {}",
+                    ceiling_report["tightened_by"]
+                )
+            } else {
+                "package accepted; Ready credential issued".to_owned()
+            },
             now,
         );
         Self::push_event(
@@ -4852,6 +5041,7 @@ impl Authority {
                 body.idempotency_key.as_ref(),
                 &body_value,
                 &response,
+                Some(&migration.migration_id),
                 now,
             );
             self.commit_state(candidate)?;
@@ -4924,6 +5114,7 @@ impl Authority {
                 body.idempotency_key.as_ref(),
                 &body_value,
                 &response,
+                Some(&migration.migration_id),
                 now,
             );
             self.commit_state(candidate)?;
@@ -4994,6 +5185,7 @@ impl Authority {
             body.idempotency_key.as_ref(),
             &body_value,
             &error,
+            Some(&migration.migration_id),
             now,
         );
         self.commit_state(candidate)?;
@@ -5315,6 +5507,7 @@ impl Authority {
                     idempotency_key,
                     &body_value,
                     &error,
+                    Some(&migration.migration_id),
                     now,
                 );
                 self.commit_state(candidate)?;
@@ -5344,6 +5537,7 @@ impl Authority {
                     idempotency_key,
                     &body_value,
                     &error,
+                    Some(&migration.migration_id),
                     now,
                 );
                 self.commit_state(candidate)?;
@@ -5596,6 +5790,7 @@ impl Authority {
             idempotency_key,
             &body_value,
             &response,
+            Some(&migration.migration_id),
             now,
         );
         self.commit_state(candidate)?;
@@ -7079,6 +7274,7 @@ impl Authority {
         key: Option<&IdempotencyKey>,
         body_value: &Value,
         response: &Value,
+        migration_id: Option<&MigrationId>,
         now: u64,
     ) {
         Self::approval_remember_outcome(
@@ -7092,10 +7288,12 @@ impl Authority {
             200,
             None,
             response.clone(),
+            migration_id,
             now,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn approval_remember_rejection(
         candidate: &mut AuthorityState,
         tenant_id: &TenantId,
@@ -7105,6 +7303,7 @@ impl Authority {
         key: Option<&IdempotencyKey>,
         body_value: &Value,
         error: &ProtocolError,
+        migration_id: Option<&MigrationId>,
         now: u64,
     ) {
         Self::approval_remember_outcome(
@@ -7118,10 +7317,12 @@ impl Authority {
             error.status,
             Some(error.code.clone()),
             Self::approval_error_response_body(error),
+            migration_id,
             now,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn approval_remember_outcome(
         candidate: &mut AuthorityState,
         tenant_id: &TenantId,
@@ -7133,6 +7334,7 @@ impl Authority {
         status: u16,
         code: Option<String>,
         body: Value,
+        migration_id: Option<&MigrationId>,
         now: u64,
     ) {
         let Some(key) = key else {
@@ -7152,6 +7354,7 @@ impl Authority {
                 code,
                 body,
                 created_at_unix_ms: now,
+                migration_id: migration_id.cloned(),
             });
     }
 
@@ -7250,7 +7453,7 @@ impl Authority {
                 now,
             );
         }
-        if let Err(error) = approval::validate_grant_scope(&policy.policy, &body.scope) {
+        if let Err(error) = approval::validate_grant_scope(policy.effective(), &body.scope) {
             return self.reject_approval_audited(
                 &device.tenant_id,
                 actor,
@@ -7270,7 +7473,7 @@ impl Authority {
             );
         }
         let max_ttl = policy
-            .policy
+            .effective()
             .grant_policy
             .max_ttl_seconds
             .min(approval::M1_MAX_GRANT_TTL_SECONDS);
@@ -7411,6 +7614,7 @@ impl Authority {
             Some(key),
             &body_value,
             &response,
+            Some(migration_id),
             now,
         );
         self.commit_state(candidate)?;
@@ -7583,6 +7787,7 @@ impl Authority {
             Some(key),
             &body_value,
             &response,
+            Some(migration_id),
             now,
         );
         self.commit_state(candidate)?;
@@ -7797,6 +8002,55 @@ impl Authority {
                 now,
             );
         }
+        let ceiling_application = match self
+            .state
+            .approval_domain
+            .folded_ceiling(&device.tenant_id, &migration.task_id)
+        {
+            Ok(None) => None,
+            Ok(Some(folded)) => match approval::apply_policy_ceiling(&policy, &folded) {
+                Ok(application) => Some((folded, application)),
+                Err(error) => {
+                    return self.reject_approval_audited(
+                        &device.tenant_id,
+                        actor,
+                        Some(&migration.task_id),
+                        Some(migration_id),
+                        "policy_tighten",
+                        "policy_tighten",
+                        &resource_scope,
+                        Some(key),
+                        &body_value,
+                        ProtocolError::conflict_details(
+                            error.detail,
+                            error.message,
+                            json!({"reason": error.detail, "policy_error": error.code}),
+                        ),
+                        now,
+                    );
+                }
+            },
+            Err(error) => {
+                return self.reject_approval_audited(
+                    &device.tenant_id,
+                    actor,
+                    Some(&migration.task_id),
+                    Some(migration_id),
+                    "policy_tighten",
+                    "policy_tighten",
+                    &resource_scope,
+                    Some(key),
+                    &body_value,
+                    ProtocolError::conflict_details(
+                        error.detail,
+                        error.message,
+                        json!({"reason": error.detail, "policy_error": error.code}),
+                    ),
+                    now,
+                );
+            }
+        };
+        let ceiling_report = ceiling_view(ceiling_application.as_ref());
         let committed = matches!(
             migration.phase,
             MigrationPhase::Committed | MigrationPhase::Resumed
@@ -7813,6 +8067,16 @@ impl Authority {
             policy_version: body.policy_version,
             policy_digest: digest.clone(),
             policy,
+            effective_policy: ceiling_application
+                .as_ref()
+                .map(|(_, application)| application.effective_policy.clone()),
+            effective_policy_digest: ceiling_application
+                .as_ref()
+                .map(|(_, application)| application.effective_digest.clone()),
+            ceiling_sources: ceiling_application
+                .as_ref()
+                .map(|(folded, _)| folded.sources.clone())
+                .unwrap_or_default(),
             profile_supports_lease_begin: supports,
             registered_at_unix_ms: now,
         });
@@ -7851,6 +8115,7 @@ impl Authority {
             "tightened": true,
             "policy_version": body.policy_version,
             "policy_digest": digest,
+            "policy_ceiling": ceiling_report,
             "barriers": barriers.iter().map(|barrier| barrier_view(barrier)).collect::<Vec<_>>(),
             "drained": barriers.iter().all(|barrier| barrier.state == approval::BarrierState::Drained),
             "revocation_pending": barriers.iter().any(|barrier| barrier.state == approval::BarrierState::Draining),
@@ -7877,6 +8142,7 @@ impl Authority {
             Some(key),
             &body_value,
             &response,
+            Some(migration_id),
             now,
         );
         self.commit_state(candidate)?;
@@ -8037,6 +8303,7 @@ impl Authority {
                     body.idempotency_key.as_ref(),
                     &body_value,
                     &response,
+                    Some(&migration.migration_id),
                     now,
                 );
                 self.commit_state(candidate)?;
@@ -8064,6 +8331,7 @@ impl Authority {
                     body.idempotency_key.as_ref(),
                     &body_value,
                     &protocol_error,
+                    Some(&migration.migration_id),
                     now,
                 );
                 self.commit_state(candidate)?;
@@ -8226,6 +8494,7 @@ impl Authority {
                     body.idempotency_key.as_ref(),
                     &body_value,
                     &response,
+                    Some(&migration.migration_id),
                     now,
                 );
                 self.commit_state(candidate)?;
@@ -8253,6 +8522,7 @@ impl Authority {
                     body.idempotency_key.as_ref(),
                     &body_value,
                     &protocol_error,
+                    Some(&migration.migration_id),
                     now,
                 );
                 self.commit_state(candidate)?;
@@ -8454,6 +8724,27 @@ fn approval_protocol_error(error: approval::ApprovalError) -> ProtocolError {
         error.message,
         json!({"reason": error.reason}),
     )
+}
+
+/// Wire view of how the server-side policy ceiling affected an accepted
+/// policy (docs/17 §3.3 step 5 "注明来源").
+fn ceiling_view(
+    application: Option<&(approval::FoldedCeiling, approval::CeilingApplication)>,
+) -> Value {
+    match application {
+        None => json!({
+            "applied": false,
+            "sources": [],
+            "tightened_by": [],
+            "effective_policy_digest": Value::Null,
+        }),
+        Some((folded, application)) => json!({
+            "applied": true,
+            "sources": folded.sources,
+            "tightened_by": application.tightened_by,
+            "effective_policy_digest": application.effective_digest,
+        }),
+    }
 }
 
 fn grant_view(grant: &approval::GrantRecord) -> Value {
