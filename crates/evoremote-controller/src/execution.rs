@@ -590,8 +590,104 @@ fn now_unix_ms() -> u64 {
 
 pub type Clock = Box<dyn Fn() -> u64 + Send + Sync>;
 
+/// Next-day visible alert emitted when authoritative state persistence fails
+/// or owner lock is lost (docs/21 §1.3, docs/01 §10.3). Stored both in memory
+/// (visible even while `blocked == true`) and best-effort appended to an
+/// out-of-band JSONL failure-audit log separate from the state file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistenceFailureAlert {
+    pub alert_id: String,
+    pub scope: String,
+    pub reason: String,
+    pub error: String,
+    pub occurred_at_unix_ms: u64,
+    pub acknowledged: bool,
+    pub acknowledged_at_unix_ms: Option<u64>,
+    pub acknowledged_by: Option<String>,
+}
+
+const MAX_FAILURE_ALERTS: usize = 256;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum FailureAuditEntry {
+    Alert {
+        alert: PersistenceFailureAlert,
+    },
+    Ack {
+        alert_id: String,
+        acknowledged_by: String,
+        acknowledged_at_unix_ms: u64,
+    },
+}
+
+fn failure_audit_path(state_path: &Path) -> PathBuf {
+    crate::data_dir(state_path).join("failure-audit.jsonl")
+}
+
+fn append_failure_audit_entry(path: &Path, entry: &FailureAuditEntry) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut line = serde_json::to_vec(entry)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    line.push(b'\n');
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(&line)?;
+    file.sync_all()
+}
+
+fn load_failure_alerts(path: &Path) -> Vec<PersistenceFailureAlert> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut alerts: Vec<PersistenceFailureAlert> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<FailureAuditEntry>(trimmed) {
+            Ok(FailureAuditEntry::Alert { alert }) => {
+                if !alerts.iter().any(|existing| existing.alert_id == alert.alert_id) {
+                    alerts.push(alert);
+                }
+            }
+            Ok(FailureAuditEntry::Ack {
+                alert_id,
+                acknowledged_by,
+                acknowledged_at_unix_ms,
+            }) => {
+                if let Some(alert) = alerts.iter_mut().find(|entry| entry.alert_id == alert_id) {
+                    alert.acknowledged = true;
+                    alert.acknowledged_by = Some(acknowledged_by);
+                    alert.acknowledged_at_unix_ms = Some(acknowledged_at_unix_ms);
+                }
+            }
+            Err(_) => {
+                // Ignore truncated/corrupt tail lines from crashes.
+            }
+        }
+    }
+    if alerts.len() > MAX_FAILURE_ALERTS {
+        let excess = alerts.len() - MAX_FAILURE_ALERTS;
+        alerts.drain(..excess);
+    }
+    alerts
+}
+
 pub struct Authority {
     path: PathBuf,
+    failure_audit_log: PathBuf,
+    alerts: Vec<PersistenceFailureAlert>,
     state: AuthorityState,
     clock: Clock,
     owner: crate::OwnerGuard,
@@ -783,9 +879,13 @@ impl Authority {
         }
         let production = ProductionPolicy::default();
         let idempotency_retention_ms = production.idempotency_retention_ms;
+        let failure_audit_log = failure_audit_path(&path);
+        let alerts = load_failure_alerts(&failure_audit_log);
         let clock_for_struct = clock;
         let mut authority = Self {
             path,
+            failure_audit_log,
+            alerts,
             state: AuthorityState::new(state.incarnation.clone()),
             clock: clock_for_struct,
             owner,
@@ -988,14 +1088,16 @@ impl Authority {
         Ok(())
     }
 
-    /// Persist first, then apply. Failed persist leaves memory unchanged and
-    /// latches the explicit blocked state.
+    /// Persist first, then apply. Failed persist leaves memory unchanged,
+    /// latches the explicit blocked state, and records a next-day visible
+    /// alert in memory plus best-effort out-of-band `failure-audit.jsonl`.
     fn commit_state(&mut self, candidate: AuthorityState) -> Result<(), ProtocolError> {
         if self.blocked {
             return Err(ProtocolError::service_blocked());
         }
         if !self.owner.still_owns_path() {
             self.blocked = true;
+            self.record_persistence_failure("owner_lock_replaced", "owner lock replaced");
             return Err(ProtocolError::persistence_failed("owner lock replaced"));
         }
         match persist_state(&self.path, &self.owner, &candidate) {
@@ -1004,10 +1106,84 @@ impl Authority {
                 Ok(())
             }
             Err(error) => {
+                let message = error.to_string();
                 self.blocked = true;
-                Err(ProtocolError::persistence_failed(error.to_string()))
+                self.record_persistence_failure("state_persist_failed", &message);
+                Err(ProtocolError::persistence_failed(message))
             }
         }
+    }
+
+    fn record_persistence_failure(&mut self, reason: &str, error: &str) {
+        let now = self.now();
+        let alert = PersistenceFailureAlert {
+            alert_id: crate::random_token("alert"),
+            scope: "system".to_owned(),
+            reason: reason.to_owned(),
+            error: error.to_owned(),
+            occurred_at_unix_ms: now,
+            acknowledged: false,
+            acknowledged_at_unix_ms: None,
+            acknowledged_by: None,
+        };
+        if self.alerts.len() >= MAX_FAILURE_ALERTS {
+            let excess = self.alerts.len() - MAX_FAILURE_ALERTS + 1;
+            self.alerts.drain(..excess);
+        }
+        self.alerts.push(alert.clone());
+        let _ = append_failure_audit_entry(
+            &self.failure_audit_log,
+            &FailureAuditEntry::Alert { alert },
+        );
+    }
+
+    /// Read-only list of next-day visible persistence-failure alerts. Readable
+    /// even when the authority is `blocked == true`.
+    pub fn list_alerts(&self, _device: &DevicePrincipal) -> Result<Value, ProtocolError> {
+        let unacknowledged = self.alerts.iter().filter(|alert| !alert.acknowledged).count();
+        Ok(json!({
+            "blocked": self.blocked,
+            "total": self.alerts.len(),
+            "unacknowledged": unacknowledged,
+            "alerts": self.alerts,
+        }))
+    }
+
+    /// Marks a persistence-failure alert acknowledged. Naturally idempotent:
+    /// acknowledging an already-acknowledged alert replays its current state.
+    /// Does not clear `blocked`.
+    pub fn acknowledge_alert(
+        &mut self,
+        device: &DevicePrincipal,
+        alert_id: &str,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        let Some(alert) = self.alerts.iter_mut().find(|entry| entry.alert_id == alert_id) else {
+            return Err(ProtocolError::not_found("alert_not_found", "alert not found"));
+        };
+        let already = alert.acknowledged;
+        if !already {
+            alert.acknowledged = true;
+            alert.acknowledged_at_unix_ms = Some(now);
+            alert.acknowledged_by = Some(device.device_id.as_str().to_owned());
+            let _ = append_failure_audit_entry(
+                &self.failure_audit_log,
+                &FailureAuditEntry::Ack {
+                    alert_id: alert.alert_id.clone(),
+                    acknowledged_by: device.device_id.as_str().to_owned(),
+                    acknowledged_at_unix_ms: now,
+                },
+            );
+        }
+        Ok(json!({
+            "alert": alert.clone(),
+            "replayed": already,
+            "blocked": self.blocked,
+        }))
+    }
+
+    pub fn failure_audit_log_path(&self) -> &Path {
+        &self.failure_audit_log
     }
 
     fn staging_dir(&self) -> PathBuf {
