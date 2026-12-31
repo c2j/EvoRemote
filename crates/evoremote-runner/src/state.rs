@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use evoremote_protocol::e2::SideEffectClass;
 use evoremote_protocol::{
-    AttemptId, ExecutionId, IntentId, MigrationId, OperationId, PlatformInstanceId, RunnerId,
-    TaskId,
+    ApprovalId, ApprovalOption, ApprovalScope, AttemptId, ExecutionId, IntentId, MigrationId,
+    OperationId, PlatformInstanceId, RunnerId, TaskId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -232,6 +232,116 @@ pub struct LocalEvent {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ApprovalTrackingRecord {
+    pub approval_id: ApprovalId,
+    pub task_id: TaskId,
+    pub attempt_id: AttemptId,
+    pub execution_epoch: u64,
+    pub grant_version: u64,
+    #[serde(default)]
+    pub policy_version: Option<u64>,
+    #[serde(default)]
+    pub policy_digest: Option<String>,
+    pub scope: ApprovalScope,
+    #[serde(default)]
+    pub description: String,
+    pub options: Vec<ApprovalOption>,
+    pub expires_at_unix_ms: u64,
+    pub state: String,
+    #[serde(default)]
+    pub decision_kind: Option<String>,
+    #[serde(default)]
+    pub selected_option_id: Option<String>,
+    pub idempotency_key: String,
+    pub created_at_unix_ms: u64,
+    pub updated_at_unix_ms: u64,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+impl ApprovalTrackingRecord {
+    pub fn is_pending(&self) -> bool {
+        self.state == "pending"
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseTrackingRecord {
+    pub lease_id: String,
+    pub approval_id: ApprovalId,
+    pub task_id: TaskId,
+    pub migration_id: MigrationId,
+    pub attempt_id: AttemptId,
+    pub execution_epoch: u64,
+    #[serde(default)]
+    pub grant_id: Option<String>,
+    pub grant_version: u64,
+    pub policy_version: u64,
+    pub policy_digest: String,
+    pub option_id: String,
+    pub option_fingerprint: String,
+    pub fence_token: u64,
+    pub state: String,
+    #[serde(default)]
+    pub settlement: Option<String>,
+    pub expires_at_unix_ms: u64,
+    #[serde(default)]
+    pub begun_at_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub settled_at_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub revoke_requested_at_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub unknown_effect_review_id: Option<String>,
+    #[serde(default)]
+    pub begin_idempotency_key: Option<String>,
+    #[serde(default)]
+    pub settle_idempotency_key: Option<String>,
+}
+
+impl LeaseTrackingRecord {
+    pub fn is_active(&self) -> bool {
+        self.state == "active"
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.state == "settled"
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BarrierTrackingRecord {
+    pub barrier_id: String,
+    pub task_id: TaskId,
+    pub migration_id: MigrationId,
+    pub attempt_id: AttemptId,
+    pub triggered_by: String,
+    pub fence_at_trigger: u64,
+    pub state: String,
+    #[serde(default)]
+    pub pending_lease_ids: Vec<String>,
+    pub started_at_unix_ms: u64,
+    pub deadline_unix_ms: u64,
+    #[serde(default)]
+    pub unknown_effect_review_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ApprovalRecoveryReport {
+    pub kept_pending_approvals: Vec<ApprovalId>,
+    pub closed_approvals: Vec<(ApprovalId, String, String)>,
+    pub closed_issued_leases: Vec<(String, String)>,
+    pub active_leases_needing_settle: Vec<String>,
+    pub draining_barriers: Vec<String>,
+    pub drained_barriers: Vec<String>,
+    pub escalated_barriers: Vec<(String, Vec<String>)>,
+    pub blocked_attempt: Option<AttemptId>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RunnerState {
     pub schema_version: u32,
     pub runner_id: RunnerId,
@@ -241,6 +351,12 @@ pub struct RunnerState {
     pub effects: Vec<EffectRecord>,
     pub audits: Vec<RunnerAudit>,
     pub events: Vec<LocalEvent>,
+    #[serde(default)]
+    pub approvals: Vec<ApprovalTrackingRecord>,
+    #[serde(default)]
+    pub leases: Vec<LeaseTrackingRecord>,
+    #[serde(default)]
+    pub barriers: Vec<BarrierTrackingRecord>,
     pub next_effect_sequence: u64,
     pub next_audit_sequence: u64,
     pub next_event_sequence: u64,
@@ -261,6 +377,9 @@ impl RunnerState {
             effects: Vec::new(),
             audits: Vec::new(),
             events: Vec::new(),
+            approvals: Vec::new(),
+            leases: Vec::new(),
+            barriers: Vec::new(),
             next_effect_sequence: 0,
             next_audit_sequence: 0,
             next_event_sequence: 0,
@@ -1629,6 +1748,387 @@ impl RunnerStore {
             attempt: state.attempt.clone(),
             frozen: state.frozen,
         })
+    }
+
+    pub fn approvals(&self) -> Vec<ApprovalTrackingRecord> {
+        self.inner.lock().expect("store mutex").state.approvals.clone()
+    }
+
+    pub fn approval(&self, approval_id: &ApprovalId) -> Option<ApprovalTrackingRecord> {
+        self.inner
+            .lock()
+            .expect("store mutex")
+            .state
+            .approvals
+            .iter()
+            .find(|record| &record.approval_id == approval_id)
+            .cloned()
+    }
+
+    pub fn has_unresolved_pending_approval(&self, attempt_id: &AttemptId) -> bool {
+        let now = (self.clock)();
+        self.inner
+            .lock()
+            .expect("store mutex")
+            .state
+            .approvals
+            .iter()
+            .any(|record| {
+                &record.attempt_id == attempt_id
+                    && record.state == "pending"
+                    && now <= record.expires_at_unix_ms
+            })
+    }
+
+    pub fn upsert_approval(&self, record: ApprovalTrackingRecord) -> Result<(), RunnerError> {
+        let mut guard = self.inner.lock().expect("store mutex");
+        let mut candidate = guard.state.clone();
+        if let Some(existing) = candidate
+            .approvals
+            .iter_mut()
+            .find(|item| item.approval_id == record.approval_id)
+        {
+            *existing = record;
+        } else {
+            candidate.approvals.push(record);
+        }
+        self.persist_candidate(&mut guard, candidate)
+    }
+
+    pub fn leases(&self) -> Vec<LeaseTrackingRecord> {
+        self.inner.lock().expect("store mutex").state.leases.clone()
+    }
+
+    pub fn lease(&self, lease_id: &str) -> Option<LeaseTrackingRecord> {
+        self.inner
+            .lock()
+            .expect("store mutex")
+            .state
+            .leases
+            .iter()
+            .find(|record| record.lease_id == lease_id)
+            .cloned()
+    }
+
+    pub fn active_lease_for_attempt(&self, attempt_id: &AttemptId) -> Option<LeaseTrackingRecord> {
+        self.inner
+            .lock()
+            .expect("store mutex")
+            .state
+            .leases
+            .iter()
+            .find(|record| &record.attempt_id == attempt_id && record.state == "active")
+            .cloned()
+    }
+
+    pub fn upsert_lease(&self, record: LeaseTrackingRecord) -> Result<(), RunnerError> {
+        let mut guard = self.inner.lock().expect("store mutex");
+        let mut candidate = guard.state.clone();
+        if let Some(existing) = candidate
+            .leases
+            .iter_mut()
+            .find(|item| item.lease_id == record.lease_id)
+        {
+            *existing = record;
+        } else {
+            candidate.leases.push(record);
+        }
+        self.persist_candidate(&mut guard, candidate)
+    }
+
+    pub fn barriers(&self) -> Vec<BarrierTrackingRecord> {
+        self.inner.lock().expect("store mutex").state.barriers.clone()
+    }
+
+    pub fn has_draining_barriers(&self, attempt_id: &AttemptId) -> bool {
+        self.inner
+            .lock()
+            .expect("store mutex")
+            .state
+            .barriers
+            .iter()
+            .any(|barrier| &barrier.attempt_id == attempt_id && barrier.state == "draining")
+    }
+
+    pub fn upsert_barrier(&self, barrier: BarrierTrackingRecord) -> Result<(), RunnerError> {
+        let mut guard = self.inner.lock().expect("store mutex");
+        let mut candidate = guard.state.clone();
+        if let Some(existing) = candidate
+            .barriers
+            .iter_mut()
+            .find(|item| item.barrier_id == barrier.barrier_id)
+        {
+            *existing = barrier;
+        } else {
+            candidate.barriers.push(barrier);
+        }
+        self.persist_candidate(&mut guard, candidate)
+    }
+
+    pub fn replace_barriers_for_attempt(
+        &self,
+        attempt_id: &AttemptId,
+        barriers: Vec<BarrierTrackingRecord>,
+    ) -> Result<(), RunnerError> {
+        let mut guard = self.inner.lock().expect("store mutex");
+        let mut candidate = guard.state.clone();
+        candidate
+            .barriers
+            .retain(|item| &item.attempt_id != attempt_id);
+        candidate.barriers.extend(barriers);
+        self.persist_candidate(&mut guard, candidate)
+    }
+
+    /// Reconcile persisted approvals, execution leases, and G3 revocation
+    /// barriers after a Runner restart. Persist-first: rejects stale/expired
+    /// records, keeps valid pending approvals waiting, never fabricates
+    /// approvals/leases, and restores draining barriers to either keep waiting,
+    /// drain when all leases are settled, or escalate to unknown-effect review
+    /// past the barrier deadline.
+    pub fn reconcile_approvals_and_barriers_on_restart(
+        &self,
+    ) -> Result<ApprovalRecoveryReport, RunnerError> {
+        let now = (self.clock)();
+        let mut guard = self.inner.lock().expect("store mutex");
+        let mut candidate = guard.state.clone();
+        let mut report = ApprovalRecoveryReport::default();
+        let mut changed = false;
+
+        let current_attempt = candidate
+            .attempt
+            .as_ref()
+            .map(|attempt| (attempt.attempt_id.clone(), attempt.execution_epoch, attempt.state));
+
+        // 1. Reconcile pending approvals.
+        for index in 0..candidate.approvals.len() {
+            if candidate.approvals[index].state != "pending" {
+                continue;
+            }
+            let approval_id = candidate.approvals[index].approval_id.clone();
+            let attempt_id = candidate.approvals[index].attempt_id.clone();
+            let epoch = candidate.approvals[index].execution_epoch;
+            let expires_at = candidate.approvals[index].expires_at_unix_ms;
+            let matches_current = current_attempt
+                .as_ref()
+                .is_some_and(|(cur_attempt, cur_epoch, _)| {
+                    cur_attempt == &attempt_id && *cur_epoch == epoch
+                });
+            if !matches_current {
+                candidate.approvals[index].state = "invalid".to_string();
+                candidate.approvals[index].decision_kind = Some("rejected".to_string());
+                candidate.approvals[index].last_error =
+                    Some("stale_attempt_or_epoch".to_string());
+                candidate.approvals[index].updated_at_unix_ms = now;
+                push_audit(
+                    &mut candidate,
+                    Some(attempt_id.clone()),
+                    "approval_reconcile",
+                    "closed:invalid",
+                    format!("{approval_id} closed on restart: stale_attempt_or_epoch"),
+                    now,
+                );
+                report.closed_approvals.push((
+                    approval_id,
+                    "invalid".to_string(),
+                    "stale_attempt_or_epoch".to_string(),
+                ));
+                changed = true;
+            } else if now > expires_at {
+                candidate.approvals[index].state = "expired".to_string();
+                candidate.approvals[index].decision_kind = Some("expired".to_string());
+                candidate.approvals[index].last_error = Some("expired".to_string());
+                candidate.approvals[index].updated_at_unix_ms = now;
+                push_audit(
+                    &mut candidate,
+                    Some(attempt_id.clone()),
+                    "approval_reconcile",
+                    "closed:expired",
+                    format!("{approval_id} closed on restart: expired"),
+                    now,
+                );
+                report.closed_approvals.push((
+                    approval_id,
+                    "expired".to_string(),
+                    "expired".to_string(),
+                ));
+                changed = true;
+            } else {
+                report.kept_pending_approvals.push(approval_id);
+            }
+        }
+
+        // 2. Reconcile issued and active leases.
+        for index in 0..candidate.leases.len() {
+            let lease_state = candidate.leases[index].state.clone();
+            let lease_id = candidate.leases[index].lease_id.clone();
+            let attempt_id = candidate.leases[index].attempt_id.clone();
+            let epoch = candidate.leases[index].execution_epoch;
+            let expires_at = candidate.leases[index].expires_at_unix_ms;
+            if lease_state == "issued" {
+                let matches_current = current_attempt
+                    .as_ref()
+                    .is_some_and(|(cur_attempt, cur_epoch, _)| {
+                        cur_attempt == &attempt_id && *cur_epoch == epoch
+                    });
+                let reason = if !matches_current {
+                    Some(("invalid", "stale_attempt_or_epoch"))
+                } else if now > expires_at {
+                    Some(("expired", "lease_expired"))
+                } else {
+                    None
+                };
+                if let Some((new_state, reason)) = reason {
+                    candidate.leases[index].state = new_state.to_string();
+                    push_audit(
+                        &mut candidate,
+                        Some(attempt_id),
+                        "lease_reconcile",
+                        &format!("closed:{new_state}"),
+                        format!("{lease_id} issued lease closed on restart: {reason}"),
+                        now,
+                    );
+                    report
+                        .closed_issued_leases
+                        .push((lease_id, reason.to_string()));
+                    changed = true;
+                }
+            } else if lease_state == "active" {
+                report.active_leases_needing_settle.push(lease_id);
+            }
+        }
+
+        // 3. Reconcile G3 revocation barriers (never escalate already-settled leases).
+        let mut escalated_any = false;
+        let settled_lease_ids: BTreeSet<String> = candidate
+            .leases
+            .iter()
+            .filter(|lease| lease.state == "settled")
+            .map(|lease| lease.lease_id.clone())
+            .collect();
+        for index in 0..candidate.barriers.len() {
+            if candidate.barriers[index].state != "draining" {
+                continue;
+            }
+            let barrier_id = candidate.barriers[index].barrier_id.clone();
+            let attempt_id = candidate.barriers[index].attempt_id.clone();
+            let deadline = candidate.barriers[index].deadline_unix_ms;
+            let remaining: Vec<String> = candidate.barriers[index]
+                .pending_lease_ids
+                .iter()
+                .filter(|id| !settled_lease_ids.contains(*id))
+                .cloned()
+                .collect();
+            if remaining.is_empty() {
+                candidate.barriers[index].pending_lease_ids.clear();
+                candidate.barriers[index].state = "drained".to_string();
+                push_audit(
+                    &mut candidate,
+                    Some(attempt_id.clone()),
+                    "barrier_reconcile",
+                    "applied:drained",
+                    format!("{barrier_id} drained on restart (all leases settled)"),
+                    now,
+                );
+                push_event_record(
+                    &mut candidate,
+                    Some(attempt_id),
+                    "barrier_drained",
+                    serde_json::json!({"barrier_id": barrier_id}),
+                    now,
+                );
+                report.drained_barriers.push(barrier_id);
+                changed = true;
+            } else if now >= deadline {
+                let mut review_ids = candidate.barriers[index].unknown_effect_review_ids.clone();
+                for lease_id in &remaining {
+                    let review_id = format!("rev-{barrier_id}-{lease_id}");
+                    if !review_ids.contains(&review_id) {
+                        review_ids.push(review_id.clone());
+                    }
+                    if let Some(lease) = candidate
+                        .leases
+                        .iter_mut()
+                        .find(|item| &item.lease_id == lease_id && item.state != "settled")
+                    {
+                        lease.state = "expired".to_string();
+                        lease.unknown_effect_review_id = Some(review_id);
+                    }
+                }
+                candidate.barriers[index].pending_lease_ids = remaining;
+                candidate.barriers[index].state = "unknown_effect_escalated".to_string();
+                candidate.barriers[index].unknown_effect_review_ids = review_ids.clone();
+                push_audit(
+                    &mut candidate,
+                    Some(attempt_id.clone()),
+                    "barrier_reconcile",
+                    "escalated:unknown_effect_escalated",
+                    format!(
+                        "{barrier_id} timed out on restart; reviews={}",
+                        review_ids.join(",")
+                    ),
+                    now,
+                );
+                push_event_record(
+                    &mut candidate,
+                    Some(attempt_id),
+                    "barrier_unknown_effect_escalated",
+                    serde_json::json!({
+                        "barrier_id": barrier_id,
+                        "unknown_effect_review_ids": review_ids,
+                    }),
+                    now,
+                );
+                report.escalated_barriers.push((barrier_id, review_ids));
+                escalated_any = true;
+                changed = true;
+            } else {
+                candidate.barriers[index].pending_lease_ids = remaining;
+                report.draining_barriers.push(barrier_id);
+            }
+        }
+
+        if escalated_any {
+            if let Some(attempt) = candidate.attempt.clone() {
+                if matches!(
+                    attempt.state,
+                    RuntimeState::Running | RuntimeState::WaitingApproval
+                ) {
+                    if let Ok(()) = check_transition(attempt.state, RuntimeState::Blocked) {
+                        let from = attempt.state;
+                        if let Some(record) = candidate.attempt.as_mut() {
+                            record.state = RuntimeState::Blocked;
+                            record.updated_at_unix_ms = now;
+                        }
+                        push_audit(
+                            &mut candidate,
+                            Some(attempt.attempt_id.clone()),
+                            "runtime_transition",
+                            "applied",
+                            format!("{from} -> blocked (barrier timeout escalated)"),
+                            now,
+                        );
+                        push_event_record(
+                            &mut candidate,
+                            Some(attempt.attempt_id.clone()),
+                            "runtime_state_changed",
+                            serde_json::json!({
+                                "from": from,
+                                "to": RuntimeState::Blocked,
+                                "reason": "barrier_unknown_effect_escalated",
+                            }),
+                            now,
+                        );
+                        report.blocked_attempt = Some(attempt.attempt_id);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if changed {
+            self.persist_candidate(&mut guard, candidate)?;
+        }
+        Ok(report)
     }
 }
 

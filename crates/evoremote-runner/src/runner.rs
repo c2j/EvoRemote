@@ -7,27 +7,34 @@ use std::time::Duration;
 
 use evoremote_controller::session_portability::PackagePolicy;
 use evoremote_protocol::e2::{
-    CancelStatusBody, CancelStatusReport, ReconcileBody, RunnerHeartbeatBody, SideEffectClass,
-    StartAckBody, StartClaimBody,
+    CancelStatusBody, CancelStatusReport, LeaseSettleBody, ReconcileBody, RunnerHeartbeatBody,
+    SideEffectClass, StartAckBody, StartClaimBody,
 };
 use evoremote_protocol::{
-    AttemptId, ExecutionId, IntentId, MigrationId, PlatformInstanceId, RunnerId, TaskId,
+    AttemptId, ExecutionId, IdempotencyKey, IntentId, MigrationId, PlatformInstanceId, RunnerId,
+    TaskId,
 };
 use serde_json::{Value, json};
 
 use crate::acp::AcpSession;
-use crate::client::{AckStartView, ControllerClient, HeartbeatView, ReconcileView, StartClaimView};
+use crate::client::{
+    AckStartView, ControllerClient, HeartbeatView, LeaseSettleView, ReconcileView, StartClaimView,
+};
 use crate::effects::{EffectGate, FsWriteOutcome, NetworkOutcome};
 use crate::error::{EffectError, RunnerError};
 use crate::fsutil::{now_unix_ms, sha256_prefixed};
 use crate::restore::{HandoffPayloadV1, RestoreReport, prepare_attempt_workspace, restore_handoff};
 use crate::runtime::RuntimeState;
 use crate::state::{
-    AttemptContext, AttemptRecord, Clock, EffectReview, EffectState, ExecutionResult,
-    RecoveryResult, RunnerStore, StopBoundaryKind, side_effect_class_str,
+    ApprovalRecoveryReport, AttemptContext, AttemptRecord, BarrierTrackingRecord, Clock,
+    EffectReview, EffectState, ExecutionResult, LeaseTrackingRecord, RecoveryResult, RunnerStore,
+    StopBoundaryKind, side_effect_class_str,
 };
 use crate::terminal::{StopEvidence, TerminalManager};
-use crate::toolhost::{PermissionMode, ToolHost, event_body};
+use crate::toolhost::{
+    ApprovalAnswerDelivery, ConsumedApproval, ControllerApprovalConfig, LeaseSettlement,
+    PermissionMode, RpcError, ToolHost, event_body,
+};
 
 pub fn system_clock() -> Clock {
     Arc::new(now_unix_ms)
@@ -45,6 +52,7 @@ pub struct RunnerConfig {
     pub http_timeout_ms: u64,
     pub acp_timeout_ms: u64,
     pub permission_mode: PermissionMode,
+    pub controller_approval: Option<ControllerApprovalConfig>,
     pub auto_heartbeat: bool,
     pub allow_non_loopback: bool,
     pub clock: Clock,
@@ -69,6 +77,7 @@ impl RunnerConfig {
             http_timeout_ms: 5_000,
             acp_timeout_ms: 10_000,
             permission_mode: PermissionMode::FailClosed,
+            controller_approval: None,
             auto_heartbeat: false,
             allow_non_loopback: false,
             clock: system_clock(),
@@ -391,6 +400,17 @@ impl Runner {
                 config.controller_addr
             )));
         }
+        if config.permission_mode == PermissionMode::AutoApprove
+            && config
+                .controller_approval
+                .as_ref()
+                .is_some_and(|cfg| !cfg.allow_local_auto_approve)
+        {
+            return Err(RunnerError::InvalidConfig(
+                "local PermissionMode::AutoApprove is forbidden for M1/M2 controller-enforced profiles"
+                    .to_string(),
+            ));
+        }
         let store = RunnerStore::open_with_clock(
             &config.state_dir,
             config.runner_id.clone(),
@@ -478,7 +498,137 @@ impl Runner {
     }
 
     pub fn recover_in_flight(&self) -> Result<RecoveryResult, RunnerError> {
+        let _ = self.reconcile_approvals_on_restart()?;
         self.shared.recover_in_flight()
+    }
+
+    /// Reconcile persisted approvals, execution leases, and G3 revocation
+    /// barriers after a restart. Any `active` lease left unsettled across the
+    /// restart is never replayed or fabricated as not-applied; it is settled as
+    /// `unknown` using its immutable `fence_token` when the Controller is
+    /// reachable, or flagged for unknown-effect review and the attempt is blocked.
+    pub fn reconcile_approvals_on_restart(&self) -> Result<ApprovalRecoveryReport, RunnerError> {
+        let report = self.shared.store.reconcile_approvals_and_barriers_on_restart()?;
+        if !report.active_leases_needing_settle.is_empty() {
+            let mut blocked_any = false;
+            for lease_id in &report.active_leases_needing_settle {
+                let Some(tracked) = self.shared.store.lease(lease_id) else {
+                    continue;
+                };
+                let settle_key = tracked
+                    .settle_idempotency_key
+                    .clone()
+                    .unwrap_or_else(|| format!("restart-settle-{lease_id}-unknown"));
+                let body = LeaseSettleBody {
+                    task_id: tracked.task_id.clone(),
+                    attempt_id: tracked.attempt_id.clone(),
+                    execution_epoch: tracked.execution_epoch,
+                    fence_token: tracked.fence_token,
+                    settlement: "unknown".to_string(),
+                    idempotency_key: IdempotencyKey::new(settle_key.clone()).ok(),
+                };
+                match self.shared.client.settle_lease(lease_id, &body) {
+                    Ok(settled) => {
+                        let updated = LeaseTrackingRecord {
+                            state: settled.lease.state.clone(),
+                            settlement: settled.lease.settlement.clone(),
+                            settled_at_unix_ms: settled.lease.settled_at_unix_ms,
+                            settle_idempotency_key: Some(settle_key),
+                            unknown_effect_review_id: settled.lease.unknown_effect_review_id.clone(),
+                            ..tracked.clone()
+                        };
+                        let _ = self.shared.store.upsert_lease(updated);
+                        if !settled.barriers.is_empty() {
+                            let barriers: Vec<BarrierTrackingRecord> = settled
+                                .barriers
+                                .iter()
+                                .map(|b| BarrierTrackingRecord {
+                                    barrier_id: b.barrier_id.clone(),
+                                    task_id: b.task_id.clone(),
+                                    migration_id: b.migration_id.clone(),
+                                    attempt_id: b.attempt_id.clone(),
+                                    triggered_by: b.triggered_by.clone(),
+                                    fence_at_trigger: b.fence_at_trigger,
+                                    state: b.state.clone(),
+                                    pending_lease_ids: b.pending_lease_ids.clone(),
+                                    started_at_unix_ms: b.started_at_unix_ms,
+                                    deadline_unix_ms: b.deadline_unix_ms,
+                                    unknown_effect_review_ids: b.unknown_effect_review_ids.clone(),
+                                })
+                                .collect();
+                            let _ = self
+                                .shared
+                                .store
+                                .replace_barriers_for_attempt(&tracked.attempt_id, barriers);
+                        }
+                        let _ = self.shared.store.record_audit(
+                            Some(tracked.attempt_id.clone()),
+                            "lease_reconcile",
+                            "applied:settled_unknown",
+                            format!(
+                                "lease {lease_id} settled as unknown on restart immutable_fence={}",
+                                tracked.fence_token
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        blocked_any = true;
+                        let _ = self.shared.store.record_audit(
+                            Some(tracked.attempt_id.clone()),
+                            "lease_reconcile",
+                            &format!("rejected:{}", err.code),
+                            format!(
+                                "lease {lease_id} could not settle unknown on restart: {}",
+                                err.message
+                            ),
+                        );
+                        if err.is_transport() || err.is_frozen_response() {
+                            let _ = self.shared.store.freeze_locally(&format!(
+                                "restart_active_lease_settle_failed:{}",
+                                err.code
+                            ));
+                        }
+                    }
+                }
+            }
+            if blocked_any {
+                if let Some(attempt) = self.shared.store.attempt() {
+                    if matches!(
+                        attempt.state,
+                        RuntimeState::Running | RuntimeState::WaitingApproval
+                    ) {
+                        let _ = self
+                            .shared
+                            .store
+                            .transition_attempt(&attempt.attempt_id, RuntimeState::Blocked);
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    pub fn consume_approval_answer(
+        &self,
+        answer: &ApprovalAnswerDelivery,
+    ) -> Result<ConsumedApproval, RpcError> {
+        let host = self
+            .shared
+            .active_host()
+            .ok_or_else(|| RpcError::new(-32000, "no_active_attempt"))?;
+        host.consume_approval_answer(answer)
+    }
+
+    pub fn settle_active_lease(
+        &self,
+        lease_id: &str,
+        settlement: LeaseSettlement,
+    ) -> Result<LeaseSettleView, RpcError> {
+        let host = self
+            .shared
+            .active_host()
+            .ok_or_else(|| RpcError::new(-32000, "no_active_attempt"))?;
+        host.settle_active_lease(lease_id, settlement)
     }
 
     pub fn reconcile(&self) -> Result<ReconcileView, RunnerError> {
@@ -831,7 +981,7 @@ impl Runner {
             report_summary.clone(),
         )?;
 
-        let host = Arc::new(ToolHost::new(
+        let mut host_builder = ToolHost::new(
             workspace.clone(),
             ctx.clone(),
             Arc::clone(&self.shared.store),
@@ -839,7 +989,11 @@ impl Runner {
             Arc::clone(&self.shared.effects),
             Arc::clone(&self.shared.terminals),
             self.config.permission_mode,
-        ));
+        );
+        if let Some(cfg) = self.config.controller_approval.clone() {
+            host_builder = host_builder.with_controller_approval(cfg);
+        }
+        let host = Arc::new(host_builder);
         let mut session = match AcpSession::spawn(
             &self.config.agent_program,
             &self.config.agent_args,
@@ -1044,7 +1198,7 @@ impl Runner {
             )?;
             (report.session_id, Some(summary))
         };
-        let host = Arc::new(ToolHost::new(
+        let mut host_builder = ToolHost::new(
             workspace.clone(),
             ctx.clone(),
             Arc::clone(&self.shared.store),
@@ -1052,7 +1206,11 @@ impl Runner {
             Arc::clone(&self.shared.effects),
             Arc::clone(&self.shared.terminals),
             self.config.permission_mode,
-        ));
+        );
+        if let Some(cfg) = self.config.controller_approval.clone() {
+            host_builder = host_builder.with_controller_approval(cfg);
+        }
+        let host = Arc::new(host_builder);
         let mut session = match AcpSession::spawn(
             &self.config.agent_program,
             &self.config.agent_args,
@@ -1088,9 +1246,19 @@ impl Runner {
             .map(|attempt| attempt.state)
             .unwrap_or(RuntimeState::Running);
         if current_state == RuntimeState::WaitingApproval {
-            self.shared
+            let keep_waiting = self
+                .shared
                 .store
-                .transition_attempt(&assignment.attempt_id, RuntimeState::Running)?;
+                .has_unresolved_pending_approval(&assignment.attempt_id)
+                || self
+                    .shared
+                    .store
+                    .has_draining_barriers(&assignment.attempt_id);
+            if !keep_waiting {
+                self.shared
+                    .store
+                    .transition_attempt(&assignment.attempt_id, RuntimeState::Running)?;
+            }
         }
         if self.shared.store.is_frozen() {
             if let Err(err) = self.shared.reconcile_for(&ctx, ctx.execution_epoch) {
