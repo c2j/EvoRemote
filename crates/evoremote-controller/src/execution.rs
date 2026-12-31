@@ -1567,7 +1567,109 @@ impl Authority {
         candidate
             .idempotency
             .retain(|record| now.saturating_sub(record.created_at_unix_ms) < retention);
+        self.cleanup_approval_idempotency(candidate, now);
         Ok(())
+    }
+
+    /// Scoped wiring of [`approval::ApprovalDomain::cleanup_idempotency`] /
+    /// [`approval::ApprovalDomain::release_idempotency`] (docs/17 B5, 30-day
+    /// retention after a migration is terminal). A record is only released
+    /// when retention has elapsed AND its target migration is terminal (aborted
+    /// or superseded by a newer executing migration) with no unresolved
+    /// pending approval and no live (`Issued`/`Active`) lease.
+    fn cleanup_approval_idempotency(&self, candidate: &mut AuthorityState, now: u64) {
+        let retention = approval::POLICY_DIGEST_RETENTION_MS;
+        let migrations = &candidate.migrations;
+        let approvals = &candidate.approvals;
+        let live_leases: Vec<(TenantId, MigrationId)> = candidate
+            .approval_domain
+            .leases
+            .iter()
+            .filter(|lease| {
+                matches!(
+                    lease.state,
+                    approval::LeaseState::Issued | approval::LeaseState::Active
+                )
+            })
+            .map(|lease| (lease.tenant_id.clone(), lease.migration_id.clone()))
+            .collect();
+        let mut removed_by_tenant: BTreeMap<TenantId, usize> = BTreeMap::new();
+        let removed = candidate.approval_domain.release_idempotency(|record| {
+            if now.saturating_sub(record.created_at_unix_ms) < retention {
+                return false;
+            }
+            let tenant_id = &record.tenant_id;
+            match record.migration_id.as_ref() {
+                Some(migration_id) => {
+                    let Some(migration) = migrations.iter().find(|entry| {
+                        entry.tenant_id == *tenant_id && entry.migration_id == *migration_id
+                    }) else {
+                        return false;
+                    };
+                    let has_live_lease = live_leases.iter().any(|(lease_tenant, lease_mig)| {
+                        lease_tenant == tenant_id && lease_mig == migration_id
+                    });
+                    if has_live_lease {
+                        return false;
+                    }
+                    let has_pending_for_task = approvals.iter().any(|approval| {
+                        approval.tenant_id == *tenant_id
+                            && approval.task_id == migration.task_id
+                            && approval_is_unresolved_pending(approval)
+                    });
+                    if has_pending_for_task {
+                        return false;
+                    }
+                    if migration.phase == MigrationPhase::Aborted {
+                        return true;
+                    }
+                    // Superseded only when another migration for the same task
+                    // is executing at a strictly higher epoch.
+                    migrations.iter().any(|other| {
+                        other.tenant_id == *tenant_id
+                            && other.task_id == migration.task_id
+                            && other.migration_id != *migration_id
+                            && matches!(
+                                other.phase,
+                                MigrationPhase::Committed | MigrationPhase::Resumed
+                            )
+                            && other.owner.execution_epoch > migration.owner.execution_epoch
+                    })
+                }
+                None => {
+                    // Legacy record without migration_id: release only when
+                    // the whole tenant is quiescent.
+                    let has_active_migration = migrations.iter().any(|entry| {
+                        entry.tenant_id == *tenant_id && entry.phase != MigrationPhase::Aborted
+                    });
+                    let has_pending = approvals.iter().any(|approval| {
+                        approval.tenant_id == *tenant_id
+                            && approval_is_unresolved_pending(approval)
+                    });
+                    let has_live_lease = live_leases
+                        .iter()
+                        .any(|(lease_tenant, _)| lease_tenant == tenant_id);
+                    !has_active_migration && !has_pending && !has_live_lease
+                }
+            }
+        });
+        for record in removed {
+            *removed_by_tenant.entry(record.tenant_id).or_insert(0) += 1;
+        }
+        for (tenant_id, count) in removed_by_tenant {
+            Self::audit_apply(
+                candidate,
+                &tenant_id,
+                "authority.cleanup",
+                None,
+                None,
+                "approval_idempotency_cleanup",
+                format!(
+                    "released {count} terminal approval idempotency record(s) past {retention}ms retention"
+                ),
+                now,
+            );
+        }
     }
 
     /// Returns the stored response for an exact replay, or `idempotency_conflict`
@@ -8699,10 +8801,14 @@ impl Authority {
             })
             .cloned()
             .collect();
+        let before_idempotency = candidate.approval_domain.idempotency.len();
+        self.cleanup_approval_idempotency(&mut candidate, now);
+        let idempotency_cleaned = candidate.approval_domain.idempotency.len() != before_idempotency;
         let changed = !expiry_barriers.is_empty()
             || !expired_leases.is_empty()
             || !review_ids.is_empty()
-            || !expired_approvals.is_empty();
+            || !expired_approvals.is_empty()
+            || idempotency_cleaned;
         if changed {
             self.commit_state(candidate)?;
         }
