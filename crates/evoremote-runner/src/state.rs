@@ -660,7 +660,7 @@ impl RunnerStore {
             .clone()
     }
 
-    fn now(&self) -> u64 {
+    pub fn now(&self) -> u64 {
         (self.clock)()
     }
 

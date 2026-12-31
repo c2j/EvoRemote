@@ -1194,7 +1194,7 @@ impl ToolHost {
             }
             None => self.next_approval_id(&tool_call),
         };
-        let now = crate::fsutil::now_unix_ms();
+        let now = self.store.now();
         let expires_at_unix_ms = params
             .get("expiresAtUnixMs")
             .and_then(Value::as_u64)
@@ -1258,7 +1258,7 @@ impl ToolHost {
             Ok(reply) => reply,
             Err(err) => {
                 tracking.last_error = Some(err.code.clone());
-                tracking.updated_at_unix_ms = crate::fsutil::now_unix_ms();
+                tracking.updated_at_unix_ms = self.store.now();
                 if err.is_transport() || err.is_frozen_response() {
                     let _ = self.store.upsert_approval(tracking);
                     let _ = self.store.freeze_locally(&format!(
@@ -1351,7 +1351,7 @@ impl ToolHost {
                     "auto_approved response lacked execution lease",
                 );
             };
-            let check_now = crate::fsutil::now_unix_ms();
+            let check_now = self.store.now();
             if let Err(reason) =
                 self.verify_lease_binding(&lease, &approval_id, &option_id, &cfg, check_now)
             {
@@ -1439,7 +1439,7 @@ impl ToolHost {
         tracking.state = "invalid".to_string();
         tracking.decision_kind = Some("rejected".to_string());
         tracking.last_error = Some(reason.to_string());
-        tracking.updated_at_unix_ms = crate::fsutil::now_unix_ms();
+        tracking.updated_at_unix_ms = self.store.now();
         let approval_id = tracking.approval_id.clone();
         let _ = self.store.upsert_approval(tracking);
         let _ = self.store.record_audit(
@@ -1559,7 +1559,7 @@ impl ToolHost {
         &self,
         answer: &ApprovalAnswerDelivery,
     ) -> Result<ConsumedApproval, RpcError> {
-        let now = crate::fsutil::now_unix_ms();
+        let now = self.store.now();
         let Some(mut record) = self.store.approval(&answer.approval_id) else {
             let _ = self.store.record_audit(
                 Some(self.ctx.attempt_id.clone()),
@@ -1741,7 +1741,7 @@ impl ToolHost {
         record.state = "approved".to_string();
         record.decision_kind = Some(answer.decision_kind.clone());
         record.selected_option_id = Some(selected.option_id.clone());
-        record.updated_at_unix_ms = crate::fsutil::now_unix_ms();
+        record.updated_at_unix_ms = self.store.now();
         self.store
             .upsert_approval(record)
             .map_err(|err| RpcError::internal(format!("approval_persist_failed: {err}")))?;
