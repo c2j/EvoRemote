@@ -1926,30 +1926,212 @@ mod tests {
         PackagePolicy::default()
     }
 
-    fn workspace_with(files: &[(&str, &str)]) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "evoremote-adapter-{}-{}",
+    static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// Collision-resistant directory name (issue #16). The previous name was
+    /// `<nanos><pid>` only; on macOS the wall clock advances in whole
+    /// microseconds, so parallel tests that allocate within the same
+    /// microsecond produced the same name and `create_dir_all` silently
+    /// shared one directory between them. The process-wide counter makes two
+    /// names differ even within one clock tick; the per-process random value
+    /// separates runs whose pid was recycled at the same clock reading.
+    fn unique_temp_name(prefix: &str) -> String {
+        use std::hash::{BuildHasher, Hasher};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let serial = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u64(serial);
+        hasher.write_u128(nanos);
+        format!(
+            "{prefix}-{}-{nanos:x}-{serial}-{:016x}",
             std::process::id(),
-            uuid_like()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        for (path, content) in files {
-            let full = dir.join(path);
-            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-            std::fs::write(full, content).unwrap();
-        }
-        dir
+            hasher.finish()
+        )
     }
 
-    fn uuid_like() -> String {
-        format!(
-            "{}{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            std::process::id()
-        )
+    /// Allocates a private temporary directory under the system temp dir with
+    /// `create_dir`, never `create_dir_all`: an existing directory is a
+    /// collision, which is retried under a fresh name instead of being
+    /// shared. `name(attempt)` yields the candidate name for each attempt so
+    /// the exclusivity contract can be tested with a deliberately colliding
+    /// name source.
+    fn allocate_temp_dir(prefix: &str, name: impl Fn(usize) -> String) -> PathBuf {
+        for attempt in 0..64usize {
+            let dir = std::env::temp_dir().join(name(attempt));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return dir,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create temp dir {}: {error}", dir.display()),
+            }
+        }
+        panic!("could not allocate a unique temp dir for {prefix} after 64 attempts");
+    }
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        allocate_temp_dir(prefix, |attempt| {
+            // The attempt is part of the name only to make the retry visible
+            // in tests; the counter already keeps names distinct.
+            if attempt == 0 {
+                unique_temp_name(prefix)
+            } else {
+                format!("{}-retry{attempt}", unique_temp_name(prefix))
+            }
+        })
+    }
+
+    /// Owned handle for a per-test workspace. Dropping the original removes
+    /// the directory unless the test is panicking, in which case the scene is
+    /// kept (and its path printed) for inspection. `clone` yields a
+    /// non-owning alias so helper threads can use the path without
+    /// shortening the directory's lifetime or weakening the owning test's
+    /// assertions.
+    struct Workspace {
+        path: PathBuf,
+        owner: bool,
+    }
+
+    impl Workspace {
+        fn new(prefix: &str, files: &[(&str, &str)]) -> Self {
+            let dir = unique_temp_dir(prefix);
+            for (path, content) in files {
+                let full = dir.join(path);
+                std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+                std::fs::write(full, content).unwrap();
+            }
+            Self {
+                path: dir,
+                owner: true,
+            }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl std::ops::Deref for Workspace {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for Workspace {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Clone for Workspace {
+        fn clone(&self) -> Self {
+            Self {
+                path: self.path.clone(),
+                owner: false,
+            }
+        }
+    }
+
+    impl std::fmt::Debug for Workspace {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Workspace")
+                .field("path", &self.path)
+                .field("owner", &self.owner)
+                .finish()
+        }
+    }
+
+    impl Drop for Workspace {
+        fn drop(&mut self) {
+            if !self.owner {
+                return;
+            }
+            if std::thread::panicking() {
+                eprintln!(
+                    "keeping failed-test workspace scene at {}",
+                    self.path.display()
+                );
+                return;
+            }
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn workspace_with(files: &[(&str, &str)]) -> Workspace {
+        Workspace::new("evoremote-adapter", files)
+    }
+
+    // -- temp dir isolation (issue #16) ---------------------------------------
+
+    #[test]
+    fn temp_dir_allocation_is_exclusive_and_retries_on_collision() {
+        let pid = std::process::id();
+        // A name source that collides on the first attempt by construction.
+        let colliding = |attempt: usize| format!("evoremote-adapter-probe-{pid}-{attempt}");
+        let preexisting = std::env::temp_dir().join(colliding(0));
+        let _ = std::fs::remove_dir_all(&preexisting);
+        std::fs::create_dir_all(preexisting.join("docs")).unwrap();
+        std::fs::write(preexisting.join("docs/spec.md"), "OTHER-TEST").unwrap();
+
+        let first = allocate_temp_dir("evoremote-adapter-probe", colliding);
+        // The pre-existing directory is never handed out or shared.
+        assert_ne!(first, preexisting, "allocation reused an existing directory");
+        assert!(!first.join("docs").exists(), "allocation shared another test's files");
+        let second = allocate_temp_dir("evoremote-adapter-probe", colliding);
+        assert_ne!(first, second, "two allocations returned the same directory");
+        assert!(first.is_dir() && second.is_dir());
+
+        let _ = std::fs::remove_dir_all(&preexisting);
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+    }
+
+    #[test]
+    fn temp_dir_concurrent_allocation_never_shares_directories() {
+        let workers: Vec<_> = (0..16)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    (0..200).map(|_| unique_temp_dir("evoremote-adapter-stress")).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut all = std::collections::BTreeSet::new();
+        let mut total = 0usize;
+        for worker in workers {
+            for path in worker.join().unwrap() {
+                assert!(path.is_dir(), "{} missing", path.display());
+                assert!(all.insert(path.clone()), "duplicate temp dir {}", path.display());
+                total += 1;
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+        assert_eq!(total, 16 * 200);
+        assert_eq!(all.len(), total);
+    }
+
+    #[test]
+    fn workspace_handle_cleans_up_on_drop_keeps_scene_on_panic_and_aliases_do_not_own() {
+        let (sender, scene) = std::sync::mpsc::channel();
+        let panicked = std::thread::spawn(move || {
+            let ws = workspace_with(&[("leak.txt", "x")]);
+            sender.send(ws.path().to_path_buf()).unwrap();
+            panic!("simulated failing test");
+        });
+        assert!(panicked.join().is_err());
+        let kept = scene.recv().unwrap();
+        assert!(kept.join("leak.txt").exists(), "failed-test scene must be kept");
+        let _ = std::fs::remove_dir_all(&kept);
+
+        let ws = workspace_with(&[("a.txt", "a")]);
+        let alias = ws.clone();
+        let path = ws.path().to_path_buf();
+        drop(alias);
+        assert!(path.join("a.txt").exists(), "alias drop removed the workspace early");
+        drop(ws);
+        assert!(!path.exists(), "owned drop must remove the workspace");
     }
 
     // -- manifest ------------------------------------------------------------
