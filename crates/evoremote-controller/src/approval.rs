@@ -657,16 +657,34 @@ fn same_rule_key(a: &PolicyTool, b: &PolicyTool) -> bool {
 /// *explicitly* relaxes the bound: a tool rule overlapping a stricter bound
 /// rule, or a tool rule not covered by any bound rule but looser than the
 /// bound's `default_decision`, or a network binding other than the bound's.
+/// How numeric caps (`max_ttl_seconds`, `max_wall_clock_seconds`,
+/// `max_tool_calls`) are enforced when a declared policy exceeds a ceiling.
+///
+/// Defaults to [`NumericCapMode::StrictReject`] (fail-closed): declaring a
+/// higher numeric cap than the ceiling is rejected with
+/// `policy_ceiling_violation` rather than silently clamped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NumericCapMode {
+    #[default]
+    StrictReject,
+    IntersectMin,
+}
+
 /// Silence is not relaxation: a scope the declaration does not mention
-/// inherits the stricter bound decision in the effective policy. Numeric
-/// caps are intersected with `min`. `error_detail` distinguishes a package
-/// violating a ceiling (`policy_ceiling_violation`) from two ceilings that
-/// are inconsistent with each other (`policy_ceiling_conflict`).
+/// inherits the stricter bound decision in the effective policy. Under
+/// [`NumericCapMode::StrictReject`] (the default), a declared numeric cap
+/// exceeding the bound is rejected fail-closed. Under
+/// [`NumericCapMode::IntersectMin`], numeric caps are clamped with `min`.
+/// `error_detail` distinguishes a package violating a ceiling
+/// (`policy_ceiling_violation`) from two ceilings that are inconsistent with
+/// each other (`policy_ceiling_conflict`).
 fn intersect_with_bound(
     declared: &ApprovalPolicy,
     bound: &ApprovalPolicy,
     sources: &[CeilingSource],
     error_detail: &'static str,
+    numeric_cap_mode: NumericCapMode,
 ) -> Result<CeilingApplication, PolicyError> {
     let source_ids = sources
         .iter()
@@ -732,6 +750,12 @@ fn intersect_with_bound(
         ));
     }
     if bound.grant_policy.max_ttl_seconds < declared.grant_policy.max_ttl_seconds {
+        if numeric_cap_mode == NumericCapMode::StrictReject {
+            return Err(reject(format!(
+                "grant_policy.max_ttl_seconds {} relaxes ceiling limit {}",
+                declared.grant_policy.max_ttl_seconds, bound.grant_policy.max_ttl_seconds
+            )));
+        }
         effective.grant_policy.max_ttl_seconds = bound.grant_policy.max_ttl_seconds;
         tightened_by.push(format!(
             "grant_policy.max_ttl_seconds={}",
@@ -739,6 +763,12 @@ fn intersect_with_bound(
         ));
     }
     if bound.resources.max_wall_clock_seconds < declared.resources.max_wall_clock_seconds {
+        if numeric_cap_mode == NumericCapMode::StrictReject {
+            return Err(reject(format!(
+                "resources.max_wall_clock_seconds {} relaxes ceiling limit {}",
+                declared.resources.max_wall_clock_seconds, bound.resources.max_wall_clock_seconds
+            )));
+        }
         effective.resources.max_wall_clock_seconds = bound.resources.max_wall_clock_seconds;
         tightened_by.push(format!(
             "resources.max_wall_clock_seconds={}",
@@ -746,6 +776,12 @@ fn intersect_with_bound(
         ));
     }
     if bound.resources.max_tool_calls < declared.resources.max_tool_calls {
+        if numeric_cap_mode == NumericCapMode::StrictReject {
+            return Err(reject(format!(
+                "resources.max_tool_calls {} relaxes ceiling limit {}",
+                declared.resources.max_tool_calls, bound.resources.max_tool_calls
+            )));
+        }
         effective.resources.max_tool_calls = bound.resources.max_tool_calls;
         tightened_by.push(format!(
             "resources.max_tool_calls={}",
@@ -792,12 +828,28 @@ fn intersect_with_bound(
 }
 
 /// Applies the folded server-side ceilings to a package's declared approval
-/// policy (docs/17 §3.3 step 5).
+/// policy (docs/17 §3.3 step 5) using the default fail-closed
+/// [`NumericCapMode::StrictReject`] policy.
 pub fn apply_policy_ceiling(
     declared: &ApprovalPolicy,
     ceiling: &FoldedCeiling,
 ) -> Result<CeilingApplication, PolicyError> {
-    intersect_with_bound(declared, &ceiling.policy, &ceiling.sources, "policy_ceiling_violation")
+    apply_policy_ceiling_with_mode(declared, ceiling, NumericCapMode::StrictReject)
+}
+
+/// Applies the folded server-side ceilings with an explicit [`NumericCapMode`].
+pub fn apply_policy_ceiling_with_mode(
+    declared: &ApprovalPolicy,
+    ceiling: &FoldedCeiling,
+    numeric_cap_mode: NumericCapMode,
+) -> Result<CeilingApplication, PolicyError> {
+    intersect_with_bound(
+        declared,
+        &ceiling.policy,
+        &ceiling.sources,
+        "policy_ceiling_violation",
+        numeric_cap_mode,
+    )
 }
 
 /// Folds a lower (task-scope) ceiling under an upper (tenant-scope) one.
@@ -823,6 +875,7 @@ pub fn intersect_ceilings(
             policy_digest: upper.policy_digest.clone(),
         }],
         "policy_ceiling_conflict",
+        NumericCapMode::StrictReject,
     )
 }
 
@@ -3881,14 +3934,21 @@ mod tests {
         assert_eq!(application.effective_policy.grant_policy.max_ttl_seconds, 600);
         assert!(application.tightened_by.is_empty(), "{application:?}");
 
-        // Silence is intersection, not relaxation: the declaration omits the
-        // denied fs_write:secret/ rule and declares a higher TTL cap.
-        let mut declared = ceiling_policy_json();
-        declared["tools"].as_array_mut().unwrap().remove(1);
-        declared["grant_policy"]["max_ttl_seconds"] = json!(28800);
-        declared["resources"]["max_tool_calls"] = json!(500);
-        let application = apply_policy_ceiling(&policy_from(declared.clone()), &ceiling)
-            .expect("silence accepted");
+        // Default StrictReject refuses numeric cap relaxation fail-closed.
+        let mut declared_high_cap = ceiling_policy_json();
+        declared_high_cap["tools"].as_array_mut().unwrap().remove(1);
+        declared_high_cap["grant_policy"]["max_ttl_seconds"] = json!(28800);
+        declared_high_cap["resources"]["max_tool_calls"] = json!(500);
+        violation(&apply_policy_ceiling(&policy_from(declared_high_cap.clone()), &ceiling));
+
+        // Explicit opt-in IntersectMin clamps numeric caps and inherits silence.
+        let declared = declared_high_cap;
+        let application = apply_policy_ceiling_with_mode(
+            &policy_from(declared.clone()),
+            &ceiling,
+            NumericCapMode::IntersectMin,
+        )
+        .expect("opt-in min intersection accepted");
         let decisions = tool_decisions(&application.effective_policy);
         assert_eq!(
             decisions[&("fs_write".to_owned(), Some("secret/".to_owned()))],

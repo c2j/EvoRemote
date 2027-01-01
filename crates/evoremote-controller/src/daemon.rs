@@ -75,15 +75,25 @@ pub const INTERNAL_RUNNER_ROUTES: &[&str] = &[
     "POST /internal/runners/{id}/source-unfreeze",
 ];
 
+pub const ADMIN_ROUTES: &[&str] = &[
+    "GET /admin/v1/policy-ceilings",
+    "POST /admin/v1/policy-ceilings",
+    "GET /admin/v1/alerts",
+    "POST /admin/v1/retention/cleanup",
+];
+
 pub struct DaemonConfig {
     pub bind: SocketAddr,
     pub data_path: PathBuf,
     pub allow_non_loopback: bool,
     device_tokens: Vec<(String, DevicePrincipal)>,
     pairing_tokens: Vec<(String, TenantId)>,
+    admin_tokens: Vec<String>,
     egress_profiles: Vec<(String, String, String, bool)>,
     clock: Option<Clock>,
     production: ProductionPolicy,
+    numeric_cap_mode: crate::approval::NumericCapMode,
+    failure_audit_config: crate::execution::FailureAuditConfig,
 }
 
 impl DaemonConfig {
@@ -94,9 +104,12 @@ impl DaemonConfig {
             allow_non_loopback: false,
             device_tokens: Vec::new(),
             pairing_tokens: Vec::new(),
+            admin_tokens: Vec::new(),
             egress_profiles: Vec::new(),
             clock: None,
             production: ProductionPolicy::default(),
+            numeric_cap_mode: crate::approval::NumericCapMode::StrictReject,
+            failure_audit_config: crate::execution::FailureAuditConfig::default(),
         }
     }
 
@@ -145,6 +158,24 @@ impl DaemonConfig {
 
     pub fn add_pairing_token(&mut self, token: impl Into<String>, tenant_id: TenantId) {
         self.pairing_tokens.push((token.into(), tenant_id));
+    }
+
+    pub fn add_admin_token(&mut self, token: impl Into<String>) {
+        self.admin_tokens.push(token.into());
+    }
+
+    pub fn with_numeric_cap_mode(mut self, mode: crate::approval::NumericCapMode) -> Self {
+        self.numeric_cap_mode = mode;
+        self
+    }
+
+    pub fn with_failure_audit_config(
+        mut self,
+        config: crate::execution::FailureAuditConfig,
+    ) -> Result<Self, ProtocolError> {
+        config.validate()?;
+        self.failure_audit_config = config;
+        Ok(self)
     }
 
     pub fn add_egress_profile(
@@ -204,10 +235,15 @@ struct PairingCredential {
     tenant_id: TenantId,
 }
 
+struct AdminCredential {
+    token_hash: String,
+}
+
 struct AppState {
     authority: Mutex<Authority>,
     devices: Vec<DeviceCredential>,
     pairings: Vec<PairingCredential>,
+    admins: Vec<AdminCredential>,
     started_at_unix_ms: u64,
 }
 
@@ -230,6 +266,10 @@ impl RunningDaemon {
         authority
             .set_production_policy(config.production)
             .map_err(|error| DaemonError::Authority(error.to_string()))?;
+        authority.set_numeric_cap_mode(config.numeric_cap_mode);
+        authority
+            .set_failure_audit_config(config.failure_audit_config)
+            .map_err(|error| DaemonError::Authority(error.to_string()))?;
         for (profile_id, digest, adapter, supported) in &config.egress_profiles {
             authority.register_egress_profile(profile_id, digest, adapter, *supported);
         }
@@ -250,10 +290,18 @@ impl RunningDaemon {
                 tenant_id,
             })
             .collect();
+        let admins = config
+            .admin_tokens
+            .into_iter()
+            .map(|token| AdminCredential {
+                token_hash: crate::session_portability::sha256_hex(token.as_bytes()),
+            })
+            .collect();
         let state = Arc::new(AppState {
             authority: Mutex::new(authority),
             devices,
             pairings,
+            admins,
             started_at_unix_ms,
         });
         let listener = TcpListener::bind(config.bind).map_err(|error| DaemonError::Bind(error.to_string()))?;
@@ -660,13 +708,190 @@ fn query_params(target: &str) -> HashMap<String, String> {
         .collect()
 }
 
+fn authenticate_admin(
+    headers: &HashMap<String, String>,
+    admins: &[AdminCredential],
+) -> Result<(), ProtocolError> {
+    if admins.is_empty() {
+        return Err(ProtocolError::unauthenticated(
+            "operator admin endpoint is disabled (no admin token configured)",
+        ));
+    }
+    let token = bearer_token(headers)
+        .ok_or_else(|| ProtocolError::unauthenticated("missing bearer credential"))?;
+    let hash = hash_presented(&token);
+    if admins.iter().any(|entry| entry.token_hash == hash) {
+        Ok(())
+    } else {
+        Err(ProtocolError::unauthenticated("unknown operator admin credential"))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminRegisterCeilingBody {
+    tenant_id: String,
+    scope: AdminCeilingScope,
+    ceiling_id: String,
+    #[serde(default)]
+    note: String,
+    policy: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AdminCeilingScope {
+    Tenant,
+    Task(String),
+}
+
+fn validate_admin_ceiling_id(value: &str) -> Result<(), ProtocolError> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(ProtocolError::new(
+            "invalid_ceiling_id",
+            400,
+            "ceiling_id must be 1..=128 normalized bytes of [A-Za-z0-9._-]",
+            false,
+            json!({}),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_admin_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, ProtocolError> {
+    if body.len() > MAX_REQUEST_BYTES {
+        return Err(ProtocolError::new(
+            "request_too_large",
+            413,
+            "request body exceeds limit",
+            false,
+            json!({}),
+        ));
+    }
+    serde_json::from_slice(body).map_err(|error| {
+        ProtocolError::new(
+            "invalid_request",
+            400,
+            format!("invalid admin JSON payload: {error}"),
+            false,
+            json!({}),
+        )
+    })
+}
+
 fn route_inner(state: &AppState, request: &HttpRequest) -> Result<HttpResponse, ProtocolError> {
-    let (path, _) = request
+    let (path, query) = request
         .target
         .split_once('?')
         .map_or((request.target.as_str(), ""), |(path, query)| (path, query));
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
     let method = request.method.as_str();
+
+    // ---- operator admin routes (never callable with device/pairing tokens)
+    if segments.first() == Some(&"admin") {
+        authenticate_admin(&request.headers, &state.admins)?;
+        if method == "GET" && segments == ["admin", "v1", "policy-ceilings"] {
+            let tenant_filter = query
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .find(|(k, _)| *k == "tenant_id")
+                .map(|(_, v)| parse_id::<TenantId>(v))
+                .transpose()?;
+            let guard = state.authority.lock().unwrap();
+            let value = guard.list_policy_ceilings(tenant_filter.as_ref());
+            return Ok(HttpResponse::json(200, &value));
+        }
+        if method == "POST" && segments == ["admin", "v1", "policy-ceilings"] {
+            let body: AdminRegisterCeilingBody = parse_admin_json(&request.body)?;
+            let tenant_id = TenantId::try_from(body.tenant_id).map_err(|e| {
+                ProtocolError::new("invalid_id", 400, format!("invalid tenant_id: {e}"), false, json!({}))
+            })?;
+            validate_admin_ceiling_id(&body.ceiling_id)?;
+            if body.note.len() > 512 {
+                return Err(ProtocolError::new(
+                    "invalid_note",
+                    400,
+                    "note must be <=512 bytes",
+                    false,
+                    json!({}),
+                ));
+            }
+            let scope = match body.scope {
+                AdminCeilingScope::Tenant => crate::approval::CeilingScope::Tenant,
+                AdminCeilingScope::Task(raw) => {
+                    let task_id = TaskId::try_from(raw).map_err(|e| {
+                        ProtocolError::new("invalid_id", 400, format!("invalid task_id: {e}"), false, json!({}))
+                    })?;
+                    crate::approval::CeilingScope::Task(task_id)
+                }
+            };
+            let policy_bytes = serde_json::to_vec(&body.policy).map_err(|e| {
+                ProtocolError::new("invalid_policy", 400, format!("policy encode failed: {e}"), false, json!({}))
+            })?;
+            let policy = crate::approval::parse_bounded_policy(&policy_bytes).map_err(|e| {
+                ProtocolError::new(
+                    e.detail,
+                    422,
+                    e.message,
+                    false,
+                    json!({"policy_error": e.code}),
+                )
+            })?;
+            let mut guard = state.authority.lock().unwrap();
+            let value = guard.register_policy_ceiling(
+                &tenant_id,
+                scope,
+                policy,
+                &body.ceiling_id,
+                body.note,
+            )?;
+            return Ok(HttpResponse::json(200, &value));
+        }
+        if method == "GET" && segments == ["admin", "v1", "alerts"] {
+            let guard = state.authority.lock().unwrap();
+            let value = guard.list_all_alerts_operator();
+            return Ok(HttpResponse::json(200, &value));
+        }
+        if method == "POST" && segments == ["admin", "v1", "retention", "cleanup"] {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct AdminRetentionCleanupBody {
+                #[serde(default)]
+                tenant_id: Option<String>,
+                config: crate::production::RetentionGovernanceConfig,
+            }
+            let body: AdminRetentionCleanupBody = parse_admin_json(&request.body)?;
+            let tenant_scope = body
+                .tenant_id
+                .map(|raw| {
+                    TenantId::try_from(raw).map_err(|e| {
+                        ProtocolError::new(
+                            "invalid_id",
+                            400,
+                            format!("invalid tenant_id: {e}"),
+                            false,
+                            json!({}),
+                        )
+                    })
+                })
+                .transpose()?;
+            let mut guard = state.authority.lock().unwrap();
+            let now = guard.now();
+            let value = guard.run_retention_cleanup(
+                &body.config,
+                tenant_scope.as_ref(),
+                "operator:admin",
+                now,
+            )?;
+            return Ok(HttpResponse::json(200, &value));
+        }
+        return Err(ProtocolError::not_found("route_not_found", "unknown admin route"));
+    }
 
     // ---- capabilities -------------------------------------------------
     if method == "GET" && segments == ["v1", "capabilities"] {

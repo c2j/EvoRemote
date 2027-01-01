@@ -598,6 +598,8 @@ pub type Clock = Box<dyn Fn() -> u64 + Send + Sync>;
 #[serde(deny_unknown_fields)]
 pub struct PersistenceFailureAlert {
     pub alert_id: String,
+    #[serde(default)]
+    pub tenant_id: Option<TenantId>,
     pub scope: String,
     pub reason: String,
     pub error: String,
@@ -608,6 +610,62 @@ pub struct PersistenceFailureAlert {
 }
 
 const MAX_FAILURE_ALERTS: usize = 256;
+pub const DEFAULT_FAILURE_AUDIT_MAX_BYTES: u64 = 1024 * 1024;
+pub const MIN_FAILURE_AUDIT_MAX_BYTES: u64 = 1024;
+pub const HARD_CAP_FAILURE_AUDIT_MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_FAILURE_AUDIT_MAX_ENTRIES: usize = 512;
+pub const MIN_FAILURE_AUDIT_MAX_ENTRIES: usize = 1;
+pub const HARD_CAP_FAILURE_AUDIT_MAX_ENTRIES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FailureAuditConfig {
+    pub max_bytes: u64,
+    pub max_entries: usize,
+}
+
+impl Default for FailureAuditConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_FAILURE_AUDIT_MAX_BYTES,
+            max_entries: DEFAULT_FAILURE_AUDIT_MAX_ENTRIES,
+        }
+    }
+}
+
+impl FailureAuditConfig {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if self.max_bytes < MIN_FAILURE_AUDIT_MAX_BYTES
+            || self.max_bytes > HARD_CAP_FAILURE_AUDIT_MAX_BYTES
+        {
+            return Err(ProtocolError::new(
+                "invalid_failure_audit_config",
+                400,
+                format!(
+                    "failure_audit.max_bytes must be within {}..={}",
+                    MIN_FAILURE_AUDIT_MAX_BYTES, HARD_CAP_FAILURE_AUDIT_MAX_BYTES
+                ),
+                false,
+                json!({"field": "max_bytes", "value": self.max_bytes}),
+            ));
+        }
+        if self.max_entries < MIN_FAILURE_AUDIT_MAX_ENTRIES
+            || self.max_entries > HARD_CAP_FAILURE_AUDIT_MAX_ENTRIES
+        {
+            return Err(ProtocolError::new(
+                "invalid_failure_audit_config",
+                400,
+                format!(
+                    "failure_audit.max_entries must be within {}..={}",
+                    MIN_FAILURE_AUDIT_MAX_ENTRIES, HARD_CAP_FAILURE_AUDIT_MAX_ENTRIES
+                ),
+                false,
+                json!({"field": "max_entries", "value": self.max_entries}),
+            ));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -626,7 +684,69 @@ fn failure_audit_path(state_path: &Path) -> PathBuf {
     crate::data_dir(state_path).join("failure-audit.jsonl")
 }
 
-fn append_failure_audit_entry(path: &Path, entry: &FailureAuditEntry) -> std::io::Result<()> {
+fn rotate_failure_audit_if_needed(path: &Path, config: FailureAuditConfig) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let meta = std::fs::metadata(path)?;
+    let bytes = std::fs::read(path)?;
+    let lines: Vec<&[u8]> = bytes
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .collect();
+    if meta.len() <= config.max_bytes && lines.len() <= config.max_entries {
+        return Ok(());
+    }
+    let max_bytes = config.max_bytes as usize;
+    let mut kept_rev: Vec<&[u8]> = Vec::new();
+    let mut total_bytes: usize = 0;
+    for line in lines.iter().rev() {
+        let entry_len = line.len().saturating_add(1); // include trailing '\n'
+        if kept_rev.len() >= config.max_entries {
+            break;
+        }
+        if !kept_rev.is_empty() && total_bytes.saturating_add(entry_len) > max_bytes {
+            break;
+        }
+        if kept_rev.is_empty() && entry_len > max_bytes {
+            // Keep the newest single entry only if it cannot fit otherwise,
+            // bounded strictly on subsequent writes.
+            kept_rev.push(*line);
+            break;
+        }
+        kept_rev.push(*line);
+        total_bytes = total_bytes.saturating_add(entry_len);
+    }
+    kept_rev.reverse();
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent dir"))?;
+    let tmp_path = parent.join(format!(".failure-audit.{}.tmp", crate::random_token("rot")));
+    let mut out = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp_path)?;
+    for line in kept_rev {
+        out.write_all(line)?;
+        out.write_all(b"\n")?;
+    }
+    out.sync_all()?;
+    drop(out);
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+fn append_failure_audit_entry(
+    path: &Path,
+    entry: &FailureAuditEntry,
+    config: FailureAuditConfig,
+) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(parent) = path.parent() {
@@ -641,7 +761,10 @@ fn append_failure_audit_entry(path: &Path, entry: &FailureAuditEntry) -> std::io
         .mode(0o600)
         .open(path)?;
     file.write_all(&line)?;
-    file.sync_all()
+    file.sync_all()?;
+    drop(file);
+    let _ = rotate_failure_audit_if_needed(path, config);
+    Ok(())
 }
 
 fn load_failure_alerts(path: &Path) -> Vec<PersistenceFailureAlert> {
@@ -687,12 +810,14 @@ fn load_failure_alerts(path: &Path) -> Vec<PersistenceFailureAlert> {
 pub struct Authority {
     path: PathBuf,
     failure_audit_log: PathBuf,
+    failure_audit_config: FailureAuditConfig,
     alerts: Vec<PersistenceFailureAlert>,
     state: AuthorityState,
     clock: Clock,
     owner: crate::OwnerGuard,
     blocked: bool,
     idempotency_retention_ms: u64,
+    numeric_cap_mode: approval::NumericCapMode,
     production: ProductionPolicy,
 }
 
@@ -885,16 +1010,264 @@ impl Authority {
         let mut authority = Self {
             path,
             failure_audit_log,
+            failure_audit_config: FailureAuditConfig::default(),
             alerts,
             state: AuthorityState::new(state.incarnation.clone()),
             clock: clock_for_struct,
             owner,
             blocked: false,
             idempotency_retention_ms,
+            numeric_cap_mode: approval::NumericCapMode::StrictReject,
             production,
         };
         authority.commit_state(state)?;
         Ok(authority)
+    }
+
+    pub fn set_failure_audit_config(
+        &mut self,
+        config: FailureAuditConfig,
+    ) -> Result<(), ProtocolError> {
+        config.validate()?;
+        self.failure_audit_config = config;
+        Ok(())
+    }
+
+    pub fn failure_audit_config(&self) -> FailureAuditConfig {
+        self.failure_audit_config
+    }
+
+    pub fn set_numeric_cap_mode(&mut self, mode: approval::NumericCapMode) {
+        self.numeric_cap_mode = mode;
+    }
+
+    pub fn numeric_cap_mode(&self) -> approval::NumericCapMode {
+        self.numeric_cap_mode
+    }
+
+    pub fn list_policy_ceilings(&self, tenant_filter: Option<&TenantId>) -> Value {
+        let items: Vec<Value> = self
+            .state
+            .approval_domain
+            .policy_ceilings
+            .iter()
+            .filter(|c| tenant_filter.is_none_or(|t| &c.tenant_id == t))
+            .map(|c| {
+                json!({
+                    "ceiling_id": c.ceiling_id,
+                    "tenant_id": c.tenant_id,
+                    "scope": c.scope.describe(),
+                    "policy_digest": c.policy_digest,
+                    "registered_at_unix_ms": c.registered_at_unix_ms,
+                    "note": c.note,
+                })
+            })
+            .collect();
+        json!({
+            "total": items.len(),
+            "ceilings": items,
+        })
+    }
+
+    /// M3-B1 executable data retention cleanup (docs/01 §10.5).
+    ///
+    /// Runs persist-first: clones `self.state`, prunes only expired
+    /// non-authoritative records (idempotency keys, approval idempotency keys
+    /// meeting B5 conditions, replayable events for terminal migrations, and
+    /// non-security `Applied` operational audits), counts removals per tenant,
+    /// appends a `retention_cleanup` audit record per affected tenant, and
+    /// persists atomically before updating in-memory state. Unacknowledged
+    /// alerts, security rejections (`AuditOutcome::Rejected`), fences,
+    /// migrations, live leases, pending approvals, and policy ceilings are
+    /// NEVER deleted.
+    ///
+    /// When `config.dry_run` is true, computes counts without mutating state
+    /// or persisting.
+    pub fn run_retention_cleanup(
+        &mut self,
+        config: &crate::production::RetentionGovernanceConfig,
+        tenant_scope: Option<&TenantId>,
+        actor: &str,
+        now: u64,
+    ) -> Result<Value, ProtocolError> {
+        if let Err(err) = config.validate() {
+            return Err(ProtocolError::new(
+                err.code,
+                400,
+                err.detail,
+                false,
+                json!({}),
+            ));
+        }
+        self.check_blocked()?;
+
+        let mut candidate = self.state.clone();
+        let mut removed_idempotency: BTreeMap<TenantId, usize> = BTreeMap::new();
+        let mut removed_events: BTreeMap<TenantId, usize> = BTreeMap::new();
+        let mut removed_audits: BTreeMap<TenantId, usize> = BTreeMap::new();
+        let mut removed_alerts: BTreeMap<TenantId, usize> = BTreeMap::new();
+
+        // Determine tasks that still have any non-terminal migration.
+        let active_tasks: std::collections::BTreeSet<(TenantId, TaskId)> = candidate
+            .migrations
+            .iter()
+            .filter(|m| m.phase != MigrationPhase::Aborted && m.phase != MigrationPhase::Resumed)
+            .map(|m| (m.tenant_id.clone(), m.task_id.clone()))
+            .collect();
+
+        // 1. Prune expired general idempotency records.
+        let idem_retention = config.idempotency_retention_ms;
+        candidate.idempotency.retain(|record| {
+            let in_scope = tenant_scope.is_none_or(|t| &record.tenant_id == t);
+            if in_scope && now.saturating_sub(record.created_at_unix_ms) >= idem_retention {
+                *removed_idempotency
+                    .entry(record.tenant_id.clone())
+                    .or_insert(0) += 1;
+                false
+            } else {
+                true
+            }
+        });
+
+        // 2. Prune approval idempotency records meeting B5 conditions (30d + terminal).
+        let before_approval_idem = candidate.approval_domain.idempotency.len();
+        self.cleanup_approval_idempotency(&mut candidate, now);
+        let removed_approval_idem =
+            before_approval_idem.saturating_sub(candidate.approval_domain.idempotency.len());
+
+        // 3. Prune expired replayable task events ONLY for terminal tasks.
+        let event_retention = config.event_retention_ms;
+        candidate.events.retain(|event| {
+            let in_scope = tenant_scope.is_none_or(|t| &event.tenant_id == t);
+            let task_active =
+                active_tasks.contains(&(event.tenant_id.clone(), event.task_id.clone()));
+            if in_scope
+                && !task_active
+                && now.saturating_sub(event.occurred_at_unix_ms) >= event_retention
+            {
+                *removed_events.entry(event.tenant_id.clone()).or_insert(0) += 1;
+                false
+            } else {
+                true
+            }
+        });
+
+        // 4. Prune expired non-security operational Applied audits ONLY.
+        // Security rejections, ceiling registrations, fence ops, and retention
+        // cleanup audits are authoritative security records and are preserved.
+        let audit_retention = config.audit_retention_ms;
+        let is_protected_audit = |record: &AuditRecord| -> bool {
+            matches!(record.outcome, AuditOutcome::Rejected(_))
+                || matches!(
+                    record.operation.as_str(),
+                    "policy_ceiling_register"
+                        | "retention_cleanup"
+                        | "approval_idempotency_cleanup"
+                        | "source_release"
+                        | "commit"
+                        | "abort"
+                        | "source_unfreeze"
+                )
+                || record
+                    .task_id
+                    .as_ref()
+                    .is_some_and(|tid| active_tasks.contains(&(record.tenant_id.clone(), tid.clone())))
+        };
+        candidate.audits.retain(|record| {
+            let in_scope = tenant_scope.is_none_or(|t| &record.tenant_id == t);
+            if in_scope
+                && !is_protected_audit(record)
+                && now.saturating_sub(record.occurred_at_unix_ms) >= audit_retention
+            {
+                *removed_audits.entry(record.tenant_id.clone()).or_insert(0) += 1;
+                false
+            } else {
+                true
+            }
+        });
+
+        // 5. Compute acknowledged expired alerts to prune (unacknowledged NEVER removed).
+        let alert_retention = config.alert_retention_ms;
+        let mut kept_alerts = Vec::with_capacity(self.alerts.len());
+        for alert in &self.alerts {
+            let in_scope = match (tenant_scope, alert.tenant_id.as_ref()) {
+                (None, _) => true,
+                (Some(t), Some(at)) => t == at,
+                (Some(_), None) => false,
+            };
+            let ack_ts = alert.acknowledged_at_unix_ms.unwrap_or(alert.occurred_at_unix_ms);
+            if in_scope
+                && alert.acknowledged
+                && now.saturating_sub(ack_ts) >= alert_retention
+            {
+                if let Some(tid) = &alert.tenant_id {
+                    *removed_alerts.entry(tid.clone()).or_insert(0) += 1;
+                }
+            } else {
+                kept_alerts.push(alert.clone());
+            }
+        }
+
+        let mut affected_tenants: std::collections::BTreeSet<TenantId> =
+            std::collections::BTreeSet::new();
+        affected_tenants.extend(removed_idempotency.keys().cloned());
+        affected_tenants.extend(removed_events.keys().cloned());
+        affected_tenants.extend(removed_audits.keys().cloned());
+        affected_tenants.extend(removed_alerts.keys().cloned());
+
+        let mut by_tenant = serde_json::Map::new();
+        for tid in &affected_tenants {
+            let idemp = removed_idempotency.get(tid).copied().unwrap_or(0);
+            let evts = removed_events.get(tid).copied().unwrap_or(0);
+            let auds = removed_audits.get(tid).copied().unwrap_or(0);
+            let alrts = removed_alerts.get(tid).copied().unwrap_or(0);
+            by_tenant.insert(
+                tid.as_str().to_owned(),
+                json!({
+                    "idempotency": idemp,
+                    "events": evts,
+                    "audits": auds,
+                    "alerts": alrts,
+                }),
+            );
+            if !config.dry_run {
+                Self::audit_apply(
+                    &mut candidate,
+                    tid,
+                    actor,
+                    None,
+                    None,
+                    "retention_cleanup",
+                    format!(
+                        "cleaned idempotency={idemp}, events={evts}, audits={auds}, alerts={alrts}"
+                    ),
+                    now,
+                );
+            }
+        }
+
+        let total_removed_alerts = self.alerts.len().saturating_sub(kept_alerts.len());
+        let response = json!({
+            "dry_run": config.dry_run,
+            "occurred_at_unix_ms": now,
+            "removed": {
+                "idempotency": removed_idempotency.values().sum::<usize>(),
+                "approval_idempotency": removed_approval_idem,
+                "events": removed_events.values().sum::<usize>(),
+                "audits": removed_audits.values().sum::<usize>(),
+                "alerts": total_removed_alerts,
+            },
+            "by_tenant": by_tenant,
+        });
+
+        if config.dry_run {
+            return Ok(response);
+        }
+
+        // Persist-first: commit authoritative state before pruning in-memory alerts.
+        self.commit_state_for_tenant(tenant_scope, candidate)?;
+        self.alerts = kept_alerts;
+        Ok(response)
     }
 
     pub fn incarnation(&self) -> String {
@@ -1092,12 +1465,29 @@ impl Authority {
     /// latches the explicit blocked state, and records a next-day visible
     /// alert in memory plus best-effort out-of-band `failure-audit.jsonl`.
     fn commit_state(&mut self, candidate: AuthorityState) -> Result<(), ProtocolError> {
+        let inferred_tenant = if candidate.audits.len() > self.state.audits.len() {
+            candidate.audits.last().map(|entry| entry.tenant_id.clone())
+        } else {
+            None
+        };
+        self.commit_state_for_tenant(inferred_tenant.as_ref(), candidate)
+    }
+
+    fn commit_state_for_tenant(
+        &mut self,
+        tenant_id: Option<&TenantId>,
+        candidate: AuthorityState,
+    ) -> Result<(), ProtocolError> {
         if self.blocked {
             return Err(ProtocolError::service_blocked());
         }
         if !self.owner.still_owns_path() {
             self.blocked = true;
-            self.record_persistence_failure("owner_lock_replaced", "owner lock replaced");
+            self.record_persistence_failure(
+                tenant_id,
+                "owner_lock_replaced",
+                "owner lock replaced",
+            );
             return Err(ProtocolError::persistence_failed("owner lock replaced"));
         }
         match persist_state(&self.path, &self.owner, &candidate) {
@@ -1108,17 +1498,27 @@ impl Authority {
             Err(error) => {
                 let message = error.to_string();
                 self.blocked = true;
-                self.record_persistence_failure("state_persist_failed", &message);
+                self.record_persistence_failure(tenant_id, "state_persist_failed", &message);
                 Err(ProtocolError::persistence_failed(message))
             }
         }
     }
 
-    fn record_persistence_failure(&mut self, reason: &str, error: &str) {
+    fn record_persistence_failure(
+        &mut self,
+        tenant_id: Option<&TenantId>,
+        reason: &str,
+        error: &str,
+    ) {
         let now = self.now();
+        let scope = match tenant_id {
+            Some(tid) => format!("tenant:{}", tid.as_str()),
+            None => "system".to_owned(),
+        };
         let alert = PersistenceFailureAlert {
             alert_id: crate::random_token("alert"),
-            scope: "system".to_owned(),
+            tenant_id: tenant_id.cloned(),
+            scope,
             reason: reason.to_owned(),
             error: error.to_owned(),
             occurred_at_unix_ms: now,
@@ -1134,31 +1534,57 @@ impl Authority {
         let _ = append_failure_audit_entry(
             &self.failure_audit_log,
             &FailureAuditEntry::Alert { alert },
+            self.failure_audit_config,
         );
     }
 
-    /// Read-only list of next-day visible persistence-failure alerts. Readable
-    /// even when the authority is `blocked == true`.
-    pub fn list_alerts(&self, _device: &DevicePrincipal) -> Result<Value, ProtocolError> {
-        let unacknowledged = self.alerts.iter().filter(|alert| !alert.acknowledged).count();
+    /// Read-only list of next-day visible persistence-failure alerts scoped to
+    /// the authenticated device's tenant. Readable even when `blocked == true`.
+    /// Alerts belonging to other tenants or unscoped system alerts are never
+    /// returned to tenant device callers.
+    pub fn list_alerts(&self, device: &DevicePrincipal) -> Result<Value, ProtocolError> {
+        let tenant_alerts: Vec<&PersistenceFailureAlert> = self
+            .alerts
+            .iter()
+            .filter(|alert| alert.tenant_id.as_ref() == Some(&device.tenant_id))
+            .collect();
+        let unacknowledged = tenant_alerts
+            .iter()
+            .filter(|alert| !alert.acknowledged)
+            .count();
         Ok(json!({
+            "blocked": self.blocked,
+            "total": tenant_alerts.len(),
+            "unacknowledged": unacknowledged,
+            "alerts": tenant_alerts,
+        }))
+    }
+
+    /// Operator-only view of all persistence-failure alerts across tenants,
+    /// including unscoped system alerts. Readable even when `blocked == true`.
+    pub fn list_all_alerts_operator(&self) -> Value {
+        let unacknowledged = self.alerts.iter().filter(|alert| !alert.acknowledged).count();
+        json!({
             "blocked": self.blocked,
             "total": self.alerts.len(),
             "unacknowledged": unacknowledged,
             "alerts": self.alerts,
-        }))
+        })
     }
 
-    /// Marks a persistence-failure alert acknowledged. Naturally idempotent:
-    /// acknowledging an already-acknowledged alert replays its current state.
-    /// Does not clear `blocked`.
+    /// Marks a tenant-scoped persistence-failure alert acknowledged. Naturally
+    /// idempotent: acknowledging an already-acknowledged alert replays its
+    /// current state. Cross-tenant or missing alert IDs both return 404
+    /// `alert_not_found` (no existence oracle). Does not clear `blocked`.
     pub fn acknowledge_alert(
         &mut self,
         device: &DevicePrincipal,
         alert_id: &str,
     ) -> Result<Value, ProtocolError> {
         let now = self.now();
-        let Some(alert) = self.alerts.iter_mut().find(|entry| entry.alert_id == alert_id) else {
+        let Some(alert) = self.alerts.iter_mut().find(|entry| {
+            entry.alert_id == alert_id && entry.tenant_id.as_ref() == Some(&device.tenant_id)
+        }) else {
             return Err(ProtocolError::not_found("alert_not_found", "alert not found"));
         };
         let already = alert.acknowledged;
@@ -1173,6 +1599,7 @@ impl Authority {
                     acknowledged_by: device.device_id.as_str().to_owned(),
                     acknowledged_at_unix_ms: now,
                 },
+                self.failure_audit_config,
             );
         }
         Ok(json!({
@@ -3251,7 +3678,7 @@ impl Authority {
                 .folded_ceiling(&device.tenant_id, &migration.task_id)
             {
                 Ok(None) => None,
-                Ok(Some(folded)) => match approval::apply_policy_ceiling(&policy, &folded) {
+                Ok(Some(folded)) => match approval::apply_policy_ceiling_with_mode(&policy, &folded, self.numeric_cap_mode) {
                     Ok(application) => Some((folded, application)),
                     Err(error) => {
                         let rejection = reject_invalid(error.message.clone(), Some(error.detail));
@@ -8433,7 +8860,7 @@ impl Authority {
             .folded_ceiling(&device.tenant_id, &migration.task_id)
         {
             Ok(None) => None,
-            Ok(Some(folded)) => match approval::apply_policy_ceiling(&policy, &folded) {
+            Ok(Some(folded)) => match approval::apply_policy_ceiling_with_mode(&policy, &folded, self.numeric_cap_mode) {
                 Ok(application) => Some((folded, application)),
                 Err(error) => {
                     return self.reject_approval_audited(
