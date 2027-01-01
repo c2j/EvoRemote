@@ -1,8 +1,8 @@
 # EvoRemote M2-Runner：Runner 审批/租约接线与重启审批恢复
 
-- 日期：2026-12-31
-- 分支：`c2j/m2-runner`（基于 `origin/main` `cd6a571`，含 PR#25 r1 复审修复）
-- 严格边界：仅修改 `crates/evoremote-runner/` 与本文件 `docs/22-m2-runner-approval.md`；未修改 `crates/evoremote-controller/`、`crates/evoremote-protocol/`、`deploy/`、`docs/21*`、其他文档及 EvoBuddy 仓；未修改任何协议 wire schema。
+- 日期：2027-01-01
+- 分支：`c2j/m2-runner`（基于 `origin/main` `575efd3`，含 PR#25 r1 与 r2 复审修复）
+- 严格边界：仅修改 `crates/evoremote-runner/` 与本文件 `docs/22-m2-runner-approval.md`；未修改 `crates/evoremote-controller/`、`crates/evoremote-protocol/`、`deploy/`、`docs/02*`、`docs/21*`、`docs/23*`–`docs/25*` 及 EvoBuddy 仓；未修改任何协议 wire schema。
 
 ---
 
@@ -12,23 +12,38 @@
 
 1. **ToolHost 接入 Controller 既有审批与执行租约协议**：
    - 使用既有 `POST /internal/runners/{id}/approvals`、`POST /internal/runners/{id}/leases/{lease}/begin`、`POST /internal/runners/{id}/leases/{lease}/settle` 路由。
-   - **B1 防 `params.scope` 注入绕过**：`parse_approval_scope` 仅从经校验的 `toolCall.toolClass` / `toolCall.kind`（allowlist：`fs_write`/`fs_read`/`terminal`/`network`/`browser`）派生 `ApprovalScope`；缺失或未知 tool class 立即 fail-closed 拒绝（不再默认 `fs_write`）；若 agent 传入 `params.scope` 且与派生结果不一致或无法解析，拒绝 `scope_override_rejected` / `invalid_supplied_scope` 并审计。
-   - 创建审批前进入 `RuntimeState::WaitingApproval` 冻结副作用；`ensure_effects_allowed()` 同时校验 `store.blocked()` 与尝试状态，`handle_fs_write` 与 `handle_terminal_create` 在 `WaitingApproval`、持久化阻塞或非 `Running` 状态时立即拒写/拒启动。
-   - **M2 生产 effect 自动结算租约**：`ControllerEnforced` 模式下，`handle_fs_write` 与 `handle_terminal_create` 按实际结果自动调用 `settle_active_lease`（成功 `applied`，未知分类 `unknown`，确定未应用 `not_applied`）；Controller 结算失败 fail-closed 传播，避免遗留 active 租约阻塞后续权限请求。
-   - 消费作答（`consume_approval_answer`）由 `answer_consume_lock` 串行化，严格按优先级返回错误码（`revoked` / `expired` / `already_answered` / `invalid_state`），核对 `decision_kind`、精确 provider-kind 集合 `{allow_once, allow_always, reject_once, reject_always}`、唯一非空 `option_id`、`task_id`/`attempt_id`/`execution_epoch`/`grant_version`/`policy_version`/`policy_digest`，并在允许类选项应用前完成 `lease.begin`。
-   - **M5 崩溃重投不复活已 settle 租约**：`begin_tracked_lease` 要求唯一 `begin-{lease_id}-e{epoch}-f{fence}` 幂等键（移除 `"begin-lease"` 回退）；`persist_lease_view` 拒绝以非终态覆盖本地终态（`settled`/`expired`/`revoked`/`invalid`）；`consume_approval_answer` 与 `begin_tracked_lease` 在本地租约已处于终态时 fail-closed 拒绝，绝不重放 `begin` 或将审批标为 `approved`。
-   - **M6 本地 `AutoApprove` 配置 fail-closed**：`PermissionMode::AutoApprove` 在 `controller_approval=None` 与 `allow_local_auto_approve=false` 时均被 `Runner::open` 和 `ToolHost::handle_permission` 拒绝（后者落 `rejected:local_auto_approve_forbidden` 审计）；仅显式调用 `ControllerApprovalConfig::legacy_local_auto_approve_for_tests()` 的旧测试路径允许本地 `AutoApprove`。
-   - 移除未读取的死配置 `require_lease_begin`；`ControllerEnforced` 路径始终强制 `lease.begin`。
-   - 结算租约（`settle_active_lease`）使用租约不可变 `fence_token`（docs/17 §4.6 settle 例外），撤销推进 `current_fence` 后 `active` 租约仍可结算排空屏障，且撤销后的 stale `begin` fail-closed 拒绝。
-   - 控制面失联（传输错误或 frozen 响应）立即本地冻结（`store.freeze_locally`）、落审计、返回 `cancelled`，不假装成功、不自动批准。
+   - **B1 防 `params.scope` 注入绕过**：`parse_approval_scope` 仅从经校验的 `toolCall.toolClass` / `toolCall.kind`（allowlist：`fs_write`/`fs_read`/`terminal`/`network`/`browser`）派生 `ApprovalScope`；缺失或未知 tool class 立即 fail-closed 拒绝；若 agent 传入 `params.scope` 且与派生结果不一致或无法解析，拒绝 `scope_override_rejected` / `invalid_supplied_scope` 并审计。
+   - **N1（r2 Blocking）`ControllerEnforced` 下 Runner 自身副作用强制租约与 scope 校验**：
+     - `handle_fs_write` 与 `handle_terminal_create` 在创建 effect 记录与 dispatch 之前调用 `require_active_lease_for_effect`，强制要求存在未过期的 `active` 租约且 scope 覆盖本次副作用（`fs_write` 校验 `tool_class == "fs_write"` 及规范化相对路径的 `logical_path_prefix` 边界；`terminal` 校验 `tool_class == "terminal"`）。
+     - 缺失租约拒绝 `lease_required`、scope 不匹配拒绝 `lease_scope_mismatch`、预检过期拒绝 `lease_expired`，均落 `lease_gate` 审计且不创建 effect 记录。
+     - `LeaseTrackingRecord` 新增 `#[serde(default)] scope: Option<ApprovalScope>`（兼容既有 v1 `state.json`），经 `approval.scope` 关联并在结算时只结算与本次 effect 匹配的租约。
+     - **边界声明**：本强制闸门仅覆盖 Runner 自身执行的 `fs/write_text_file` 与 `terminal/create`；agent 进程内部自行执行的工具调用仍属协作式，不在 Runner 强制范围内。
+   - **N2（r2 Major）`terminal/create` 不在 spawn 时结算租约**：
+     - `handle_terminal_create` 成功 spawn 后通过 `terminal_leases` 保持租约 `active`，直到进程退出被观测到（`terminal/wait_for_exit` 或 `terminal/output` 返回 `exitStatus`）时才结算 `applied`。
+     - `terminal/kill`、`terminal/release`（仍存活需 kill 时）及 `terminate_all_terminals` 停止边界结算 `unknown`；`terminal/release` 对已自然退出的进程结算 `applied`。
+     - 进程存活期间 G3 撤销屏障保持 `draining`（包含在途 `lease_id`），不再提前宣称 `drained`。
+     - **已知设计张力**：Controller 当前签发的执行租约 TTL 为 60s（`approval.rs`），长命令执行超过 60s 时会与固定 60s 租约 TTL 冲突（触发租约超时升级复核），需后续在 Controller/协议层决策续租或 TTL 起算点。
+   - **N3（r2 Major）已应用 effect 的结算失败 fail-closed**：
+     - `fs_write` 与 `terminal/create` 在执行前预检 `now > lease.expires_at_unix_ms`（过期即拒 `lease_expired` 并审计，不落盘）。
+     - 已应用 effect（`fs_write` 落盘成功、终端退出/kill 观测）或 `Unknown` 分类错误后调用 `settle_applied_lease`：一旦 Controller 结算失败（无论是传输错误还是 `lease_not_active`/`lease_not_found` 等非传输拒绝），立即 `freeze_locally`、将 attempt 转 `Blocked`、将 effect 标 `unknown`（或落复核审计），并返回明确错误 `effect_applied_but_lease_settle_failed`（区别于未应用，避免 agent 重试造成重复应用）。
+   - **N4（r2 Major，Runner 侧活性）不可恢复作答拒绝关闭审批并解冻**：
+     - `consume_approval_answer` 遇到 `lease_expired`、`lease_already_*`、`verify_lease_binding` 失败或非传输 `begin_tracked_lease` 拒绝（`lease_revoked`/`lease_expired`/`fence_mismatch`/`lease_not_active`）时，调用 `close_unrecoverable_approval_and_unfreeze` 将本地审批关闭为 `expired` 或 `invalid` 并落审计，将 `WaitingApproval` 的 attempt 恢复为 `Running`，使 agent 可重新发起请求产生新审批。
+     - **Controller 侧约束说明（超出 PR#25 边界）**：Controller 在人工作答时即签发固定 60s 租约 TTL、重答一律返回 `already_answered` 且无重签发机制；在离线拉取式场景下迟到消费会导致该次人工作答作废，只能由 agent 重提新审批。Controller 侧改进已由 Coordinator 记入 Controller backlog。
+   - **M5 崩溃重投不复活已 settle 租约**：`begin_tracked_lease` 使用唯一 `begin-{lease_id}-e{epoch}-f{fence}` 幂等键；`persist_lease_view` 拒绝以非终态覆盖本地终态；`consume_approval_answer` 与 `begin_tracked_lease` 在本地租约已处于终态时 fail-closed 拒绝，绝不重放 `begin` 或将审批标为 `approved`。
+   - **M6 / Minor-7 配置校验对称 fail-closed**：
+     - `PermissionMode::AutoApprove` 仅在显式 `ControllerApprovalConfig::legacy_local_auto_approve_for_tests()` 时允许。
+     - `PermissionMode::ControllerEnforced` 且 `controller_approval=None` 时，`Runner::open` 返回 `RunnerError::InvalidConfig`；`ToolHost::handle_permission` 返回 `controller_approval_config_missing` 并落审计。
+   - **Minor-1 begin 失败不死锁**：自动批准分支 `begin_tracked_lease` 失败时关闭审批（`expired`/`invalid`）并将 `WaitingApproval` 转 `Running`（本地已冻结时转 `Blocked`）。
+   - **Minor-2 不信任 agent 提供的审批标识与超长过期时间**：`handle_controller_permission` 始终由 Runner 自生成 `approval_id` 与 `idempotency_key`（忽略 agent 传入值），并将 `expiresAtUnixMs` 上界钳制到 `now + cfg.approval_ttl_ms`；Controller 返回 `approval_exists` 时不覆盖本地已有审批记录。
+   - **Minor-3 拒绝审计补全**：补齐 `fingerprint_changed`（`policy_version`/`policy_digest`）、`missing_execution_lease` 与 `controller_approval_config_missing` 的拒绝审计。
+   - **Minor-8 作答校验顺序说明**：Runner `consume_approval_answer` 当前实际校验顺序为：`approval_not_found` → `stale_attempt` → `stale_epoch` → `revoked` → `expired` → `already_answered` → `invalid_state` → 运行期过期检查 → `stale_grant_version` → `fingerprint_changed` → 选项与 `decision_kind` 校验 → `missing_execution_lease` → 本地终态租约守护 → 租约绑定校验 → `lease.begin`。与 `docs/17 §5.3` 存在局部顺序差异（如 `stale_attempt`/`stale_epoch` 先于 `revoked`/`expired`/`already_answered`，`stale_grant_version` 先于 `fingerprint_changed`），此处如实披露。
+   - **Minor-10 理论误分类加固**：`effects.rs` 中 `execute_completed` 写入已落盘但 `complete_effect` 因 `"not applying"` 失败时，返回 `EffectError::ApplyFailed { code: "apply_outcome_unknown" }` 而非 `EffectError::Rejected`，确保归类为 `Unknown` 而非 `NotApplied`。
 2. **M4 persist-first 错误传播**：
-   - 新增审批/租约/屏障/审计/冻结/状态转换写入路径不再用 `let _ =` 丢弃持久化错误，统一传播为 `Err`（`RunnerError::Persistence` / `PersistenceBlocked` 或 `RpcError::internal`），由 `persist_candidate` 锁定 `store.blocked()==true` 防止内存与磁盘静默分叉。
-   - `handle_controller_permission` 在 `WaitingApproval` 转换遇到持久化失败时直接返回 `Err`（不误报 `waiting_approval_transition_denied`）。
+   - 审批/租约/屏障/审计/冻结/状态转换写入路径统一传播持久化错误（`RunnerError::Persistence` / `PersistenceBlocked` 或 `RpcError::internal`），由 `persist_candidate` 锁定 `store.blocked()==true`。
+   - **Minor-6 如实说明**：`handle_controller_permission` 在审批落盘失败后尝试 `transition_attempt(Blocked)` 时不再使用 `let _ =` 丢弃错误，而是将任何转换失败信息拼入返回错误。`settle_applied_lease` 中因已进入故障兜底路径，其内部 `freeze_locally` / `transition_attempt(Blocked)` 为 best-effort 兜底并返回明确错误 `effect_applied_but_lease_settle_failed`。
 3. **M3 Runner 实际重启路径对账与 G3 撤销屏障恢复**：
-   - `RunnerState` 新增 `#[serde(default)]` 字段 `approvals`、`leases`、`barriers`（兼容既有 v1 `state.json`）。
-   - `Runner::resume_existing`（`Runner::open` + `begin_attempt` 实际重启路径）在执行 `recover_in_flight` 前无条件调用 `self.reconcile_approvals_on_restart()?` 并刷新 `existing`；不再依赖测试手工调用。
-   - `RunnerStore::reconcile_approvals_and_barriers_on_restart()` 顺序修正为：先对账审批与 `issued` 租约，再对账 G3 `draining` 屏障（超时升级的租约逐条落 `lease_reconcile` 审计与 `lease_unknown_effect_escalated` 事件，且 `pending_lease_ids` 仅在变化时置 `changed=true`），最后再收集仍为 `active` 的租约（避免对已超时/已升级租约重复发起 `settle(unknown)`）。
-   - `has_unresolved_pending_approval` 同时校验 `attempt_id` 与 `execution_epoch`。
+   - `Runner::resume_existing` 在 `recover_in_flight` 前无条件调用 `self.reconcile_approvals_on_restart()?` 并刷新 `existing`。
+   - `reconcile_approvals_and_barriers_on_restart()` 先对账审批与 `issued` 租约，再对账 G3 `draining` 屏障，最后收集剩余 `active` 租约发起 `settle(unknown)`。
 
 ---
 
@@ -36,60 +51,72 @@
 
 | 文件 | 改动摘要 |
 |---|---|
-| `crates/evoremote-runner/src/client.rs` | 新增 `LeaseView`、`BarrierView`、`ApprovalCreateView`、`LeaseBeginView`、`LeaseSettleView`（`deny_unknown_fields`）及 `create_approval` / `begin_lease` / `settle_lease` |
-| `crates/evoremote-runner/src/state.rs` | 新增 `ApprovalTrackingRecord`、`LeaseTrackingRecord`、`BarrierTrackingRecord`、`ApprovalRecoveryReport`；公开 `RunnerStore::now()`；`has_unresolved_pending_approval` 校验 `execution_epoch`；修正重启对账顺序、draining `changed=true` 条件及屏障超时逐租约审计/事件 |
-| `crates/evoremote-runner/src/toolhost.rs` | B1 严格派生 `scope` 并拒绝覆盖/缺失/未知 class；M2 `handle_fs_write`/`handle_terminal_create` 自动 settle active 租约；M4 消除新路径 `let _ =` 忽略错误并校验 `store.blocked()`；M5 串行消费锁、唯一 `begin` 幂等键、拒绝覆盖/重放终态租约；M6 `controller_approval=None` fail-closed；移除死配置 `require_lease_begin`；修正 answer 错误码优先级与 `decision_kind` 校验 |
-| `crates/evoremote-runner/src/runner.rs` | `Runner::open` 仅在显式 legacy opt-in 时允许 `AutoApprove`；`resume_existing` 无条件调用 `reconcile_approvals_on_restart()`；`reconcile_approvals_on_restart` 传播所有持久化错误；`has_unresolved_pending_approval` 传入 `execution_epoch` |
-| `crates/evoremote-runner/src/lib.rs` | 导出新增公共类型 |
-| `crates/evoremote-runner/tests/lifecycle.rs` / `security_and_bounds.rs` | 既有 legacy `AutoApprove` 测试显式调用 `ControllerApprovalConfig::legacy_local_auto_approve_for_tests()`；`security_and_bounds.rs` 补全 3 个空 `Vec` 字段 |
-| `crates/evoremote-runner/tests/m2_runner_approval.rs` | 15 个集成测试（原 9 个强化 + 新增 6 个 B1/M2/M3/M4/M5/兼容与优先级回归） |
+| `crates/evoremote-runner/src/state.rs` | `LeaseTrackingRecord` 新增 `#[serde(default)] scope: Option<ApprovalScope>`；新增 `RunnerStore::active_leases_for_attempt` |
+| `crates/evoremote-runner/src/effects.rs` | Minor-10：`execute_completed` 中 `complete_effect` 返回 `"not applying"` 时归类为 `apply_outcome_unknown` |
+| `crates/evoremote-runner/src/runner.rs` | Minor-7：`Runner::open` 拒绝 `ControllerEnforced` + `controller_approval=None`（`InvalidConfig`） |
+| `crates/evoremote-runner/src/toolhost.rs` | N1 租约/scope 强制闸门与 `terminal_leases` 追踪；N2 终端退出/kill/release/停止边界延迟结算；N3 `settle_applied_lease` 结算失败 fail-closed 与过期预检；N4 `close_unrecoverable_approval_and_unfreeze`；Minor-1/2/3/6 |
+| `crates/evoremote-runner/tests/common/mod.rs` | `test_approval_policy()` 增加 `fs_write` 声明（`requires_approval`） |
+| `crates/evoremote-runner/tests/m2_runner_approval.rs` | 修正测试 2/11/12/14 并新增 7 个 N1–N5 及 Minor 回归测试（共 22 个集成测试） |
 
 ---
 
-## 3. 新增/强化测试清单（`crates/evoremote-runner/tests/m2_runner_approval.rs`，共 15 个）
+## 3. 测试清单（`crates/evoremote-runner/tests/m2_runner_approval.rs`，共 22 个）
 
+原有/强化（15 个）：
 1. `controller_enforced_auto_approval_runs_lease_begin_and_settle_with_exact_allow_once`
-2. `controller_enforced_pending_freezes_side_effects_until_human_answer_and_lease_begin`
+2. `controller_enforced_pending_freezes_side_effects_until_human_answer_and_lease_begin`（修正为 `fs_write` 审批 + 跨类 `terminal/create` 拒绝 + 匹配写入自动结算）
 3. `controller_enforced_rejects_ambiguous_or_unknown_provider_kinds_and_stays_pending`
-4. `local_auto_approve_is_forbidden_for_m1_m2_profiles`（含 `controller_approval=None` fail-closed 断言）
+4. `local_auto_approve_is_forbidden_for_m1_m2_profiles`
 5. `controller_enforced_denied_policy_and_default_profile_fail_closed`
-6. `controller_enforced_revoke_blocks_new_begin_and_allows_active_settle_exception`（强化为校验具体拒绝错误码集合）
+6. `controller_enforced_revoke_blocks_new_begin_and_allows_active_settle_exception`
 7. `controller_enforced_unreachable_controller_freezes_locally_without_auto_approve`
-8. `runner_restart_reconciles_pending_expired_stale_epoch_and_active_lease`（新增 stale-epoch `issued` 租约断言）
-9. `g3_revocation_barrier_restart_recovery_wait_drain_and_timeout_escalation`（Case C 新增逐租约审计与事件断言）
-10. `b1_agent_supplied_scope_cannot_bypass_approval_or_policy`（`browser`/`network` 注入 `params.scope` 均拒 `scope_override_rejected`；缺失/未知 class 拒绝）
-11. `m2_production_effects_automatically_settle_leases_for_sequential_calls`（连续 `terminal/create` 与 `fs/write_text_file` 自动结算 `applied`，无手工 `settle_active_lease`、无 `lease_conflict`）
-12. `m3_runner_open_and_begin_attempt_reconcile_approvals_without_manual_call`（仅经 `Runner::open` + `begin_attempt` 自动完成过期审批/过期租约关闭及遗留 active 租约 `unknown` 结算）
-13. `m4_persist_first_failure_propagates_and_blocks_store`（以非空目录 `state.json/` 触发 `EISDIR`，断言错误传播、`store.blocked()==true` 及后续 effect 拒 `persistence_blocked`）
-14. `m5_redelivered_answer_after_begin_and_settle_unknown_does_not_resurrect_lease`（`pending` → `begin` → `settle(unknown)` → 重投同一作答拒绝 `lease_already_settled`，状态不复活、审批不标 `approved`）
-15. `answer_validation_priority_decision_kind_and_v1_state_compat`（缺新字段 v1 `state.json` 兼容加载、`expired`/`already_answered`/`invalid_decision_kind` 校验）
+8. `runner_restart_reconciles_pending_expired_stale_epoch_and_active_lease`
+9. `g3_revocation_barrier_restart_recovery_wait_drain_and_timeout_escalation`
+10. `b1_agent_supplied_scope_cannot_bypass_approval_or_policy`
+11. `m2_production_effects_automatically_settle_leases_for_sequential_calls`（修正为 `terminal` spawn 保持 active、退出后结算，第二笔为匹配 `fs_write` 审批并自动结算）
+12. `m3_runner_open_and_begin_attempt_reconcile_approvals_without_manual_call`（Minor-9：改用 `common::runner_config` 并断言 `begin_attempt` 返回 `Ok(AttemptStart::Running(_))`）
+13. `m4_persist_first_failure_propagates_and_blocks_store`
+14. `m5_redelivered_answer_after_begin_and_settle_unknown_does_not_resurrect_lease`（断言重投被拒 `lease_already_settled` 后审批闭合为 `invalid`、attempt 回 `Running`）
+15. `answer_validation_priority_decision_kind_and_v1_state_compat`
+
+新增 r2 回归（7 个）：
+16. `n1_controller_enforced_rejects_effects_without_active_lease_or_mismatched_scope`
+17. `n2_terminal_lease_stays_active_until_exit_or_kill_and_keeps_g3_barrier_draining`
+18. `n3_applied_effect_settle_rejection_and_expired_lease_precheck_fail_closed`
+19. `n4_late_answer_with_expired_lease_closes_approval_and_unfreezes_attempt`
+20. `n5_settlement_classification_not_applied_and_unknown_via_toolhost`（`SimulatedCrash` 分支在 `--features fault-injection` 下执行并校验 `unknown`）
+21. `m1_m2_m3_m7_agent_fields_untrusted_audit_gaps_and_invalid_config`
+22. `m4_m5_transport_freeze_and_binding_validation_regressions`
 
 ---
 
 ## 4. 全量测试结果
 
-- r1 基线：223 passed / 0 failed / 1 ignored
-- 本次 r2 实测 `cargo test --workspace --no-fail-fast`：**229 passed / 0 failed / 1 ignored**（exit 0，含 `m2_runner_approval.rs` 15/15 通过）
+- r2 复审基线（`21f12dd`）：229 passed / 0 failed / 1 ignored
+- 本次 rebase `575efd3` + r2 修复后实测 `cargo test --workspace --no-fail-fast`：**247 passed / 0 failed / 1 ignored**（exit 0，含 `m2_runner_approval.rs` 22/22 通过；另 `--features fault-injection` 单独复跑 `n5_settlement_classification_not_applied_and_unknown_via_toolhost` 1/1 通过）
 
 ---
 
-## 5. 变异验证（`/tmp` 副本执行，已清理）
+## 5. 变异验证（`/tmp/r2-fix-mut` 副本执行，已清理）
 
 | 变异 | 注入缺陷 | 目标回归 | 结果 |
 |---|---|---|---|
-| `mut1_disable_waiting_approval_freeze` | `toolhost.rs` 中 `WaitingApproval` 分支改为 `Ok(())` | `controller_enforced_pending_freezes_side_effects_until_human_answer_and_lease_begin` | FAILED (rc=101) |
-| `mut2_trust_params_scope` | `toolhost.rs` 中 `parse_approval_scope` 恢复信任 `params.scope` | `b1_agent_supplied_scope_cannot_bypass_approval_or_policy` | FAILED (rc=101) |
-| `mut3_disable_auto_settle` | `toolhost.rs` 中 `settle_active_lease_for_effect` 直接返回 `Ok(())` | `m2_production_effects_automatically_settle_leases_for_sequential_calls` | FAILED (rc=101) |
-| `mut4_disable_restart_reconcile_call` | `runner.rs` 中移除 `resume_existing` 内的 `reconcile_approvals_on_restart()` 调用 | `m3_runner_open_and_begin_attempt_reconcile_approvals_without_manual_call` | FAILED (rc=101) |
-| `mut5_disable_m5_terminal_lease_guard` | `toolhost.rs` 中 `is_terminal_lease_state` 恒返回 `false` | `m5_redelivered_answer_after_begin_and_settle_unknown_does_not_resurrect_lease` | FAILED (rc=101) |
+| `mut_n1_no_lease_bypass` | `require_active_lease_for_effect` 直接返回 `Ok(None)` | `n1_controller_enforced_rejects_effects_without_active_lease_or_mismatched_scope` | FAILED (rc=101) |
+| `mut_n1_cross_class_scope` | `scope_covers_effect` 跨 `tool_class` 返回 `true` | `n1_controller_enforced_rejects_effects_without_active_lease_or_mismatched_scope` | FAILED (rc=101) |
+| `mut_n2_spawn_settle` | `handle_terminal_create` 在 spawn 成功时即结算 `applied` | `n2_terminal_lease_stays_active_until_exit_or_kill_and_keeps_g3_barrier_draining` | FAILED (rc=101) |
+| `mut_n3_no_freeze_on_settle_reject` | `settle_applied_lease` 跳过 `freeze_locally` | `n3_applied_effect_settle_rejection_and_expired_lease_precheck_fail_closed` | FAILED (rc=101) |
+| `mut_n5_crash_to_not_applied` | `classify_effect_error_settlement` 将 `SimulatedCrash`/`Persistence` 归为 `NotApplied`（`--features fault-injection`） | `n5_settlement_classification_not_applied_and_unknown_via_toolhost` | FAILED (rc=101) |
+| `mut_m2_no_expiry_clamp` | `handle_controller_permission` 不钳制 `expiresAtUnixMs` 到 `max_expires_at` | `m1_m2_m3_m7_agent_fields_untrusted_audit_gaps_and_invalid_config` | FAILED (rc=101) |
 
-结果：5/5 变异全部检出（`ALL_RED=True`），主工作树源码未受变异影响。
+结果：6/6 变异全部检出（`ALL_KILLED=True`），主工作树源码未受变异影响。
 
 ---
 
 ## 6. 诚实未验证边界与已知约束
 
 1. **仅本机 macOS loopback 验证**：未在 Linux、mainline 内核、真实容器或 Mars 真机上验证。
-2. **Runner 拉取人工作答路由尚未存在于 Controller**：`INTERNAL_RUNNER_ROUTES` 无 `GET /internal/runners/{id}/approvals/{approval}` 拉取路由；人工作答通过 `ToolHost::consume_approval_answer` / `Runner::consume_approval_answer` 显式投递消费并完成 `lease.begin`。后续如需 Runner 自主轮询拉取，需在 Controller/protocol 侧补只读查询路由。
-3. **真实断网 / 真实 `SIGKILL` 进程崩溃 + 多容器竞态**：当前测试在本机回环 TCP + 重启 `RunnerStore`/`Runner` 实例条件下验证；真实网络分区、内核级断连与 Mars 多实例环境待后续复验。
-4. **M2 前 4 项生产 gate**（威胁模型、秘密注入范围、生产网络出口实测、镜像签名/SBOM/漏洞门）仍保持未闭合，不由本交付宣称关闭。
+2. **Runner 拉取人工作答路由尚未存在于 Controller**：`INTERNAL_RUNNER_ROUTES` 无 `GET /internal/runners/{id}/approvals/{approval}` 拉取路由；人工作答通过 `ToolHost::consume_approval_answer` / `Runner::consume_approval_answer` 显式投递消费。
+3. **agent 内部工具仍为协作式**：N1 仅对 Runner 自身执行的 `fs/write_text_file` 与 `terminal/create` 强制租约/scope；agent 进程内部自行执行的工具不在 Runner 强制范围。
+4. **长命令与 Controller 60s 租约 TTL 张力（N2/N4）**：Controller 当前签发固定 60s TTL 租约且重答一律 `already_answered` 无重签发；Runner 侧已做过期关闭与解冻保证活性，Controller 侧改进由 Coordinator 记入 backlog。
+5. **真实断网 / 真实 `SIGKILL` 进程崩溃 + 多容器竞态**：当前测试在本机回环 TCP + 重启 `RunnerStore`/`Runner` 实例条件下验证；真实网络分区、内核级断连与 Mars 多实例环境待后续复验。
+6. **M2 前 4 项生产 gate**（威胁模型、秘密注入范围、生产网络出口实测、镜像签名/SBOM/漏洞门）仍保持未闭合。

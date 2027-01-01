@@ -222,9 +222,11 @@ impl EffectGate {
                         Err(crate::error::RunnerError::Protocol(message))
                             if message.contains("not applying") =>
                         {
-                            return Err(EffectError::Rejected {
+                            // Apply already landed before complete_effect failed, so
+                            // outcome is unknown (not not_applied).
+                            return Err(EffectError::ApplyFailed {
                                 operation_id: applying.operation_id.to_string(),
-                                code: "attempt_stop_boundary".to_string(),
+                                code: "apply_outcome_unknown".to_string(),
                                 message,
                             });
                         }

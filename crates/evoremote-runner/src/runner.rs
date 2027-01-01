@@ -411,6 +411,14 @@ impl Runner {
                     .to_string(),
             ));
         }
+        if config.permission_mode == PermissionMode::ControllerEnforced
+            && config.controller_approval.is_none()
+        {
+            return Err(RunnerError::InvalidConfig(
+                "PermissionMode::ControllerEnforced requires controller_approval configuration"
+                    .to_string(),
+            ));
+        }
         let store = RunnerStore::open_with_clock(
             &config.state_dir,
             config.runner_id.clone(),

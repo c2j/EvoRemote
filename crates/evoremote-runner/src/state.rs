@@ -298,6 +298,8 @@ pub struct LeaseTrackingRecord {
     pub begin_idempotency_key: Option<String>,
     #[serde(default)]
     pub settle_idempotency_key: Option<String>,
+    #[serde(default)]
+    pub scope: Option<ApprovalScope>,
 }
 
 impl LeaseTrackingRecord {
@@ -1824,6 +1826,18 @@ impl RunnerStore {
             .iter()
             .find(|record| &record.attempt_id == attempt_id && record.state == "active")
             .cloned()
+    }
+
+    pub fn active_leases_for_attempt(&self, attempt_id: &AttemptId) -> Vec<LeaseTrackingRecord> {
+        self.inner
+            .lock()
+            .expect("store mutex")
+            .state
+            .leases
+            .iter()
+            .filter(|record| &record.attempt_id == attempt_id && record.state == "active")
+            .cloned()
+            .collect()
     }
 
     pub fn upsert_lease(&self, record: LeaseTrackingRecord) -> Result<(), RunnerError> {

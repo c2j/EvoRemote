@@ -200,12 +200,12 @@ fn controller_enforced_pending_freezes_side_effects_until_human_answer_and_lease
         Some(default_m2_cfg(&env)),
     );
 
-    // browser is `requires_approval`, so Controller returns pending.
+    // fs_write is declared `requires_approval` in test_approval_policy(), so Controller returns pending.
     let result = host
         .handle_request(
             "session/request_permission",
             json!({
-                "toolCall": {"toolCallId": "tc-browser", "kind": "browser", "title": "open page"},
+                "toolCall": {"toolCallId": "tc-fs-pend", "kind": "fs_write", "path": "ok.txt", "title": "write ok"},
                 "options": std_options()
             }),
         )
@@ -294,7 +294,22 @@ fn controller_enforced_pending_freezes_side_effects_until_human_answer_and_lease
     }
     assert_eq!(store.attempt().unwrap().state, RuntimeState::Running);
 
-    // After lease.begin succeeded and attempt resumed, fs_write is allowed.
+    // Cross-class terminal/create must be rejected and must NOT settle the fs_write lease.
+    let cross_err = host
+        .handle_request(
+            "terminal/create",
+            json!({"command": "echo", "args": ["cross-class"]}),
+        )
+        .expect_err("terminal/create must be rejected under fs_write lease");
+    assert!(
+        cross_err.message.contains("lease_scope_mismatch"),
+        "unexpected error: {}",
+        cross_err.message
+    );
+    assert_eq!(store.lease(&lease.lease_id).unwrap().state, "active");
+
+    // After lease.begin succeeded and attempt resumed, matching fs_write is allowed
+    // and auto-settles the lease as applied.
     host.handle_request(
         "fs/write_text_file",
         json!({"path": "ok.txt", "content": "allowed"}),
@@ -304,9 +319,9 @@ fn controller_enforced_pending_freezes_side_effects_until_human_answer_and_lease
         std::fs::read_to_string(ws.join("ok.txt")).unwrap(),
         "allowed"
     );
-
-    host.settle_active_lease(&lease.lease_id, LeaseSettlement::Applied)
-        .expect("settle human lease");
+    let settled = store.lease(&lease.lease_id).unwrap();
+    assert_eq!(settled.state, "settled");
+    assert_eq!(settled.settlement.as_deref(), Some("applied"));
 }
 
 #[test]
@@ -802,6 +817,7 @@ fn runner_restart_reconciles_pending_expired_stale_epoch_and_active_lease() {
                 unknown_effect_review_id: None,
                 begin_idempotency_key: None,
                 settle_idempotency_key: None,
+                scope: None,
             })
             .unwrap();
         store
@@ -828,6 +844,7 @@ fn runner_restart_reconciles_pending_expired_stale_epoch_and_active_lease() {
                 unknown_effect_review_id: None,
                 begin_idempotency_key: None,
                 settle_idempotency_key: None,
+                scope: None,
             })
             .unwrap();
         store
@@ -965,6 +982,7 @@ fn g3_revocation_barrier_restart_recovery_wait_drain_and_timeout_escalation() {
                 unknown_effect_review_id: None,
                 begin_idempotency_key: None,
                 settle_idempotency_key: None,
+                scope: None,
             })
             .unwrap();
         store
@@ -1158,24 +1176,60 @@ fn m2_production_effects_automatically_settle_leases_for_sequential_calls() {
         )
         .expect("terminal/create 1");
     let term_id = t1["terminalId"].as_str().unwrap().to_string();
-    let _ = host.handle_request("terminal/wait_for_exit", json!({"terminalId": term_id}));
+    // N2: terminal lease stays active until exit is observed.
+    assert_eq!(store.lease(&lease_1).unwrap().state, "active");
+    let _ = host
+        .handle_request("terminal/wait_for_exit", json!({"terminalId": term_id}))
+        .expect("wait_for_exit 1");
     let settled_1 = store.lease(&lease_1).unwrap();
     assert_eq!(settled_1.state, "settled");
     assert_eq!(settled_1.settlement.as_deref(), Some("applied"));
 
-    // 2. Second permission succeeds (no lease_conflict!) and fs/write_text_file auto-settles.
+    // 2. Second matching fs_write permission -> human answer -> fs/write_text_file auto-settles.
     let p2 = host
         .handle_request(
             "session/request_permission",
             json!({
-                "toolCall": {"toolCallId": "tc-s2", "kind": "terminal", "title": "second"},
+                "toolCall": {"toolCallId": "tc-s2", "kind": "fs_write", "path": "auto.txt", "title": "second"},
                 "options": std_options()
             }),
         )
         .expect("permission 2");
-    assert_eq!(p2["outcome"]["outcome"], "selected", "p2={p2}");
-    let lease_2 = p2["outcome"]["leaseId"].as_str().unwrap().to_string();
+    assert_eq!(p2["outcome"]["outcome"], "cancelled", "p2={p2}");
+    assert_eq!(p2["outcome"]["pending"], true, "p2={p2}");
+    let approval_2 = p2["outcome"]["approvalId"].as_str().unwrap().to_string();
+    let ans_2 = post_control(
+        addr,
+        DEVICE_TOKEN,
+        &format!("/v1/tasks/{}/approvals/{}/answer", flow.task_id, approval_2),
+        control(
+            json!({
+                "option_id": "allow-1",
+                "execution_epoch": TARGET_EPOCH,
+                "attempt_id": flow.target_attempt_id,
+                "grant_version": 1
+            }),
+            Some("ans-aset-2"),
+        ),
+    );
+    ans_2.assert_ok();
+    let lease_2_view: LeaseView =
+        serde_json::from_value(ans_2.json["lease"].clone()).expect("lease 2");
+    let lease_2 = lease_2_view.lease_id.clone();
     assert_ne!(lease_1, lease_2);
+    host.consume_approval_answer(&ApprovalAnswerDelivery {
+        approval_id: id(&approval_2),
+        task_id: id(&flow.task_id),
+        attempt_id: id(&flow.target_attempt_id),
+        execution_epoch: TARGET_EPOCH,
+        grant_version: 1,
+        policy_version: Some(POLICY_VERSION),
+        policy_digest: Some(test_approval_policy_digest()),
+        option_id: "allow-1".to_string(),
+        decision_kind: "human_answered".to_string(),
+        lease: Some(lease_2_view),
+    })
+    .expect("consume fs_write answer");
 
     host.handle_request(
         "fs/write_text_file",
@@ -1290,20 +1344,15 @@ fn m3_runner_open_and_begin_attempt_reconcile_approvals_without_manual_call() {
                 unknown_effect_review_id: None,
                 begin_idempotency_key: None,
                 settle_idempotency_key: None,
+                scope: None,
             })
             .unwrap();
     }
 
     // Reopen ONLY via Runner::open + begin_attempt (NO manual reconcile_approvals_on_restart call!).
-    let mut cfg = RunnerConfig::new(
-        addr,
-        id(&flow.target_runner_id),
-        flow.target_token.clone(),
-        state_dir.clone(),
-    );
+    let mut cfg = common::runner_config(addr, &flow, state_dir.clone(), env.runner_clock());
     cfg.permission_mode = PermissionMode::ControllerEnforced;
     cfg.controller_approval = Some(default_m2_cfg(&env));
-    cfg.clock = env.runner_clock();
     let mut runner = Runner::open(cfg).expect("open runner");
     let req = evoremote_runner::runner::BeginRequest {
         assignment: evoremote_runner::runner::StartAssignment {
@@ -1327,7 +1376,15 @@ fn m3_runner_open_and_begin_attempt_reconcile_approvals_without_manual_call() {
         },
         goal: None,
     };
-    let _ = runner.begin_attempt(req);
+    let start = runner.begin_attempt(req).expect("begin_attempt succeeds");
+    assert!(
+        matches!(start, evoremote_runner::AttemptStart::Running(_)),
+        "expected AttemptStart::Running after restart reconcile, got {start:?}"
+    );
+    assert_eq!(
+        runner.store().attempt().unwrap().state,
+        RuntimeState::Running
+    );
 
     // Reconciliation MUST have executed automatically on resume_existing!
     assert_eq!(
@@ -1475,11 +1532,14 @@ fn m5_redelivered_answer_after_begin_and_settle_unknown_does_not_resurrect_lease
         store.lease(&lease.lease_id).unwrap().settlement.as_deref(),
         Some("unknown")
     );
+    // N4: Unrecoverable rejection closes local approval as `invalid` (not stuck pending/approved)
+    // and unfreezes attempt back to Running so agent can issue a new request.
     assert_eq!(
         store.approval(&id(&approval_id)).unwrap().state,
-        "pending",
-        "approval must not be marked approved after lease settled unknown"
+        "invalid",
+        "approval must be closed invalid (not approved or stuck pending) after lease settled unknown"
     );
+    assert_eq!(store.attempt().unwrap().state, RuntimeState::Running);
 }
 
 #[test]
@@ -1636,4 +1696,733 @@ fn answer_validation_priority_decision_kind_and_v1_state_compat() {
             .message,
         "invalid_decision_kind"
     );
+}
+
+fn request_and_approve_human(
+    addr: std::net::SocketAddr,
+    flow: &common::Flow,
+    host: &ToolHost,
+    tool_call: serde_json::Value,
+    idem: &str,
+) -> (String, LeaseView) {
+    let p = host
+        .handle_request(
+            "session/request_permission",
+            json!({
+                "toolCall": tool_call,
+                "options": std_options()
+            }),
+        )
+        .expect("permission queued pending");
+    assert_eq!(p["outcome"]["pending"], true, "p={p}");
+    let approval_id = p["outcome"]["approvalId"].as_str().unwrap().to_string();
+    let ans = post_control(
+        addr,
+        DEVICE_TOKEN,
+        &format!("/v1/tasks/{}/approvals/{}/answer", flow.task_id, approval_id),
+        control(
+            json!({
+                "option_id": "allow-1",
+                "execution_epoch": TARGET_EPOCH,
+                "attempt_id": flow.target_attempt_id,
+                "grant_version": 1
+            }),
+            Some(idem),
+        ),
+    );
+    ans.assert_ok();
+    let lease: LeaseView = serde_json::from_value(ans.json["lease"].clone()).expect("lease");
+    host.consume_approval_answer(&ApprovalAnswerDelivery {
+        approval_id: id(&approval_id),
+        task_id: id(&flow.task_id),
+        attempt_id: id(&flow.target_attempt_id),
+        execution_epoch: TARGET_EPOCH,
+        grant_version: 1,
+        policy_version: Some(POLICY_VERSION),
+        policy_digest: Some(test_approval_policy_digest()),
+        option_id: "allow-1".to_string(),
+        decision_kind: "human_answered".to_string(),
+        lease: Some(lease.clone()),
+    })
+    .expect("consume human answer");
+    (approval_id, lease)
+}
+
+#[test]
+fn n1_controller_enforced_rejects_effects_without_active_lease_or_mismatched_scope() {
+    let env = TestEnv::new("n1-lease-gate");
+    let daemon = start_with_lease_support(&env);
+    let addr = daemon.addr();
+    let flow = create_flow(addr, "n1-gate", "one", true);
+    let (store, host, ws) = make_toolhost(
+        &env,
+        addr,
+        &flow,
+        "n1",
+        PermissionMode::ControllerEnforced,
+        Some(default_m2_cfg(&env)),
+    );
+
+    // 1. No request_permission -> both fs/write_text_file and terminal/create are rejected and audited.
+    let fs_err = host
+        .handle_request(
+            "fs/write_text_file",
+            json!({"path": "bypass.txt", "content": "nope"}),
+        )
+        .expect_err("fs_write without lease must fail");
+    assert!(fs_err.message.contains("lease_required"), "err={}", fs_err.message);
+    assert!(!ws.join("bypass.txt").exists());
+    let term_err = host
+        .handle_request(
+            "terminal/create",
+            json!({"command": "sh", "args": ["-c", "echo bypass > bypass.txt"]}),
+        )
+        .expect_err("terminal/create without lease must fail");
+    assert!(
+        term_err.message.contains("lease_required"),
+        "err={}",
+        term_err.message
+    );
+    assert!(!ws.join("bypass.txt").exists());
+    assert!(store.effects().is_empty());
+    assert!(store
+        .audits()
+        .iter()
+        .any(|a| a.operation == "lease_gate" && a.outcome == "rejected:lease_required"));
+
+    // 2. Human approves `browser` -> cross-class terminal/create and fs/write_text_file are rejected
+    //    and the browser lease is NOT settled.
+    let (_b_appr, b_lease) = request_and_approve_human(
+        addr,
+        &flow,
+        &host,
+        json!({"toolCallId": "tc-n1-b", "kind": "browser", "title": "open"}),
+        "ans-n1-b",
+    );
+    let cross_term = host
+        .handle_request("terminal/create", json!({"command": "echo", "args": ["no"]}))
+        .expect_err("terminal/create under browser lease must fail");
+    assert!(
+        cross_term.message.contains("lease_scope_mismatch"),
+        "err={}",
+        cross_term.message
+    );
+    let cross_fs = host
+        .handle_request(
+            "fs/write_text_file",
+            json!({"path": "x.txt", "content": "no"}),
+        )
+        .expect_err("fs_write under browser lease must fail");
+    assert!(
+        cross_fs.message.contains("lease_scope_mismatch"),
+        "err={}",
+        cross_fs.message
+    );
+    assert_eq!(store.lease(&b_lease.lease_id).unwrap().state, "active");
+    assert!(store
+        .audits()
+        .iter()
+        .any(|a| a.operation == "lease_gate" && a.outcome == "rejected:lease_scope_mismatch"));
+    host.settle_active_lease(&b_lease.lease_id, LeaseSettlement::NotApplied)
+        .expect("settle browser lease");
+
+    // 3. fs_write prefix matching: `allowed` rejects `allowed_evil/x.txt` and `other.txt`, accepts `allowed/ok.txt`.
+    let (_f_appr, f_lease) = request_and_approve_human(
+        addr,
+        &flow,
+        &host,
+        json!({"toolCallId": "tc-n1-f", "kind": "fs_write", "path": "allowed", "title": "write"}),
+        "ans-n1-f",
+    );
+    let evil = host
+        .handle_request(
+            "fs/write_text_file",
+            json!({"path": "allowed_evil/x.txt", "content": "nope"}),
+        )
+        .expect_err("prefix boundary must not match allowed_evil");
+    assert!(evil.message.contains("lease_scope_mismatch"));
+    let other = host
+        .handle_request(
+            "fs/write_text_file",
+            json!({"path": "other.txt", "content": "nope"}),
+        )
+        .expect_err("outside prefix must fail");
+    assert!(other.message.contains("lease_scope_mismatch"));
+    host.handle_request(
+        "fs/write_text_file",
+        json!({"path": "allowed/ok.txt", "content": "yes"}),
+    )
+    .expect("inside prefix must succeed");
+    assert_eq!(store.lease(&f_lease.lease_id).unwrap().state, "settled");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("allowed/ok.txt")).unwrap(),
+        "yes"
+    );
+
+    // 4. After lease is settled, subsequent effect is rejected with lease_required.
+    let after_err = host
+        .handle_request(
+            "fs/write_text_file",
+            json!({"path": "allowed/ok2.txt", "content": "no"}),
+        )
+        .expect_err("effect after lease settled must fail");
+    assert!(after_err.message.contains("lease_required"));
+}
+
+#[test]
+fn n2_terminal_lease_stays_active_until_exit_or_kill_and_keeps_g3_barrier_draining() {
+    let env = TestEnv::new("n2-term-barrier");
+    let daemon = start_with_lease_support(&env);
+    let addr = daemon.addr();
+    let flow = create_flow(addr, "n2-tb", "one", true);
+    let (store, host, _ws) = make_toolhost(
+        &env,
+        addr,
+        &flow,
+        "n2",
+        PermissionMode::ControllerEnforced,
+        Some(default_m2_cfg(&env)),
+    );
+
+    // 1. Long-running terminal keeps lease `active` after spawn, so G3 barrier is `draining`.
+    let p1 = host
+        .handle_request(
+            "session/request_permission",
+            json!({
+                "toolCall": {"toolCallId": "tc-n2-1", "kind": "terminal", "title": "sleep"},
+                "options": std_options()
+            }),
+        )
+        .expect("terminal permission");
+    let lease_1 = p1["outcome"]["leaseId"].as_str().unwrap().to_string();
+    let t1 = host
+        .handle_request(
+            "terminal/create",
+            json!({"command": "sleep", "args": ["30"]}),
+        )
+        .expect("spawn sleep");
+    let term_1 = t1["terminalId"].as_str().unwrap().to_string();
+    assert_eq!(store.lease(&lease_1).unwrap().state, "active");
+
+    let rev = post_control(
+        addr,
+        DEVICE_TOKEN,
+        &format!("/v1/migrations/{}/grant/revoke", flow.migration_id),
+        control(json!({"reason": "n2 barrier check"}), Some("rev-n2-1")),
+    );
+    rev.assert_ok();
+    let barrier = common::http_request(
+        addr,
+        "GET",
+        &format!(
+            "/v1/tasks/{}/attempts/{}/barrier",
+            flow.task_id, flow.target_attempt_id
+        ),
+        Some(DEVICE_TOKEN),
+        &[],
+        &[],
+    );
+    barrier.assert_ok();
+    assert_eq!(
+        barrier.json["barriers"][0]["state"], "draining",
+        "barrier must stay draining while process is alive: {}",
+        barrier.text
+    );
+    let pending = barrier.json["barriers"][0]["pending_lease_ids"]
+        .as_array()
+        .expect("pending_lease_ids");
+    assert!(pending.iter().any(|v| v.as_str() == Some(&lease_1)));
+
+    // Kill settles the lease as `unknown` and drains the barrier.
+    host.handle_request("terminal/kill", json!({"terminalId": term_1}))
+        .expect("kill sleep");
+    let after_kill = store.lease(&lease_1).unwrap();
+    assert_eq!(after_kill.state, "settled");
+    assert_eq!(after_kill.settlement.as_deref(), Some("unknown"));
+    let barrier_after = common::http_request(
+        addr,
+        "GET",
+        &format!(
+            "/v1/tasks/{}/attempts/{}/barrier",
+            flow.task_id, flow.target_attempt_id
+        ),
+        Some(DEVICE_TOKEN),
+        &[],
+        &[],
+    );
+    barrier_after.assert_ok();
+    assert_eq!(barrier_after.json["barriers"][0]["state"], "drained");
+}
+
+#[test]
+fn n3_applied_effect_settle_rejection_and_expired_lease_precheck_fail_closed() {
+    let env = TestEnv::new("n3-fail-closed");
+    let daemon = start_with_lease_support(&env);
+    let addr = daemon.addr();
+    let flow = create_flow(addr, "n3-fc", "one", true);
+    let (store, host, ws) = make_toolhost(
+        &env,
+        addr,
+        &flow,
+        "n3",
+        PermissionMode::ControllerEnforced,
+        Some(default_m2_cfg(&env)),
+    );
+
+    // Part A: Pre-check rejects expired lease BEFORE writing to disk.
+    let (_appr_a, lease_a) = request_and_approve_human(
+        addr,
+        &flow,
+        &host,
+        json!({"toolCallId": "tc-n3-a", "kind": "fs_write", "path": "a.txt", "title": "write a"}),
+        "ans-n3-a",
+    );
+    env.advance(61_000);
+    let precheck_err = host
+        .handle_request(
+            "fs/write_text_file",
+            json!({"path": "a.txt", "content": "must-not-write"}),
+        )
+        .expect_err("expired lease must be rejected before effect");
+    assert!(
+        precheck_err.message.contains("lease_expired"),
+        "err={}",
+        precheck_err.message
+    );
+    assert!(!ws.join("a.txt").exists());
+    // Manually mark lease_a expired locally so we can run Part B on a fresh lease.
+    let mut rec_a = store.lease(&lease_a.lease_id).unwrap();
+    rec_a.state = "expired".to_string();
+    store.upsert_lease(rec_a).unwrap();
+
+    // Part B: On a fresh attempt, Controller rejects settlement AFTER fs_write landed on disk
+    // (local lease expires_at is in future, but Controller rejects with lease_not_found).
+    let flow_b = create_flow(addr, "n3-fcb", "one", true);
+    let (store_b, host_b, ws_b) = make_toolhost(
+        &env,
+        addr,
+        &flow_b,
+        "n3-b",
+        PermissionMode::ControllerEnforced,
+        Some(default_m2_cfg(&env)),
+    );
+    let (_appr_b, lease_b) = request_and_approve_human(
+        addr,
+        &flow_b,
+        &host_b,
+        json!({"toolCallId": "tc-n3-b", "kind": "fs_write", "path": "b.txt", "title": "write b"}),
+        "ans-n3-b",
+    );
+    let mut rec_b = store_b.lease(&lease_b.lease_id).unwrap();
+    rec_b.state = "settled".to_string();
+    store_b.upsert_lease(rec_b).unwrap();
+    let mut ghost = store_b.lease(&lease_b.lease_id).unwrap();
+    ghost.lease_id = "lease-ghost-rejected".to_string();
+    ghost.state = "active".to_string();
+    ghost.expires_at_unix_ms = env.now() + 60_000;
+    store_b.upsert_lease(ghost).unwrap();
+
+    let settle_err = host_b
+        .handle_request(
+            "fs/write_text_file",
+            json!({"path": "b.txt", "content": "landed"}),
+        )
+        .expect_err("applied effect with rejected settle must fail closed");
+    assert!(
+        settle_err
+            .message
+            .contains("effect_applied_but_lease_settle_failed"),
+        "err={}",
+        settle_err.message
+    );
+    assert!(ws_b.join("b.txt").exists(), "effect landed before settle rejection");
+    assert!(store_b.is_frozen(), "runner must freeze locally after settle rejection");
+    assert_eq!(store_b.attempt().unwrap().state, RuntimeState::Blocked);
+}
+
+#[test]
+fn n4_late_answer_with_expired_lease_closes_approval_and_unfreezes_attempt() {
+    let env = TestEnv::new("n4-late-answer");
+    let daemon = start_with_lease_support(&env);
+    let addr = daemon.addr();
+    let flow = create_flow(addr, "n4-late", "one", true);
+    let mut cfg = default_m2_cfg(&env);
+    cfg.approval_ttl_ms = 300_000;
+    let (store, host, _ws) = make_toolhost(
+        &env,
+        addr,
+        &flow,
+        "n4",
+        PermissionMode::ControllerEnforced,
+        Some(cfg),
+    );
+
+    let p = host
+        .handle_request(
+            "session/request_permission",
+            json!({
+                "toolCall": {"toolCallId": "tc-n4-1", "kind": "browser", "title": "late"},
+                "options": std_options()
+            }),
+        )
+        .expect("pending approval");
+    let approval_id = p["outcome"]["approvalId"].as_str().unwrap().to_string();
+    let ans = post_control(
+        addr,
+        DEVICE_TOKEN,
+        &format!("/v1/tasks/{}/approvals/{}/answer", flow.task_id, approval_id),
+        control(
+            json!({
+                "option_id": "allow-1",
+                "execution_epoch": TARGET_EPOCH,
+                "attempt_id": flow.target_attempt_id,
+                "grant_version": 1
+            }),
+            Some("ans-n4-1"),
+        ),
+    );
+    ans.assert_ok();
+    let lease: LeaseView = serde_json::from_value(ans.json["lease"].clone()).expect("lease");
+
+    // Advance clock past Controller's 60s lease TTL (still inside 300s approval TTL).
+    env.advance(61_000);
+    let err = host
+        .consume_approval_answer(&ApprovalAnswerDelivery {
+            approval_id: id(&approval_id),
+            task_id: id(&flow.task_id),
+            attempt_id: id(&flow.target_attempt_id),
+            execution_epoch: TARGET_EPOCH,
+            grant_version: 1,
+            policy_version: Some(POLICY_VERSION),
+            policy_digest: Some(test_approval_policy_digest()),
+            option_id: "allow-1".to_string(),
+            decision_kind: "human_answered".to_string(),
+            lease: Some(lease),
+        })
+        .expect_err("expired lease must be rejected");
+    assert_eq!(err.message, "lease_expired");
+    assert_eq!(store.approval(&id(&approval_id)).unwrap().state, "expired");
+    assert_eq!(
+        store.attempt().unwrap().state,
+        RuntimeState::Running,
+        "attempt must unfreeze so agent can re-request approval"
+    );
+
+    // Agent can now issue a fresh permission request cleanly.
+    let p2 = host
+        .handle_request(
+            "session/request_permission",
+            json!({
+                "toolCall": {"toolCallId": "tc-n4-2", "kind": "browser", "title": "retry"},
+                "options": std_options()
+            }),
+        )
+        .expect("fresh permission after unfreeze");
+    assert_eq!(p2["outcome"]["pending"], true);
+}
+
+#[test]
+fn n5_settlement_classification_not_applied_and_unknown_via_toolhost() {
+    let env = TestEnv::new("n5-classify");
+    let daemon = start_with_lease_support(&env);
+    let addr = daemon.addr();
+    let flow = create_flow(addr, "n5-cls", "one", true);
+    let (store, host, _ws) = make_toolhost(
+        &env,
+        addr,
+        &flow,
+        "n5",
+        PermissionMode::ControllerEnforced,
+        Some(default_m2_cfg(&env)),
+    );
+
+    // 1. NotApplied: invalid command spawn failure settles lease as `not_applied`.
+    let p1 = host
+        .handle_request(
+            "session/request_permission",
+            json!({
+                "toolCall": {"toolCallId": "tc-n5-1", "kind": "terminal", "title": "bad cmd"},
+                "options": std_options()
+            }),
+        )
+        .expect("perm 1");
+    let lease_1 = p1["outcome"]["leaseId"].as_str().unwrap().to_string();
+    let _ = host
+        .handle_request(
+            "terminal/create",
+            json!({"command": "/nonexistent/evoremote-definitely-missing-bin"}),
+        )
+        .expect_err("spawn failure");
+    let s1 = store.lease(&lease_1).unwrap();
+    assert_eq!(s1.state, "settled");
+    assert_eq!(
+        s1.settlement.as_deref(),
+        Some("not_applied"),
+        "not-applied error must settle not_applied"
+    );
+
+    // 2. Unknown: SimulatedCrash via fault-injection settles lease as `unknown`.
+    #[cfg(feature = "fault-injection")]
+    {
+        let (_appr_2, lease_2) = request_and_approve_human(
+            addr,
+            &flow,
+            &host,
+            json!({"toolCallId": "tc-n5-2", "kind": "fs_write", "path": "crash.txt", "title": "crash"}),
+            "ans-n5-2",
+        );
+        host.effects
+            .arm_crash_after_apply(evoremote_runner::effects::FaultTarget::FsWrite);
+        let crash_err = host
+            .handle_request(
+                "fs/write_text_file",
+                json!({"path": "crash.txt", "content": "boom"}),
+            )
+            .expect_err("simulated crash");
+        assert!(crash_err.message.contains("simulated_crash"), "err={}", crash_err.message);
+        let s2 = store.lease(&lease_2.lease_id).unwrap();
+        assert_eq!(s2.state, "settled");
+        assert_eq!(
+            s2.settlement.as_deref(),
+            Some("unknown"),
+            "SimulatedCrash must settle unknown, not not_applied or applied"
+        );
+    }
+}
+
+#[test]
+fn m1_m2_m3_m7_agent_fields_untrusted_audit_gaps_and_invalid_config() {
+    let env = TestEnv::new("m-minor-sec");
+    let daemon = start_with_lease_support(&env);
+    let addr = daemon.addr();
+    let flow = create_flow(addr, "m-sec", "one", true);
+
+    // m7: Runner::open rejects ControllerEnforced + controller_approval = None.
+    let mut bad_cfg = RunnerConfig::new(
+        addr,
+        id(&flow.target_runner_id),
+        flow.target_token.clone(),
+        env.dir.join("runner-m7"),
+    );
+    bad_cfg.permission_mode = PermissionMode::ControllerEnforced;
+    bad_cfg.controller_approval = None;
+    match Runner::open(bad_cfg) {
+        Err(RunnerError::InvalidConfig(msg)) => {
+            assert!(msg.contains("ControllerEnforced"), "msg={msg}");
+        }
+        Ok(_) => panic!("expected InvalidConfig, got Ok"),
+        Err(other) => panic!("expected InvalidConfig, got {other:?}"),
+    }
+
+    // m3: controller_approval_config_missing is audited on ToolHost.
+    let (store_no_cfg, host_no_cfg, _ws_no_cfg) = make_toolhost(
+        &env,
+        addr,
+        &flow,
+        "m3-nocfg",
+        PermissionMode::ControllerEnforced,
+        None,
+    );
+    let err = host_no_cfg
+        .handle_request(
+            "session/request_permission",
+            json!({
+                "toolCall": {"toolCallId": "tc-nocfg", "kind": "terminal", "title": "x"},
+                "options": std_options()
+            }),
+        )
+        .expect_err("missing config");
+    assert_eq!(err.message, "controller_approval_config_missing");
+    assert!(store_no_cfg.audits().iter().any(|a| {
+        a.operation == "approval_create"
+            && a.outcome == "rejected:controller_approval_config_missing"
+    }));
+
+    // m2: Agent-supplied approvalId/idempotencyKey/10-year expiresAtUnixMs are ignored/clamped.
+    let (store, host, _ws) = make_toolhost(
+        &env,
+        addr,
+        &flow,
+        "m2-fields",
+        PermissionMode::ControllerEnforced,
+        Some(default_m2_cfg(&env)),
+    );
+    let ten_years_ms = env.now() + 10 * 365 * 24 * 3600 * 1000;
+    let p = host
+        .handle_request(
+            "session/request_permission",
+            json!({
+                "approvalId": "attacker-chosen-id",
+                "idempotencyKey": "attacker-chosen-key",
+                "expiresAtUnixMs": ten_years_ms,
+                "toolCall": {"toolCallId": "tc-m2-f", "kind": "browser", "title": "clamp"},
+                "options": std_options()
+            }),
+        )
+        .expect("permission queued");
+    let created_id = p["outcome"]["approvalId"].as_str().unwrap().to_string();
+    assert_ne!(created_id, "attacker-chosen-id");
+    let rec = store.approval(&id(&created_id)).unwrap();
+    assert_ne!(rec.idempotency_key, "attacker-chosen-key");
+    assert!(
+        rec.expires_at_unix_ms <= env.now() + 60_000,
+        "expiry must be clamped to cfg.approval_ttl_ms, got {}",
+        rec.expires_at_unix_ms
+    );
+
+    // m3: fingerprint_changed and missing_execution_lease are audited in consume_approval_answer.
+    let fp_err = host
+        .consume_approval_answer(&ApprovalAnswerDelivery {
+            approval_id: id(&created_id),
+            task_id: id(&flow.task_id),
+            attempt_id: id(&flow.target_attempt_id),
+            execution_epoch: TARGET_EPOCH,
+            grant_version: 1,
+            policy_version: Some(POLICY_VERSION + 1),
+            policy_digest: Some(test_approval_policy_digest()),
+            option_id: "allow-1".to_string(),
+            decision_kind: "human_answered".to_string(),
+            lease: None,
+        })
+        .expect_err("fingerprint_changed");
+    assert_eq!(fp_err.message, "fingerprint_changed");
+    assert!(store
+        .audits()
+        .iter()
+        .any(|a| a.operation == "approval_answer" && a.outcome == "rejected:fingerprint_changed"));
+
+    let missing_lease_err = host
+        .consume_approval_answer(&ApprovalAnswerDelivery {
+            approval_id: id(&created_id),
+            task_id: id(&flow.task_id),
+            attempt_id: id(&flow.target_attempt_id),
+            execution_epoch: TARGET_EPOCH,
+            grant_version: 1,
+            policy_version: Some(POLICY_VERSION),
+            policy_digest: Some(test_approval_policy_digest()),
+            option_id: "allow-1".to_string(),
+            decision_kind: "human_answered".to_string(),
+            lease: None,
+        })
+        .expect_err("missing_execution_lease");
+    assert_eq!(missing_lease_err.message, "missing_execution_lease");
+    assert!(store.audits().iter().any(|a| {
+        a.operation == "approval_answer" && a.outcome == "rejected:missing_execution_lease"
+    }));
+}
+
+#[test]
+fn m4_m5_transport_freeze_and_binding_validation_regressions() {
+    let env = TestEnv::new("m4-m5-reg");
+    let daemon = start_with_lease_support(&env);
+    let addr = daemon.addr();
+    let flow = create_flow(addr, "m45", "one", true);
+    let (store, host, _ws) = make_toolhost(
+        &env,
+        addr,
+        &flow,
+        "m45",
+        PermissionMode::ControllerEnforced,
+        Some(default_m2_cfg(&env)),
+    );
+
+    // m5: binding checks (stale_epoch, stale_grant_version, lease_option_mismatch).
+    let (appr_id, lease) = request_and_approve_human(
+        addr,
+        &flow,
+        &host,
+        json!({"toolCallId": "tc-m45-1", "kind": "browser", "title": "bind"}),
+        "ans-m45-1",
+    );
+    // Reset approval to pending so we can test each binding rejection individually.
+    let mut appr_rec = store.approval(&id(&appr_id)).unwrap();
+    appr_rec.state = "pending".to_string();
+    store.upsert_approval(appr_rec).unwrap();
+    let mut lease_rec = store.lease(&lease.lease_id).unwrap();
+    lease_rec.state = "issued".to_string();
+    store.upsert_lease(lease_rec).unwrap();
+
+    let ep_err = host
+        .consume_approval_answer(&ApprovalAnswerDelivery {
+            approval_id: id(&appr_id),
+            task_id: id(&flow.task_id),
+            attempt_id: id(&flow.target_attempt_id),
+            execution_epoch: TARGET_EPOCH + 1,
+            grant_version: 1,
+            policy_version: Some(POLICY_VERSION),
+            policy_digest: Some(test_approval_policy_digest()),
+            option_id: "allow-1".to_string(),
+            decision_kind: "human_answered".to_string(),
+            lease: Some(lease.clone()),
+        })
+        .expect_err("stale_epoch");
+    assert_eq!(ep_err.message, "stale_epoch");
+
+    let gv_err = host
+        .consume_approval_answer(&ApprovalAnswerDelivery {
+            approval_id: id(&appr_id),
+            task_id: id(&flow.task_id),
+            attempt_id: id(&flow.target_attempt_id),
+            execution_epoch: TARGET_EPOCH,
+            grant_version: 99,
+            policy_version: Some(POLICY_VERSION),
+            policy_digest: Some(test_approval_policy_digest()),
+            option_id: "allow-1".to_string(),
+            decision_kind: "human_answered".to_string(),
+            lease: Some(lease.clone()),
+        })
+        .expect_err("stale_grant_version");
+    assert_eq!(gv_err.message, "stale_grant_version");
+
+    let mut wrong_opt_lease = lease.clone();
+    wrong_opt_lease.option_id = "allow-always".to_string();
+    let opt_err = host
+        .consume_approval_answer(&ApprovalAnswerDelivery {
+            approval_id: id(&appr_id),
+            task_id: id(&flow.task_id),
+            attempt_id: id(&flow.target_attempt_id),
+            execution_epoch: TARGET_EPOCH,
+            grant_version: 1,
+            policy_version: Some(POLICY_VERSION),
+            policy_digest: Some(test_approval_policy_digest()),
+            option_id: "allow-1".to_string(),
+            decision_kind: "human_answered".to_string(),
+            lease: Some(wrong_opt_lease),
+        })
+        .expect_err("lease_option_mismatch");
+    assert_eq!(opt_err.message, "lease_option_mismatch");
+
+    // m4: transport failure on begin_tracked_lease freezes locally.
+    let dead_addr = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let dead_client = Arc::new(ControllerClient::new(
+        dead_addr,
+        id(&flow.target_runner_id),
+        flow.target_token.clone(),
+        300,
+    ));
+    let dead_host = ToolHost::new(
+        env.dir.join("dead-ws"),
+        store.attempt().unwrap().context(),
+        Arc::clone(&store),
+        dead_client,
+        Arc::new(EffectGate::new(
+            Arc::clone(&store),
+            Arc::new(ControllerClient::new(
+                dead_addr,
+                id(&flow.target_runner_id),
+                flow.target_token.clone(),
+                300,
+            )),
+        )),
+        Arc::new(TerminalManager::new()),
+        PermissionMode::ControllerEnforced,
+    )
+    .with_controller_approval(default_m2_cfg(&env));
+    let _ = dead_host
+        .begin_tracked_lease(&lease)
+        .expect_err("unreachable begin");
+    assert!(store.is_frozen(), "begin transport failure must freeze locally");
 }
