@@ -151,33 +151,113 @@ fn is_normalized_id(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn is_root_user(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("root") {
-        return true;
+/// `user` is `account[:group]`, each part 1..=32 bytes of `[A-Za-z0-9_.-]`
+/// (a POSIX/Docker account name or numeric id). The positive ASCII grammar
+/// rejects every other spelling outright (whitespace, control / format
+/// characters, `@`, empty group, extra colons), so `root :wheel` or `root\u{200b}`
+/// can never pass a comparison here and resolve to root in a consumer that
+/// normalises components. The Python gate applies the identical grammar.
+fn is_valid_user_syntax(raw: &str) -> bool {
+    let valid_part = |part: &str| -> bool {
+        !part.is_empty()
+            && part.len() <= 32
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    };
+    let mut parts = raw.split(':');
+    if !valid_part(parts.next().unwrap_or("")) {
+        return false;
     }
-    let uid = trimmed.split(':').next().unwrap_or(trimmed);
-    !uid.is_empty() && uid.bytes().all(|b| b == b'0')
+    match parts.next() {
+        None => true,
+        Some(group) => valid_part(group) && parts.next().is_none(),
+    }
 }
 
+/// The account is the part before the first colon. Root is denied however it
+/// is spelled (`root`, `ROOT`, `root:0`, `root:wheel`, `0`, `00`, `0:0`, ...),
+/// not only when the whole string equals `root` (r2 Minor-R2-7).
+fn is_root_user(raw: &str) -> bool {
+    let account = raw.split(':').next().unwrap_or("");
+    if account.eq_ignore_ascii_case("root") {
+        return true;
+    }
+    !account.is_empty() && account.bytes().all(|b| b == b'0')
+}
+
+/// `protocol_version` is a positive integer string that fits a `u64`
+/// (`1..=18446744073709551615`); the Python gate applies the same bound.
 fn is_valid_protocol_version(raw: &str) -> bool {
     !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) && raw.parse::<u64>().is_ok_and(|v| v >= 1)
 }
 
+/// ASCII host syntax (RFC 1123): dot-separated labels of letters, digits and
+/// inner hyphens, 1..=63 bytes each, at most 253 bytes in total. IPv6 is not
+/// supported. A host whose last label is all digits can only be a canonical
+/// dotted-quad IPv4 literal (four labels, no leading zeros), which rejects the
+/// abbreviated / octal / hexadecimal spellings (`127.1`, `0177.0.0.1`,
+/// `0x7f.1`) that `inet_aton`-style resolvers fold into loopback.
+fn is_valid_egress_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let valid_label = |label: &str| -> bool {
+        !label.is_empty()
+            && label.len() <= 63
+            && label.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+            && label.bytes().last().is_some_and(|b| b.is_ascii_alphanumeric())
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if !labels.iter().all(|label| valid_label(label)) {
+        return false;
+    }
+    if labels
+        .last()
+        .is_some_and(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return labels.len() == 4
+            && labels.iter().all(|label| {
+                label
+                    .parse::<u8>()
+                    .is_ok_and(|octet| octet.to_string() == *label)
+            });
+    }
+    true
+}
+
 fn is_valid_egress_entry(raw: &str) -> bool {
-    if raw != raw.trim() || raw.contains('*') || raw.contains('/') || raw.chars().any(char::is_whitespace) {
+    if raw != raw.trim()
+        || raw.bytes().any(|b| {
+            matches!(b, b'*' | b'?' | b'[' | b']' | b'\\' | b'/')
+        })
+        || raw.chars().any(char::is_whitespace)
+    {
         return false;
     }
     let Some((host, port_str)) = raw.rsplit_once(':') else {
         return false;
     };
-    if host.is_empty() || host.contains(':') {
+    if !is_valid_egress_host(host) {
         return false;
     }
     if !port_str.bytes().all(|b| b.is_ascii_digit()) || port_str.is_empty() {
         return false;
     }
     matches!(port_str.parse::<u16>(), Ok(1..=65535))
+}
+
+/// An allowed secret namespace is a literal path such as
+/// `evoremote/provider/opencode`. Glob metacharacters are rejected anywhere in
+/// the entry (`evoremote/*`, `evoremote/**`, `*/*`, `**`, `*`, `evoremote/?`)
+/// so a glob-interpreting backend can never widen the scope.
+fn is_valid_secret_namespace(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && !raw
+            .bytes()
+            .any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'\\'))
 }
 
 fn dirs_are_nested(a: &str, b: &str) -> bool {
@@ -275,6 +355,15 @@ impl ProfileEntry {
                 ),
             ));
         }
+        if !is_valid_user_syntax(&self.user) {
+            return Err(err(
+                "invalid_user",
+                format!(
+                    "profile {} user must be name[:group] or uid[:gid] with 1..=32 bytes of [A-Za-z0-9_.-] per part",
+                    self.profile_id
+                ),
+            ));
+        }
         if is_root_user(&self.user) {
             return Err(err(
                 "root_user_denied",
@@ -342,7 +431,7 @@ impl ProfileEntry {
         {
             return Err(err(
                 "invalid_egress_whitelist",
-                "egress_whitelist must be a non-empty list of host:port entries (no wildcards or CIDRs)",
+                "egress_whitelist must be a non-empty list of host:port entries (ASCII hostname or canonical IPv4, port 1..=65535; no wildcards, userinfo, IPv6 or CIDRs)",
             ));
         }
         let sec = &self.secret_injection_scope;
@@ -362,11 +451,11 @@ impl ProfileEntry {
             || sec
                 .allowed_secret_namespaces
                 .iter()
-                .any(|ns| ns.trim().is_empty() || ns.trim() == "*")
+                .any(|ns| !is_valid_secret_namespace(ns))
         {
             return Err(err(
                 "invalid_secret_namespaces",
-                "allowed_secret_namespaces must be non-empty and must not contain empty or wildcard '*' entries",
+                "allowed_secret_namespaces must be non-empty literal paths without empty entries or glob metacharacters (* ? [ ] \\)",
             ));
         }
         if self.admission_status == AdmissionStatus::Admitted {

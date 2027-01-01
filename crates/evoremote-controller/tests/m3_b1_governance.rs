@@ -1900,4 +1900,124 @@ fn profile_matrix_cross_check_strict_rules_and_admission_status() {
     let mut bad = matrix.clone();
     bad.profiles[0].directories.workspace = "/work/state/ws".to_owned();
     assert_eq!(bad.validate().unwrap_err().code, "nested_profile_directory");
+
+    // ---- r2 Minor-R2-6 (Rust half of the parity): byte-exact ids/digests and the
+    // u64 bound on protocol_version. The Python gate now rejects the same inputs.
+    let good_digest = format!("sha256:{}", "a".repeat(64));
+    let mut bad = matrix.clone();
+    bad.profiles[0].image_digest = format!("{good_digest}\n");
+    assert_eq!(bad.validate().unwrap_err().code, "invalid_image_digest");
+    let mut bad = matrix.clone();
+    bad.profiles[0].profile_id = "opencode-v1\n".to_owned();
+    assert_eq!(bad.validate().unwrap_err().code, "invalid_profile_id");
+    let mut bad = matrix.clone();
+    bad.profiles[0].protocol_version = "18446744073709551616".to_owned();
+    assert_eq!(bad.validate().unwrap_err().code, "invalid_protocol_version");
+    let mut bad = matrix.clone();
+    bad.profiles[0].protocol_version = "9".repeat(32);
+    assert_eq!(bad.validate().unwrap_err().code, "invalid_protocol_version");
+    let mut ok = matrix.clone();
+    ok.profiles[0].protocol_version = "18446744073709551615".to_owned();
+    ok.validate().expect("u64::MAX protocol_version accepted");
+    let mut ok = matrix.clone();
+    ok.profiles[0].protocol_version = format!("{}7", "0".repeat(40));
+    ok.validate().expect("leading zeros are parsed like Rust parse::<u64>");
+
+    // ---- r2 Minor-R2-7: root is decided on the account before the first colon.
+    for user in ["root:root", "root:0", "root:x", "ROOT:wheel", "Root:root", "root:wheel", "0:0", "00:wheel", "ROOT"] {
+        let mut bad = matrix.clone();
+        bad.profiles[0].user = user.to_owned();
+        assert_eq!(bad.validate().unwrap_err().code, "root_user_denied", "user {user:?}");
+    }
+    // ...and the user grammar itself rejects every non `name[:group]` spelling.
+    for user in [
+        "root:",
+        " root:wheel",
+        "root :wheel",
+        "root\t:wheel",
+        "root\n",
+        "evoremote ",
+        "root\u{200b}",
+        "root\u{0}",
+        "root:root:root",
+        ":wheel",
+        "user@host",
+        "evoremote: ",
+    ] {
+        let mut bad = matrix.clone();
+        bad.profiles[0].user = user.to_owned();
+        assert_eq!(bad.validate().unwrap_err().code, "invalid_user", "user {user:?}");
+    }
+    let mut bad = matrix.clone();
+    bad.profiles[0].user = "a".repeat(33);
+    assert_eq!(bad.validate().unwrap_err().code, "invalid_user");
+    for user in ["evoremote", "evoremote:evoremote", "1000:1000", "root0", "sudo", "0root", "r0ot", "wheel:root", "_svc"] {
+        let mut ok = matrix.clone();
+        ok.profiles[0].user = user.to_owned();
+        ok.validate().unwrap_or_else(|e| panic!("user {user:?} must be accepted: {}", e.code));
+    }
+
+    // ---- r2 Minor-R2-7: glob variants in allowed_secret_namespaces.
+    for ns in ["evoremote/*", "evoremote/provider/opencode/*", "**", "*.*", "*/*", "*evoremote", "evoremote/?", "evoremote/[a]", "evoremote\\x"] {
+        let mut bad = matrix.clone();
+        bad.profiles[0].secret_injection_scope.allowed_secret_namespaces = vec!["evoremote/provider/opencode".to_owned(), ns.to_owned()];
+        assert_eq!(bad.validate().unwrap_err().code, "invalid_secret_namespaces", "namespace {ns:?}");
+    }
+
+    // ---- r2 Minor-R2-7: egress host syntax (ASCII hostname or canonical IPv4).
+    for entry in [
+        "user@host:443",
+        "host..:443",
+        "-host:443",
+        "host-:443",
+        ".host:443",
+        "host.:443",
+        "host_:443",
+        "api?.com:443",
+        "127.1:443",
+        "0177.0.0.1:443",
+        "0x7f.0.0.1:443",
+        "2130706433:443",
+        "01.2.3.4:443",
+        "10.0.0.256:443",
+        "host:443?",
+        "host:443,other:443",
+        "münchen.de:443",
+        "host:0",
+        "host:65536",
+    ] {
+        let mut bad = matrix.clone();
+        bad.profiles[0].egress_whitelist = vec![entry.to_owned()];
+        assert_eq!(bad.validate().unwrap_err().code, "invalid_egress_whitelist", "entry {entry:?}");
+    }
+    for entry in ["api.openai.com:443", "10.0.0.1:443", "h:1", "HOST.Example.COM:443", "host:65535", "host:000443"] {
+        let mut ok = matrix.clone();
+        ok.profiles[0].egress_whitelist = vec![entry.to_owned()];
+        ok.validate().unwrap_or_else(|e| panic!("egress {entry:?} must be accepted: {}", e.code));
+    }
+
+    // ---- r2 Minor-R2-6 (Rust half): hostile files fail with a structured code.
+    let deep = format!(
+        r#"{{"schema_version": 1, "profiles": {}{}{}"#,
+        "[".repeat(100_000),
+        "]".repeat(100_000),
+        "}"
+    );
+    assert_eq!(ProfileMatrix::from_json_str(&deep).unwrap_err().code, "malformed_profile_matrix");
+    assert_eq!(
+        ProfileMatrix::from_json_str(r#"{"schema_version": 1, "schema_version": 2, "profiles": []}"#)
+            .unwrap_err()
+            .code,
+        "malformed_profile_matrix"
+    );
+    let dir = unique_dir("xcheck-hostile");
+    let invalid_utf8 = dir.join("matrix.json");
+    std::fs::write(&invalid_utf8, [0xff, 0xfe, b'{']).unwrap();
+    assert_eq!(ProfileMatrix::from_path(&invalid_utf8).unwrap_err().code, "profile_matrix_read_failed");
+    let upgrade_bad = dir.join("upgrade.json");
+    std::fs::write(&upgrade_bad, [0xff, 0xfe, b'{']).unwrap();
+    assert_eq!(UpgradeRollbackChecklist::from_path(&upgrade_bad).unwrap_err().code, "upgrade_rollback_read_failed");
+    let missing = dir.join("missing.json");
+    assert_eq!(ProfileMatrix::from_path(&missing).unwrap_err().code, "profile_matrix_read_failed");
+    let _ = std::fs::remove_dir_all(&dir);
 }
