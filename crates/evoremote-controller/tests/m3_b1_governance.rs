@@ -1365,6 +1365,7 @@ fn retention_cleanup_refuses_to_rewrite_failure_audit_once_the_owner_lock_is_rep
         .to_owned();
     assert_eq!(ack_alert(addr, &env.token_a, &alert_id).status, 200);
     env.clock.fetch_add(2 * DAY_MS, Ordering::SeqCst);
+    let bytes_before = std::fs::read(&audit_log).unwrap();
     let lines_before = alert_lines(&audit_log).len();
 
     let lock = env.dir.join("owner.lock");
@@ -1378,11 +1379,18 @@ fn retention_cleanup_refuses_to_rewrite_failure_audit_once_the_owner_lock_is_rep
     let view = tenant_alerts(addr, &env.token_a);
     assert_eq!(view["blocked"], true);
     assert_eq!(view["total"], 1);
-    // The acknowledged alert was NOT pruned from disk; only the
-    // owner_lock_replaced alert (system-scoped) was appended.
+    // The log was NOT rewritten: the pre-cleanup bytes are still a prefix of the
+    // file (a rewrite would have dropped the Ack line). Only the system-scoped
+    // owner_lock_replaced alert was appended.
+    let bytes_after = std::fs::read(&audit_log).unwrap();
+    assert!(
+        bytes_after.starts_with(&bytes_before),
+        "failure-audit.jsonl must stay append-only once the owner lock is replaced"
+    );
     let lines = alert_lines(&audit_log);
     assert_eq!(lines.len(), lines_before + 1, "{lines:?}");
     assert!(lines.iter().any(|line| line["event"] == "alert" && line["alert"]["alert_id"] == alert_id));
+    assert!(lines.iter().any(|line| line["event"] == "ack"), "Ack line must survive: a rewrite would drop it");
     let owner_alerts: Vec<&Value> = lines
         .iter()
         .filter(|line| line["event"] == "alert" && line["alert"]["reason"] == "owner_lock_replaced")
