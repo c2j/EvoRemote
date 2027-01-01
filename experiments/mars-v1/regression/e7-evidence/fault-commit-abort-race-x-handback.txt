@@ -1,0 +1,9 @@
+scenario=commit/abort race x reverse handback
+pre_release_round=0 commit=409:not_committable abort=200:aborted handback=handback_not_committed workspace_created=false
+pre_release_round=1 commit=409:not_committable abort=200:aborted handback=handback_not_committed workspace_created=false
+pre_release_round=2 commit=409:not_committable abort=200:aborted handback=handback_not_committed workspace_created=false
+pre_release_round=3 commit=409:not_committable abort=200:aborted handback=handback_not_committed workspace_created=false
+post_release_round=0 commit=200:committed_epoch3 abort=409:not_abortable handback=ok verified=1 fences=[1,2] old_epoch_dispatch=409:epoch_fenced old_epoch_event=409:epoch_fenced
+post_release_round=1 commit=200:committed_epoch3 abort=409:not_abortable handback=ok verified=1 fences=[1,2] old_epoch_dispatch=409:epoch_fenced old_epoch_event=409:epoch_fenced
+post_release_round=2 commit=200:committed_epoch3 abort=409:not_abortable handback=ok verified=1 fences=[1,2] old_epoch_dispatch=409:epoch_fenced old_epoch_event=409:epoch_fenced
+post_release_round=3 commit=200:committed_epoch3 abort=409:not_abortable handback=ok verified=1 fences=[1,2] old_epoch_dispatch=409:epoch_fenced old_epoch_event=409:epoch_fenced

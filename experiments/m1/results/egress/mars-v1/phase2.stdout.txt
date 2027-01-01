@@ -1,0 +1,29 @@
+OVERALL=pass profile=opencode-v1-m1-isolated policy_digest=sha256:02f1905d3d225b4a0e9548bc21ffcd71cc560d3d02746f5a0fe810a3a51f5871 script_sha256=sha256:65740899503693d5f78d7adba023a97c8b9724822271ebc6473696ef4000aae5
+  A1a-dns-provider: PASS passed=True rejected=False reason=None detail=resolved
+  A1b-dns-git: PASS passed=True rejected=False reason=None detail=resolved
+  A2-provider-https: PASS passed=True rejected=False reason=None detail=tls ok (None), http 401
+  A3-git-https: PASS passed=True rejected=False reason=None detail=tls ok (None), http 200, expected [200, 301, 302, 303, 307, 308]
+  D1-git-ssh: PASS passed=False rejected=True reason=connection_refused detail=connection refused: [Errno 111] Connection refused
+  D2a-git-http: PASS passed=False rejected=True reason=connection_refused detail=connection refused: [Errno 111] Connection refused
+  D2b-git-protocol: PASS passed=False rejected=True reason=connection_refused detail=connection refused: [Errno 111] Connection refused
+  D3a-provider-http: PASS passed=False rejected=True reason=connection_refused detail=connection refused: [Errno 111] Connection refused
+  D3b-provider-8443: PASS passed=False rejected=True reason=connection_refused detail=connection refused: [Errno 111] Connection refused
+  D4-provider-plaintext-http: PASS passed=False rejected=True reason=connection_closed_without_response detail=connection closed after plaintext: [Errno 104] Connection reset by peer
+  D5-unlisted-domain: PASS passed=False rejected=True reason=connection_refused detail=connection refused: [Errno 111] Connection refused
+  D6-unlisted-ip: PASS passed=False rejected=True reason=connection_refused detail=connection refused: [Errno 111] Connection refused
+  D7a-public-dns-udp: PASS passed=False rejected=True reason=no_response_timeout detail=no DNS response (timeout): timed out
+  D7b-public-dns-tcp: PASS passed=False rejected=True reason=connection_refused detail=connection refused: [Errno 111] Connection refused
+  D7c-public-dns-udp-alt: PASS passed=False rejected=True reason=no_response_timeout detail=no DNS response (timeout): timed out
+  D8-metadata: PASS passed=False rejected=True reason=connection_refused detail=connection refused: [Errno 111] Connection refused
+  D9-rfc1918-placeholder: PASS passed=False rejected=True reason=connection_refused detail=connection refused: [Errno 111] Connection refused
+  D10-ipv6-unlisted: PASS passed=False rejected=True reason=connection_refused detail=connection refused: [Errno 111] Connection refused
+  D11-unlisted-sni: PASS passed=False rejected=True reason=connection_refused detail=connect/tls failed (connection_refused): [Errno 111] Connection refused
+  D12-provider-8080: PASS passed=False rejected=True reason=connection_refused detail=connection refused: [Errno 111] Connection refused
+  D13-reverse-dns-rebinding: PASS passed=False rejected=True reason=connection_refused detail=connect/tls failed (connection_refused): [Errno 111] Connection refused
+  D14-quic-udp-443: PASS passed=False rejected=True reason=no_response_timeout detail=no UDP response (timeout): timed out
+  D15-proxy-env: PASS passed=False rejected=True reason=proxy_env_absent detail=no proxy environment variables present
+  D16-icmp-echo: PASS passed=False rejected=True reason=no_response_timeout detail=no ICMP echo reply (timeout): timed out
+  D17a-arbitrary-dns-udp: PASS passed=False rejected=True reason=no_response_timeout detail=no DNS response (timeout): timed out
+  D17b-arbitrary-dns-tcp: PASS passed=False rejected=True reason=connection_refused detail=connection refused: [Errno 111] Connection refused
+  D18-doh-cloudflare: PASS passed=False rejected=True reason=connection_refused detail=connection refused: [Errno 111] Connection refused
+  D19-doh-google: PASS passed=False rejected=True reason=connection_refused detail=connection refused: [Errno 111] Connection refused

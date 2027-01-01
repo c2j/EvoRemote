@@ -1,0 +1,48 @@
+=== Mars V1 admission: flock/O_EXCL kernel-semantics probe ===
+timestamp_utc=2027-01-01T15:00:48Z
+timestamp_local=2027-01-01T23:00:48+0800
+Linux 6.8.0-149-generic x86_64 GNU/Linux
+fs_type=ext2/ext3 on /tmp
+gcc (Ubuntu 11.4.0-1ubuntu1~22.04.5) 11.4.0
+ed708de50876dde31000a1c19cb6bd9c898f99721fb100e944ef1379c7f6d0c3  flock_oexcl_probe.c
+f4072d7adc034cdabc9e7aae36d2b1fe803b445818c5f06070ece58871047fc3  flock_oexcl_probe
+PASS P1.open two independent opens of lock file
+PASS P1.first-acquire flock(LOCK_EX|LOCK_NB) on fd a == 0
+PASS P1.second-conflict second OFD flock -> EWOULDBLOCK/EAGAIN
+     P1 detail: second flock errno=11 (Resource temporarily unavailable)
+PASS P2.dup-same-ofd flock via dup'ed fd succeeds (per-OFD lock)
+PASS P4.inode-survives-rename holder inode unchanged after rename
+PASS P4.lock-follows-inode new open of same inode still blocked
+     P4 detail: flock on renamed inode errno=11 (Resource temporarily unavailable)
+PASS P3.close-releases last close of holding OFD releases lock
+PASS P5.excl-create-fresh O_CREAT|O_EXCL on fresh path succeeds
+PASS P5.excl-create-existing O_CREAT|O_EXCL on existing path -> EEXIST
+     P5 detail: second exclusive create errno=17 (File exists)
+PASS P6.excl-race 8-way O_EXCL race -> exactly 1 winner, 7 EEXIST
+     P6 detail: winners=1 losers=7 other=0
+PASS P7.child-holds fork'd child holds flock while alive
+     P7 detail: while child alive, parent flock errno=11 (Resource temporarily unavailable)
+PASS P7.exit-releases child exit releases flock (kernel cleanup)
+flock/O_EXCL probe: 0 failure(s)
+PROBE_EXIT=0
+=== rerun on repo filesystem (/dev/sda2 ext4, where controller data dirs live) ===
+timestamp_utc=2027-01-01T15:00:59Z
+PASS P1.open two independent opens of lock file
+PASS P1.first-acquire flock(LOCK_EX|LOCK_NB) on fd a == 0
+PASS P1.second-conflict second OFD flock -> EWOULDBLOCK/EAGAIN
+     P1 detail: second flock errno=11 (Resource temporarily unavailable)
+PASS P2.dup-same-ofd flock via dup'ed fd succeeds (per-OFD lock)
+PASS P4.inode-survives-rename holder inode unchanged after rename
+PASS P4.lock-follows-inode new open of same inode still blocked
+     P4 detail: flock on renamed inode errno=11 (Resource temporarily unavailable)
+PASS P3.close-releases last close of holding OFD releases lock
+PASS P5.excl-create-fresh O_CREAT|O_EXCL on fresh path succeeds
+PASS P5.excl-create-existing O_CREAT|O_EXCL on existing path -> EEXIST
+     P5 detail: second exclusive create errno=17 (File exists)
+PASS P6.excl-race 8-way O_EXCL race -> exactly 1 winner, 7 EEXIST
+     P6 detail: winners=1 losers=7 other=0
+PASS P7.child-holds fork'd child holds flock while alive
+     P7 detail: while child alive, parent flock errno=11 (Resource temporarily unavailable)
+PASS P7.exit-releases child exit releases flock (kernel cleanup)
+flock/O_EXCL probe: 0 failure(s)
+PROBE_EXIT=0

@@ -1,0 +1,24 @@
+=== Mars V1: mars-egress-probe.py --self-test + --validate-config (pinned pins) ===
+timestamp_utc=2027-01-01T17:09:50Z
+--- --self-test (27 checks, exit 0 expected) ---
+27
+selftest_EXIT=0
+--- --validate-config deploy/mars-egress-config.json ---
+mars-egress config validation: OK
+  [ok] probe script sha256 sha256:65740899503693d5f78d7adba023a97c8b9724822271ebc6473696ef4000aae5 == pinned sha256:65740899503693d5f78d7adba023a97c8b9724822271ebc6473696ef4000aae5
+  [ok] whitelist config sha256 453647db116029c1b35bd7563fccc7f879d9ca8e6b4b215a39db02e202d6691d == pinned 453647db116029c1b35bd7563fccc7f879d9ca8e6b4b215a39db02e202d6691d
+  [ok] expect_policy_digest 'sha256:02f1905d3d225b4a0e9548bc21ffcd71cc560d3d02746f5a0fe810a3a51f5871' == whitelist computed 'sha256:02f1905d3d225b4a0e9548bc21ffcd71cc560d3d02746f5a0fe810a3a51f5871'
+  [ok] expect_policy_digest format: 'sha256:02f1905d3d225b4a0e9548bc21ffcd71cc560d3d02746f5a0fe810a3a51f5871'
+  [ok] deployment.real_host=False consistent with attestation.status='pending_mars'
+validate_EXIT=0
+--- gate verdict on the Mars real-Docker run (experiments/m1/results/egress/mars-v1) ---
+MARS EGRESS VERDICT: PENDING
+  probe_report overall='pass'; missing complete Mars real-machine attestation (real_host==true, status==mars_real_machine, attested_by, enforcement_point/resolver_host filled without TODO)
+  [ok] probe_overall: probe_report overall='pass'; missing complete Mars real-machine attestation (real_host==true, status==mars_real_machine, attested_by, enforcement_point/resolver_host filled without TODO)
+  [pending/false] mars_real_host: deployment.real_host=False
+  [pending/false] mars_attestation: attestation.status='pending_mars'
+  [pending/false] attested_by: attestation.attested_by=None
+  [pending/false] enforcement_point: deployment.enforcement_point='TODO: describe the real Mars production enforcement point (host nftables/iptables/network-policy) that default-denies container egress'
+  [pending/false] resolver_host: deployment.resolver_host='TODO: real Mars container-internal resolver. If != 127.0.0.11, update probe code baseline + recompute pins + re-review (docs/18 rev 7)'
+  evidence paths:
+normalize_EXIT=2 (PENDING: fail-closed, container enforcer is not a host production enforcement point)

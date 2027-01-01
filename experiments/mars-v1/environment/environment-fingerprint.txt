@@ -1,0 +1,27 @@
+=== Mars V1 environment admission fingerprint ===
+timestamp_utc=2027-01-01T17:09:02Z
+timestamp_local=2027-01-02T01:09:02+0800
+hostname: Mars
+kernel: Linux Mars 6.8.0-149-generic #149~22.04.1-Ubuntu SMP PREEMPT_DYNAMIC Wed Oct 28 20:58:45 UTC  x86_64 x86_64 x86_64 GNU/Linux
+os: Ubuntu 22.04.5 LTS
+arch: x86_64
+mac: 2c:f0:5d:28:80:9d
+all_macs: br-222fc3a81308=36:7b:60:16:3f:03 br-4def2907b04c=e2:59:2b:36:27:43 br-4e16477d324e=b6:1b:a6:70:10:1d br-6731c03d7ede=ce:81:14:4b:96:d9 br-895b2311cc5a=1e:31:4c:c5:1d:46 br-8c74d8b76082=3e:34:7f:7b:24:d6 br-b3c9ae63163f=16:04:23:57:67:0f br-d27249f4bc8b=be:0d:8d:87:45:ce br-d8d6a10d439b=72:5e:fc:7f:b1:00 docker0=ee:09:1f:9f:7f:20 enp37s0=2c:f0:5d:28:80:9d lo=00:00:00:00:00:00 veth053722d=06:9b:28:c7:88:1d veth0d57e63=b2:1e:59:27:de:fa veth439092d=96:a4:b2:69:00:25 veth790189c=fe:2f:2e:97:06:19 virbr0=52:54:00:86:60:91 
+nproc: 12
+mem: 16714379264 bytes total (15Gi)
+repo_fs: /dev/sda2,ext4,,,rw,noatime
+root_fs: /dev/nvme0n1p2,ext4
+tmp_fs: /dev/nvme0n1p2,ext4
+rustc: rustc 1.97.1 (8bab26f4f 2026-07-14)
+cargo: cargo 1.97.1 (c980f4866 2026-06-30)
+docker: Docker version 29.10.2, build 57d3ebd
+docker_server_kernel:  Kernel Version: 6.8.0-149-generic
+python3: Python 3.10.12
+git: git version 2.34.1
+gcc: gcc (Ubuntu 11.4.0-1ubuntu1~22.04.5) 11.4.0
+disk_root: 457G total, 406G used, 94% used%, 29G avail
+disk_home_oc: 329G total, 300G used, 97% used%, 13G avail
+tools_missing: cosign syft trivy grype 
+repo_head: 575efd3442ab15ccb5a5ac07ea8c86ac1ea8cb5f
+repo_branch: c2j/mars-v1-verify
+repo_status: 2 modified/untracked entries

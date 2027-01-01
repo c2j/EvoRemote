@@ -1,0 +1,391 @@
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling version_check v0.9.5
+   Compiling serde_core v1.0.230
+   Compiling zmij v1.0.23
+   Compiling serde v1.0.230
+   Compiling typenum v1.20.1
+   Compiling serde_json v1.0.157
+   Compiling memchr v2.8.4
+   Compiling itoa v1.0.19
+   Compiling libc v0.2.191
+   Compiling cfg-if v1.0.5
+   Compiling cpufeatures v0.2.17
+   Compiling generic-array v0.14.7
+   Compiling syn v3.0.10
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling digest v0.10.7
+   Compiling sha2 v0.10.9
+   Compiling serde_derive v1.0.230
+   Compiling evoremote-protocol v0.1.0 (/home/oc/robot_workspace/Evo_umbraller/EvoRemote/crates/evoremote-protocol)
+   Compiling evoremote-controller v0.1.0 (/home/oc/robot_workspace/Evo_umbraller/EvoRemote/crates/evoremote-controller)
+   Compiling evoremote-runner v0.1.0 (/home/oc/robot_workspace/Evo_umbraller/EvoRemote/crates/evoremote-runner)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 14.37s
+     Running unittests src/lib.rs (target/debug/deps/evoremote_controller-996273a0159165b2)
+
+running 102 tests
+test approval::tests::idempotency_domain_scopes_fingerprint_retention_and_no_overwrite ... ok
+test approval::tests::option_selection_requires_exactly_one_known_allow_once_and_unique_ids ... ok
+test approval::tests::lease_begin_revoke_settle_exception_and_expiry_enforcement ... ok
+test approval::tests::scoped_idempotency_release_removes_only_releasable_records_and_reports_them ... ok
+test approval::tests::runtime_decision_matrix_distinguishes_disabled_undeclared_denied_revoked_fingerprint_pending ... ok
+test approval::tests::timeout_escalation_creates_unknown_effect_review_and_settled_is_never_escalated ... ok
+test approval::tests::policy_ceiling_folds_tenant_and_task_scopes_and_rejects_inconsistent_config ... ok
+test approval::tests::state_transition_tables_reject_illegal_edges_without_mutation ... ok
+test approval::tests::grant_redemption_priority_transitions_expired_and_rejects_conflicts ... ok
+test handback::tests::handback_rejects_inconsistent_authoritative_views ... ok
+test approval::tests::policy_ceiling_rejects_explicit_relaxation_and_intersects_silence ... ok
+test handback::tests::handback_save_propagates_directory_sync_failure ... ok
+test handback::tests::handback_acquires_local_ownership_and_rejects_old_remote_replays ... ok
+test handback::tests::handback_per_task_ownership_store_isolates_tasks_and_lists ... ok
+test handback_coordinator::tests::coordinator_rejects_non_canonical_workspace_components_before_dispatch ... ok
+test handback_coordinator::tests::coordinator_held_workspace_lock_refuses_parent_dir_alias_of_same_workspace ... ok
+test handback_coordinator::tests::workspace_lock_key_is_stable_across_creation_and_symlinked_ancestors ... ok
+test production::tests::deployment_checklist_accepts_valid_and_derives_policy ... ok
+test handback_coordinator::tests::coordinator_fails_closed_before_any_write_on_bad_views_bundle_and_stale_ownership ... ok
+test production::tests::deployment_checklist_rejects_unnormalized_edge_values_fail_closed ... ok
+test production::tests::deployment_checklist_private_tunnel_bind_and_transport_are_fail_closed ... ok
+test production::tests::observability_alerts_cover_quota_storage_review_and_service_state ... ok
+test production::tests::production_policy_validation_rejects_unbounded_or_inconsistent_values ... ok
+test registry::tests::mutation_candidates_are_registered_but_not_open ... ok
+test production::tests::deployment_checklist_rejects_unsafe_or_incomplete_manifests_fail_closed ... ok
+test reverse::tests::baseline_save_propagates_directory_sync_failure ... ok
+test handback_coordinator::tests::coordinator_external_flock_guards_fail_closed_and_recover ... ok
+test reverse::tests::baseline_save_failure_before_rename_preserves_previous_and_cleans_temp ... ok
+test handback_coordinator::tests::coordinator_held_locks_block_conflicting_jobs_until_dispatch_completes ... ok
+test handback_coordinator::tests::coordinator_three_way_conflict_preserves_local_edits_and_applies_the_rest ... ok
+test reverse::tests::reverse_restore_conflict_keeps_local_changes_and_emits_prompt ... ok
+test reverse::tests::reverse_restore_refuses_symlink_destination_and_preserves_target ... ok
+test reverse::tests::reverse_bundle_restore_verifies_hashes_and_writes_clean_workspace ... ok
+test session_portability::tests::derivation_follows_message_order_and_absolute_target_paths ... ok
+test session_portability::tests::duplicate_session_id_is_rejected_not_silently_overwritten ... ok
+test session_portability::tests::manifest_parse_enforces_denylist_prefix_on_entries ... ok
+test reverse::tests::reverse_restore_rejects_tampered_and_unsafe_bundles_without_writing ... ok
+test session_portability::tests::manifest_parse_enforces_size_entry_and_artifact_caps ... ok
+test session_portability::tests::manifest_parse_rejects_unknown_fields_bad_paths_and_bad_hashes ... ok
+test reverse::tests::reverse_restore_three_way_applies_safe_changes_and_flags_both_modified ... ok
+test session_portability::tests::manifest_records_paths_hashes_and_explicit_skips ... ok
+test session_portability::tests::migration_derivation_strings_use_one_bucket_and_never_rewrite ... ok
+test session_portability::tests::migration_handles_tmp_alias_and_edit_payloads_stay_untouched ... ok
+test session_portability::tests::manifest_refuses_denylisted_and_oversized_entries_loudly ... ok
+test session_portability::tests::migration_marks_unmapped_and_no_artifact_references_explicitly ... ok
+test session_portability::tests::migration_never_rewrites_urls_even_when_they_contain_the_source_root ... ok
+test session_portability::tests::migration_rejects_empty_relative_and_root_mappings ... ok
+test session_portability::tests::migration_rewrites_with_path_segment_boundaries_only ... ok
+test session_portability::tests::package_subpath_is_validated_from_parsed_package ... ok
+test session_portability::tests::migration_rewrites_mapped_roots_and_records_everything ... ok
+test session_portability::tests::package_caps_and_shape_are_enforced ... ok
+test session_portability::tests::rebuild_enforces_policy_caps_and_denylist_on_direct_manifests ... ok
+test handback_coordinator::tests::coordinator_dispatches_strict_priority_and_isolates_per_task_state ... ok
+test session_portability::tests::rebuild_never_writes_outside_the_workspace ... ok
+test session_portability::tests::rebuild_caps_apply ... ok
+test handback_coordinator::tests::coordinator_priority_holds_the_budget_until_the_higher_job_releases ... ok
+test reverse::tests::reverse_restore_rejects_baseline_scope_mismatch ... ok
+test session_portability::tests::rebuild_containment_rejects_symlink_redirects_without_writing ... ok
+test session_portability::tests::sha256_vectors_are_pinned ... ok
+test session_portability::tests::subpath_in_bounds_is_normalized_and_traversals_are_counted ... ok
+test reverse::tests::local_baseline_per_task_store_isolates_tasks_and_preserves_previous_on_failure ... ok
+test session_portability::tests::subpath_multi_level_traversal_is_rejected ... ok
+test handback_coordinator::tests::coordinator_local_persistence_failure_keeps_ownership_unclaimed_and_recovers ... ok
+test session_portability::tests::rebuild_refuses_content_that_does_not_match_the_manifest ... ok
+test session_portability::tests::tokenizer_does_not_misread_hidden_or_dot_segments ... ok
+test session_portability::tests::rebuild_writes_hash_verified_files_and_marks_the_rest_missing ... ok
+test session_portability::tests::tokenizer_handles_backtracking_extension_cases ... ok
+test session_portability::tests::urls_are_recorded_but_not_path_references ... ok
+test session_portability::tests::tokenizer_matches_analyzer_classification ... ok
+test session_portability::tests::rebuild_refuses_destination_file_symlink_to_existing_victim ... ok
+test session_portability::tests::temp_dir_allocation_is_exclusive_and_retries_on_collision ... ok
+test session_portability::tests::rebuild_refuses_parent_dir_symlink_and_preserves_existing_external_file ... ok
+test handback::tests::handback_locks_are_exclusive_stressed_and_never_unlinked ... ok
+test handback_coordinator::tests::coordinator_enforces_budget_and_serializes_resource_contention ... ok
+test session_portability::tests::workspace_handle_cleans_up_on_drop_keeps_scene_on_panic_and_aliases_do_not_own ... ok
+test tests::a_lost_lock_stays_lost_even_when_the_original_inode_returns ... ok
+test tests::an_external_lock_replacement_is_detected_like_a_deletion ... ok
+test tests::concurrent_second_instance_gets_conflict_and_confirmed_writes_survive ... ok
+test tests::flock_record_without_a_holder_is_replaced_without_a_pid_probe ... ok
+test tests::external_lock_deletion_stops_the_stale_holder_and_keeps_the_new_owners_writes ... ok
+test tests::audit_log_is_capped_and_sequence_stays_monotonic ... ok
+test tests::owner_lock_holder_helper ... ignored, spawned by lock_is_released_when_the_holder_is_killed
+test tests::lock_is_released_when_the_holder_is_killed ... ok
+test tests::failed_persist_leaves_memory_and_disk_unchanged ... ok
+test tests::commit_abort_and_generic_transition_share_one_table ... ok
+test tests::escalations_resolve_without_handing_back_a_released_source ... ok
+test tests::idempotent_replay_precedes_gate_and_fingerprint_is_internal ... ok
+test tests::migration_ids_are_tenant_scoped_without_existence_oracle ... ok
+test tests::stale_lock_is_taken_over_but_live_or_unreadable_locks_are_not ... ok
+test session_portability::tests::write_contained_rejects_concurrent_symlink_swap_stress ... ok
+test tests::portability_gate_uses_controller_profiles_and_load_session_alone_is_insufficient ... ok
+test tests::rejected_creates_are_audited ... ok
+test tests::one_active_migration_per_execution_and_records_expire ... ok
+test handback_coordinator::tests::coordinator_large_artifact_batch_restores_all_verified_files_and_caps_entries ... ok
+test tests::rejected_transitions_are_audited_durably_and_per_tenant ... ok
+test tests::temp_writes_stay_in_private_scratch_and_files_are_owner_only ... ok
+test tests::state_survives_reopen_and_rejects_tampered_files ... ok
+test tests::stale_state_version_is_rejected_without_side_effects ... ok
+test tests::validator_rejects_inconsistent_review_origin_and_audit_order ... ok
+test session_portability::tests::temp_dir_concurrent_allocation_never_shares_directories ... ok
+test tests::probe13_concurrent_acquire_never_yields_two_live_owners ... ok
+test approval::tests::concurrent_begin_revoke_expire_settle_invariants_16_threads_1200_rounds ... ok
+
+test result: ok. 101 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.63s
+
+     Running tests/e2_controller.rs (target/debug/deps/e2_controller-94e8d2c5a1cdf818)
+
+running 55 tests
+test acceptance_3_unhanded_local_task_obeys_cancel_on_control_session_exit ... ok
+test approval_create_persistence_failure_does_not_queue_or_fake_success ... ok
+test acceptance_1_commit_pre_target_has_no_side_effects ... ok
+test answer_in_reverse_preparing_window_uses_forward_policy_same_process_and_after_restart ... ok
+test answer_rejects_reconciled_invalid_state_without_mutating_record ... ok
+test authority_owner_lock_prevents_two_controllers ... ok
+test approval_create_rejection_replays_original_error_across_restart ... ok
+test acceptance_2_desktop_exit_after_handoff_does_not_cancel_remote ... ok
+test answer_in_reverse_ready_window_uses_forward_policy_then_reverse_commit_rejects_stale_epoch ... ok
+test acceptance_5_controller_restart_rejects_old_credentials_and_prevents_second_writer ... ok
+test controller_restart_preserves_pending_during_reverse_preparing_window ... ok
+test approvals_reject_stale_expired_and_unknown_answers_and_are_audited ... ok
+test approval_expired_request_injection_rejected_without_persistent_growth ... ok
+test auth_tenant_isolation_and_route_schema ... ok
+test controller_restart_reconcile_covers_aborted_missing_non_executing_and_legacy_pending ... ok
+test approval_answer_rejection_replays_original_error_across_restart ... ok
+test approval_queue_cap_fails_closed_and_rejection_replays_idempotently ... ok
+test controller_restart_preserves_pending_through_reverse_ready_and_source_released_then_fences_on_commit ... ok
+test controller_restart_reconciles_pending_approvals_expired_and_fenced ... ok
+test e7_fault_local_persistence_failure_x_handback ... ok
+test e7_fault_node_loss_x_handback ... ok
+test credential_and_source_release_evidence_validation ... ok
+test acceptance_4_controller_failure_freezes_runner_and_verifies_cancel_and_recovery ... ok
+test e7_stress_high_concurrency_handback_invariant ... ok
+test failure_semantic_commit_reply_lost_resolves_by_authoritative_get_and_keeps_fence ... ok
+test failure_semantic_multi_condition_concurrency_unique_result ... ok
+test failure_semantic_persistence_failure_rolls_back_and_blocks_explicitly ... ok
+test failure_semantic_start_confirmation_lost_reconciles_by_attempt_identity ... ok
+test e7_fault_persistence_failure_x_handback ... ok
+test explicit_policy_denial_structured_disabled_distinguished_from_generic_task_disabled ... ok
+test four_failure_semantics_produce_unique_deterministic_protocol_results ... ok
+test e7_stress_large_artifact_bundle_restore ... ok
+test lease_begin_and_settle_rejections_replay_original_errors_across_restart ... ok
+test grant_business_rejections_replay_original_status_code_body_across_restart ... ok
+test human_answer_matrix_cross_tenant_reject_option_and_human_lease_binding ... ok
+test grant_ttl_scope_idempotency_restart_and_commit_redemption_rules ... ok
+test legacy_answer_state_gate_preserves_expired_revoked_invalid_and_legacy_success ... ok
+test package_v1_category_table_and_barrier_rules ... ok
+test legacy_state_with_recovery_credential_fields_loads_and_drops_them_on_rewrite ... ok
+test legacy_pending_records_count_toward_approval_queue_cap ... ok
+test daemon_accepts_delayed_requests_without_inheriting_nonblocking ... ok
+test policy_tighten_widening_version_ordering_revocation_and_ready_abort ... ok
+test unknown_top_level_package_key_is_rejected_category_with_priority ... ok
+test profile_fail_closed_pending_queue_restart_and_approval_expiry ... ok
+test package_upload_and_validate_pipeline_categories_and_registry ... ok
+test upload_chunks_are_idempotent_bounded_and_conflict_checked ... ok
+test source_released_abort_is_rejected_by_transition_table_and_audited ... ok
+test approval_policy_validation_digest_ttl_bounds_and_network_binding ... ok
+test source_unfreeze_is_denied_without_issued_recovery_credential_and_fence_stays ... ok
+test old_epoch_fence_chain_rejects_writes_and_guards_unfreeze ... ok
+test runtime_auto_approval_option_ambiguity_lease_lifecycle_revoke_and_timeout ... ok
+test e7_stress_long_running_task_handback ... ok
+test e7_scale_multi_task_handback_priority_and_resource_contention ... ok
+test failure_semantic_commit_abort_race_single_winner_and_audited_loser ... ok
+test e7_fault_commit_abort_race_x_handback ... ok
+
+test result: ok. 55 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.23s
+
+     Running tests/m2_controller_hardening.rs (target/debug/deps/m2_controller_hardening-3523f355d52b0d5a)
+
+running 5 tests
+test persistence_failure_populates_alert_queue_and_out_of_band_audit_log ... ok
+test approval_idempotency_cleanup_respects_retention_and_terminal_state ... ok
+test pending_approval_queue_query_filters_by_attempt_and_isolates_tenants ... ok
+test server_policy_ceiling_rejects_relaxation_allows_tightening_and_enforces_effective_grant ... ok
+test batch_answer_approvals_validates_per_item_reports_partial_failures_and_replays ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running tests/m3_production.rs (target/debug/deps/m3_production-a54fc9be8bdc3cee)
+
+running 9 tests
+test daemon_config_rejects_invalid_production_policy ... ok
+test quota_429_http_status_line_and_envelope_match_docs ... ok
+test observability_reports_warning_thresholds_within_tenant ... ok
+test task_quota_rejects_at_limit_and_replay_precedes_quota ... ok
+test deployment_checklist_is_fixed_restart_fail_closed ... ok
+test observability_requires_auth_and_does_not_leak_across_tenants ... ok
+test quota_admission_is_audited_and_atomic_under_16_thread_concurrency ... ok
+test reverse_migration_quota_counts_resumed_source_and_audits_rejection ... ok
+test m3_mutation_probes_turn_red_on_scratch_copies has been running for over 60 seconds
+test m3_mutation_probes_turn_red_on_scratch_copies ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 193.92s
+
+     Running unittests src/lib.rs (target/debug/deps/evoremote_protocol-f713e70afc0fbff1)
+
+running 10 tests
+test tests::digest_validation_rejects_tags_case_and_placeholders ... ok
+test tests::control_request_rejects_tenant_injection_bad_version_and_empty_ids ... ok
+test tests::every_reachable_non_terminal_state_has_an_exit ... ok
+test tests::event_envelope_round_trips_and_rejects_unknown_fields_and_versions ... ok
+test tests::ids_reject_empty_oversized_and_unsafe_values ... ok
+test tests::handoff_body_rejects_evidence_tenant_and_unknown_fields ... ok
+test tests::released_source_is_never_aborted_on_any_path ... ok
+test tests::review_origin_is_tracked_across_escalations ... ok
+test tests::transition_table_is_exhaustively_pinned ... ok
+test tests::wire_request_round_trips_with_state_version_and_idempotency_fields ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/evoremote_runner-72407814ae43f628)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/fake_acp_agent.rs (target/debug/deps/evoremote_fake_acp_agent-9ad11ed93e2688fa)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/process_tree_fixture.rs (target/debug/deps/evoremote_process_tree_fixture-365d396010417ec5)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/lock_probe.rs (target/debug/deps/evoremote_runner_lock_probe-deac112275fe7ddc)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/e2e.rs (target/debug/deps/e2e-a742eb64ad86ab86)
+
+running 1 test
+test container_e2e_controller_handoff_runner_resume_execute_reverse_bundle ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.60s
+
+     Running tests/epoch_fence.rs (target/debug/deps/epoch_fence-1e709cdeb508c997)
+
+running 1 test
+test start_intent_epoch_fence_checks_are_enforced_directly_and_by_runner ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+
+     Running tests/freeze_reconcile.rs (target/debug/deps/freeze_reconcile-425ce5821cfbe059)
+
+running 2 tests
+test controller_lease_freeze_rejects_dispatch_latches_freeze_and_clears_on_reconcile ... ok
+test local_freeze_lease_blocks_dispatch_and_reconcile_requires_authoritative_epoch ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running tests/lifecycle.rs (target/debug/deps/lifecycle-97259e3390222fbc)
+
+running 6 tests
+test controller_client_register_issues_credential_and_rejects_bad_pairing ... ok
+test second_live_runner_on_same_state_dir_is_owner_conflict_and_lock_survives ... ok
+test wrong_identity_manifest_or_policy_is_rejected_and_audited ... ok
+test completed_attempt_replays_already_completed_without_new_effects_or_events ... ok
+test controller_cancel_request_is_acknowledged_and_exit_confirmed_by_runner ... ok
+test permission_modes_auto_approve_and_fail_closed_are_audited_and_enforced ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.73s
+
+     Running tests/m1_restart_probe.rs (target/debug/deps/m1_restart_probe-71ba88508ed29448)
+
+running 5 tests
+test m1_restart_probe_child_runner ... ok
+test m1_restart_probe_child_controller ... ok
+test m1_restart_probe_container_replay ... ok
+test m1_restart_probe_container_setup ... ok
+test m1_restart_probe_controller_kill9_and_runner_process_restart ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.82s
+
+     Running tests/runtime_and_lock.rs (target/debug/deps/runtime_and_lock-46bbaa4e361375c4)
+
+running 6 tests
+test runtime_transition_table_is_exhaustive_and_strict ... ok
+test transient_inherited_lock_from_forked_child_is_waited_out ... ok
+test persist_failure_latches_store_blocked_and_leaves_memory_and_disk_unchanged ... ok
+test transitions_are_persisted_audited_and_illegal_transitions_leave_state_unchanged ... ok
+test flock_is_released_by_kernel_on_owner_death_and_lock_file_is_retained ... ok
+test owner_lock_allows_at_most_one_writer_under_high_concurrency ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.02s
+
+     Running tests/runtime_faults.rs (target/debug/deps/runtime_faults-9fbeee9a05470ca6)
+
+running 5 tests
+test lost_agent_stdout_blocks_and_marks_inflight_terminal_unknown ... ok
+test prompt_error_with_inflight_terminal_blocks_and_marks_unknown ... ok
+test agent_killed_terminal_requires_review_and_is_never_completed ... ok
+test agent_released_terminal_requires_review_and_is_never_completed ... ok
+test acp_timeout_before_30s_terminal_wait_blocks_attempt_and_marks_effect_unknown ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.35s
+
+     Running tests/security_and_bounds.rs (target/debug/deps/security_and_bounds-c08670e2e7ebde09)
+
+running 7 tests
+test reconcile_validates_response_binding_before_clearing_local_freeze ... ok
+test state_and_event_limits_reject_oversized_or_deep_payloads_without_mutation ... ok
+test controller_client_and_runner_require_loopback_unless_explicit_opt_in ... ok
+test acp_bounds_reject_oversized_line_deep_message_and_oversized_update ... ok
+test auto_approve_uses_explicit_permission_kind_and_rejects_spoof_or_unknown_kinds ... ok
+test state_total_size_limit_rejects_growth_before_disk_or_memory_mutation ... ok
+test acp_bounds_reject_update_and_notification_floods ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.29s
+
+     Running tests/stop_boundary.rs (target/debug/deps/stop_boundary-fbb555e58f09271c)
+
+running 4 tests
+test finish_rejects_symlink_in_workspace_and_succeeds_after_removal ... ok
+test finish_with_inflight_terminal_marks_unknown_blocks_and_never_completes ... ok
+test cancel_with_inflight_terminal_marks_unknown_and_reports_exit_unconfirmed ... ok
+test finish_rejects_external_workspace_writer_and_succeeds_after_writer_stops ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.57s
+
+     Running tests/terminal_tree.rs (target/debug/deps/terminal_tree-2f75da3e0abad880)
+
+running 3 tests
+test orphaned_process_tree_is_discovered_from_process_table_and_killed ... ok
+test terminal_kill_stops_group_and_escaped_descendants_with_evidence ... ok
+test terminal_wait_exit_output_limit_timeout_and_kill_are_enforced ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.76s
+
+     Running tests/unknown_effect.rs (target/debug/deps/unknown_effect-049caeccb923fe2c)
+
+running 3 tests
+test fs_unknown_effect_after_restart_requires_review_and_is_never_replayed ... ok
+test terminal_unknown_effect_recovery_kills_orphaned_tree_and_records_stop_evidence ... ok
+test network_unknown_effect_after_restart_requires_review_and_is_never_replayed ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+
+   Doc-tests evoremote_controller
+
+running 2 tests
+test crates/evoremote-controller/src/lib.rs - Controller (line 367) - compile fail ... ok
+test crates/evoremote-controller/src/lib.rs - Controller (line 372) - compile fail ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+   Doc-tests evoremote_protocol
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests evoremote_runner
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+CARGO_TEST_EXIT=0

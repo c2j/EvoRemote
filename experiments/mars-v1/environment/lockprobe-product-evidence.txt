@@ -1,0 +1,12 @@
+=== Mars V1 admission: product-level RunnerStore flock (evoremote-runner-lock-probe) ===
+timestamp_utc=2027-01-01T17:08:39Z
+kernel: 6.8.0-149-generic
+--- instance 1 (holder, backgrounded with timeout) ---
+LOCKED c2c7db93ce459a0fd64d5fa5422956c0
+--- instance 2 (must fail: flock held by instance 1) ---
+ERROR owner_conflict
+second_instance_exit=2
+holder_exit=124 (124=timeout kill as expected)
+--- instance 3 after holder gone (must lock) ---
+LOCKED 18a47b75fd33baa7d975859b735b287c
+third_instance_exit=124 (124=timeout kill => LOCKED was printed)

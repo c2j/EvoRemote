@@ -1,0 +1,3 @@
+scenario=controller persistence failure x reverse handback
+source_release_failure=503:persistence_failed retry=503:service_blocked memory_unchanged=ready handback_while_blocked=handback_not_committed reopen_commit=ok handback_recovered=ok
+reverse_commit_failure=503:persistence_failed retry=503:service_blocked memory_unchanged=source_released handback_while_blocked=handback_not_committed reopen_commit=ok handback_recovered=ok old_epoch=409:epoch_fenced

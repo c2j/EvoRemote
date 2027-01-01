@@ -1,0 +1,12 @@
+EGRESS_RUN_START=2027-01-01T15:13:45Z
+{
+  "phase1_overall": "pending_evidence",
+  "phase2_overall": "pass",
+  "phase2_exit_code": 0,
+  "errors": [],
+  "probe_phase_sha256": "sha256:6c28f0a5228086fa05744ad7cd667fae39c9f6c5e1a3fe9dc4642c5c93679a9c",
+  "deny_raw_sha256": "sha256:ecb56a96d2ffbfd8de9fda80ffd03315b9f04314900fb1f4b0e8d6d75996aee9",
+  "summary_denied_count_delta": 34
+}
+EGRESS_PROBE_EXIT=0
+EGRESS_RUN_END=2027-01-01T15:14:19Z
