@@ -638,7 +638,7 @@ def _self_test() -> None:
     # ---- r2 Minor-R2-7: root spelled as user:group -----------------------------------------
     for user in ("root:root", "root:0", "root:x", "ROOT:wheel", "Root:root", "root:wheel", "0:0", "00:wheel", "000:000", "ROOT", "0", "00"):
         expect_matrix_fail(profile_field("user", user), "root_user_denied", f"user {user!r} rejected as root", admitted, admit=True)
-    for user in ("root:", " root:wheel", "root :wheel", "root\t:wheel", "root\n", "evoremote ", "root\u200b", "root\u0000", "root:root:root", ":wheel", "user@host", "a" * 33, "evoremote:", "evoremote: "):
+    for user in (" root:wheel", "root :wheel", "root\t:wheel", "root\n", "evoremote ", "root\u200b", "root\u0000", "root:", "root:root:root", ":wheel", "user@host", "a" * 33, "evoremote:", "evoremote: "):
         expect_matrix_fail(profile_field("user", user), "invalid_user", f"user {user!r} rejected by the user grammar", admitted, admit=True)
     for user in ("evoremote", "evoremote:evoremote", "1000:1000", "root0", "sudo", "0root", "r0ot", "wheel:root", "_svc", "a" * 32, "0" * 31 + "1"):
         expect_matrix_pass(profile_field("user", user), f"user {user!r} accepted", admitted, admit=True)

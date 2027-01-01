@@ -1937,9 +1937,9 @@ fn profile_matrix_cross_check_strict_rules_and_admission_status() {
         bad.profiles[0].user = user.to_owned();
         assert_eq!(bad.validate().unwrap_err().code, "root_user_denied", "user {user:?}");
     }
-    // ...and the user grammar itself rejects every non `name[:group]` spelling.
+    // ...and the user grammar itself rejects every non `name[:group]` spelling. The
+    // whitespace / format-character forms would otherwise be ACCEPTED outright.
     for user in [
-        "root:",
         " root:wheel",
         "root :wheel",
         "root\t:wheel",
@@ -1947,6 +1947,7 @@ fn profile_matrix_cross_check_strict_rules_and_admission_status() {
         "evoremote ",
         "root\u{200b}",
         "root\u{0}",
+        "root:",
         "root:root:root",
         ":wheel",
         "user@host",
