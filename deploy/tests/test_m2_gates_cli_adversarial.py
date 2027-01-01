@@ -89,71 +89,73 @@ def make_sc_base(d):
 
 
 def make_me_base(d):
+    """Build a Mars config referencing the REAL reviewed repo pins (for M2)."""
     d = Path(d)
-    probe_bytes = b"# cli test probe placeholder\n"
-    probe_sha = "sha256:" + hashlib.sha256(probe_bytes).hexdigest()
-    wl = {
-        "schema_version": 1,
-        "profile_id": "cli-test-profile",
-        "allowlist": [{"id": "E1", "host": "open.bigmodel.cn", "port": 443, "protocol": "tls"}],
-        "allow_cases": [{"id": "A1", "kind": "dns", "host": "open.bigmodel.cn", "expect": "resolved"}],
-        "deny_cases": [{"id": "D1", "kind": "deny_tcp", "host": "example.com", "port": 443}],
-    }
-    pol = compute_policy_digest(wl)
-    wl["policy_digest"] = pol
-    wl_bytes = canonical_bytes(wl)
-    wl_sha = hashlib.sha256(wl_bytes).hexdigest()
-    (d / "probe_egress.py").write_bytes(probe_bytes)
-    (d / "whitelist.json").write_bytes(wl_bytes)
-
-    cfg = {
-        "schema_version": 1,
-        "gate_id": "m2-egress-cli-test",
-        "probe_script_ref": str(d / "probe_egress.py"),  # overridden below for repo-relative test
-        "probe_script_sha256": probe_sha,
-        "whitelist_ref": "whitelist.json",
-        "expect_policy_digest": pol,
-        "expect_config_sha256": wl_sha,
-        "deployment": {
-            "target": "mars_real_machine",
-            "real_host": True,
-            "enforcement_point": "host-nftables-mars",
-            "resolver_host": "127.0.0.11",
-        },
-        "attestation": {
-            "status": "mars_real_machine",
-            "attested_by": "Owner",
-            "notes": "cli-adversarial-test",
-        },
-    }
-    cfg["probe_script_ref"] = "probe_egress.py"
+    cfg = json.loads((REPO / "deploy" / "mars-egress-config.json").read_text(encoding="utf-8"))
+    cfg["deployment"]["real_host"] = True
+    cfg["deployment"]["enforcement_point"] = "host-nftables-mars"
+    cfg["deployment"]["resolver_host"] = "127.0.0.11"
+    cfg["attestation"]["status"] = "mars_real_machine"
+    cfg["attestation"]["attested_by"] = "Owner"
+    cfg["attestation"]["notes"] = "cli-adversarial-test"
     write_json(d / "config.json", cfg)
-    return cfg, probe_sha, wl_sha, pol
+    return cfg, cfg["probe_script_sha256"], cfg["expect_config_sha256"], cfg["expect_policy_digest"]
 
 
-def make_me_results(rdir, probe_sha, wl_sha, pol, overall="pass", report_mutate=None):
+def make_me_results(rdir, probe_sha, wl_sha, pol, overall="pass", report_mutate=None, phase_mutate=None, ev_mutate=None):
     rdir = Path(rdir)
     rdir.mkdir(parents=True, exist_ok=True)
     deny_raw = b"nftables drop log fixture\n"
+    raw_sha = "sha256:" + hashlib.sha256(deny_raw).hexdigest()
     (rdir / "deny_raw.log").write_bytes(deny_raw)
-    write_json(rdir / "deny_evidence.json", {"schema_version": 3, "policy_digest": pol, "config_sha256": wl_sha})
-    phase = {"schema_version": 1, "phase": "probe", "overall": "pending_evidence", "errors": [], "cases": []}
-    phase_bytes = canonical_bytes(phase)
-    (rdir / "probe_phase.json").write_bytes(phase_bytes)
-    (rdir / "phase2.exitcode.txt").write_text("0\n", encoding="utf-8")
-    report = {
-        "overall": overall,
-        "phase": "evaluation",
-        "errors": [],
-        "cases": [{"id": "A1", "passed": True}],
+    phase = {
+        "schema_version": 1,
+        "phase": "probe",
         "probe_script_sha256": probe_sha,
         "config_sha256": wl_sha,
         "policy_digest": pol,
+        "overall": "pending_evidence",
+        "errors": [],
+        "cases": [{"id": "A1", "kind": "dns", "passed": True, "probe_rejected": False, "inconclusive": False}],
+    }
+    if phase_mutate:
+        phase_mutate(phase)
+    phase_bytes = canonical_bytes(phase)
+    phase_sha = "sha256:" + hashlib.sha256(phase_bytes).hexdigest()
+    (rdir / "probe_phase.json").write_bytes(phase_bytes)
+    ev = {
+        "schema_version": 3,
+        "policy_digest": pol,
+        "config_sha256": wl_sha,
+        "deny_events": [],
+        "delivery": {
+            "collected_outside_container": True,
+            "raw_evidence_sha256": raw_sha,
+            "probe_phase_report_sha256": phase_sha,
+        },
+    }
+    if ev_mutate:
+        ev_mutate(ev)
+    write_json(rdir / "deny_evidence.json", ev)
+    (rdir / "phase2.exitcode.txt").write_text("0\n", encoding="utf-8")
+    report = {
+        "schema_version": 1,
+        "overall": overall,
+        "phase": "evaluation",
+        "errors": [],
+        "environment": {"hostname": "mars-cli-test", "system_nameservers": ["127.0.0.11"]},
+        "probe_window_start_unix_ms": 1700000000000,
+        "probe_window_end_unix_ms": 1700000001000,
+        "cases": [{"id": "A1", "kind": "dns", "passed": True, "probe_rejected": False, "inconclusive": False}],
+        "probe_script_sha256": probe_sha,
+        "config_sha256": wl_sha,
+        "policy_digest": pol,
+        "probe_phase_report_sha256": phase_sha,
         "evidence_summary": {
             "delivery": {
                 "collected_outside_container": True,
-                "raw_evidence_sha256": "sha256:" + hashlib.sha256(deny_raw).hexdigest(),
-                "probe_phase_report_sha256": "sha256:" + hashlib.sha256(phase_bytes).hexdigest(),
+                "raw_evidence_sha256": raw_sha,
+                "probe_phase_report_sha256": phase_sha,
             }
         },
     }
@@ -463,6 +465,171 @@ def main():
         write_json(d / "real_mars_ok.json", real_cfg_ok)
         rc, out, tb = run_cli(ME_GATE, ["--validate-config", str(d / "real_mars_ok.json")])
         check("P-ME-3 M3 real_host=true + full attestation => ok(0)", rc, 0, out, tb, "OK")
+
+        # ====================================================================
+        # r2 blind review regressions (B1, B2, M1, M2, M3, Minor)
+        # ====================================================================
+
+        # ---- r2 B1: supply-chain omitted / null / typed digest_evidence ----
+        d_r2 = tmp / "r2_b1"
+        d_r2.mkdir()
+        cfg_r2, rec_r2, _ = make_sc_base(d_r2)
+        cfg_sig_opt = json.loads(json.dumps(cfg_r2))
+        cfg_sig_opt["require"]["signature"] = False
+        write_json(d_r2 / "cfg_sig_opt.json", cfg_sig_opt)
+
+        rec_omit_de = json.loads(json.dumps(rec_r2))
+        del rec_omit_de["digest_evidence"]
+        write_json(d_r2 / "rec_omit_de.json", rec_omit_de)
+        rc, out, tb = run_cli(SC_GATE, ["--record", str(d_r2 / "rec_omit_de.json"), "--config", str(d_r2 / "cfg_sig_opt.json")])
+        check("r2-B1a omitted digest_evidence => fail(1)", rc, 1, out, tb, "VERDICT: FAIL")
+
+        rec_null_de = json.loads(json.dumps(rec_r2))
+        rec_null_de["digest_evidence"] = None
+        write_json(d_r2 / "rec_null_de.json", rec_null_de)
+        rc, out, tb = run_cli(SC_GATE, ["--record", str(d_r2 / "rec_null_de.json"), "--config", str(d_r2 / "cfg_sig_opt.json")])
+        check("r2-B1b null digest_evidence => fail(1)", rc, 1, out, tb, "VERDICT: FAIL")
+
+        rec_str_de = json.loads(json.dumps(rec_r2))
+        rec_str_de["digest_evidence"] = "not-a-dict"
+        write_json(d_r2 / "rec_str_de.json", rec_str_de)
+        rc, out, tb = run_cli(SC_GATE, ["--record", str(d_r2 / "rec_str_de.json"), "--config", str(d_r2 / "cfg_sig_opt.json")])
+        check("r2-B1c string digest_evidence => usage(64)", rc, 64, out, tb)
+
+        rc, out, tb = run_cli(SC_GATE, ["--record", str(d_r2 / "record.json"), "--config", str(d_r2 / "cfg_sig_opt.json")])
+        check("r2-B1d valid digest_evidence + sig-opt => pass(0)", rc, 0, out, tb, "VERDICT: PASS")
+
+        # ---- r2 M3: omitted thresholds default critical=0, high=0 ----
+        write_json(d_r2 / "vulns_crit.json", {"matches": [{"vulnerability": {"severity": "Critical"}}]})
+        rec_crit = json.loads(json.dumps(rec_r2))
+        rec_crit["vulnerabilities"] = {"ref": "vulns_crit.json", "scanner": "grype"}
+        write_json(d_r2 / "rec_crit.json", rec_crit)
+
+        c_empty_th = json.loads(json.dumps(cfg_sig_opt))
+        c_empty_th["vulnerability"]["thresholds"] = {}
+        write_json(d_r2 / "c_empty_th.json", c_empty_th)
+        rc, out, tb = run_cli(SC_GATE, ["--record", str(d_r2 / "rec_crit.json"), "--config", str(d_r2 / "c_empty_th.json")])
+        check("r2-M3a thresholds={} + Critical => fail(1)", rc, 1, out, tb, "VERDICT: FAIL")
+
+        c_high_only = json.loads(json.dumps(cfg_sig_opt))
+        c_high_only["vulnerability"]["thresholds"] = {"high": 0}
+        write_json(d_r2 / "c_high_only.json", c_high_only)
+        rc, out, tb = run_cli(SC_GATE, ["--record", str(d_r2 / "rec_crit.json"), "--config", str(d_r2 / "c_high_only.json")])
+        check("r2-M3b thresholds={high:0} + Critical => fail(1)", rc, 1, out, tb, "VERDICT: FAIL")
+
+        c_crit_null = json.loads(json.dumps(cfg_sig_opt))
+        c_crit_null["vulnerability"]["thresholds"] = {"critical": None, "high": 0}
+        write_json(d_r2 / "c_crit_null.json", c_crit_null)
+        rc, out, tb = run_cli(SC_GATE, ["--record", str(d_r2 / "rec_crit.json"), "--config", str(d_r2 / "c_crit_null.json")])
+        check("r2-M3c explicit critical=null + Critical => pass(0)", rc, 0, out, tb, "VERDICT: PASS")
+
+        # ---- r2 Minor 1: empty / non-string key_ref / blob_ref => FAIL(1) ----
+        for sig_obj, label in (
+            ({"kind": "cosign_detached", "ref": "sig.cosign.sig", "key_ref": ""}, "r2-m1a empty key_ref"),
+            ({"kind": "cosign_detached", "ref": "sig.cosign.sig", "key_ref": 123}, "r2-m1b int key_ref"),
+            ({"kind": "cosign_detached", "ref": "sig.cosign.sig", "key_ref": "sig.cosign.sig", "blob_ref": ""}, "r2-m1c empty blob_ref"),
+        ):
+            r_k = json.loads(json.dumps(rec_r2))
+            r_k["signatures"] = [sig_obj]
+            p_k = d_r2 / f"{label.split()[0]}.json"
+            write_json(p_k, r_k)
+            rc, out, tb = run_cli(SC_GATE, ["--record", str(p_k), "--config", str(d_r2 / "config.json")])
+            check(f"{label} => fail(1)", rc, 1, out, tb, "VERDICT: FAIL")
+
+        # ---- r2 B2: Mars normalize rejects forged/corrupt reports & symlink escape ----
+        rb2_empty = make_me_results(d / "rb2_empty", probe_sha, wl_sha, pol, report_mutate=lambda rep, _: rep.update({"cases": [{}]}))
+        rc, out, tb = run_cli(ME_GATE, ["--normalize", str(rb2_empty), "--config", str(d / "config.json")])
+        check("r2-B2a empty case [{}] => fail(1)", rc, 1, out, tb, "VERDICT: FAIL")
+
+        rb2_failcase = make_me_results(
+            d / "rb2_failcase", probe_sha, wl_sha, pol,
+            report_mutate=lambda rep, _: rep.update({
+                "cases": [{"id": "A1", "kind": "dns", "passed": False, "probe_rejected": False, "inconclusive": True}]
+            }),
+        )
+        rc, out, tb = run_cli(ME_GATE, ["--normalize", str(rb2_failcase), "--config", str(d / "config.json")])
+        check("r2-B2b inconclusive case with overall=pass => fail(1)", rc, 1, out, tb, "VERDICT: FAIL")
+
+        rb2_missing_top = make_me_results(
+            d / "rb2_missing_top", probe_sha, wl_sha, pol,
+            report_mutate=lambda rep, _: [rep.pop(k, None) for k in ("schema_version", "environment", "probe_window_start_unix_ms", "probe_phase_report_sha256")],
+        )
+        rc, out, tb = run_cli(ME_GATE, ["--normalize", str(rb2_missing_top), "--config", str(d / "config.json")])
+        check("r2-B2c missing top-level fields => fail(1)", rc, 1, out, tb, "VERDICT: FAIL")
+
+        rb2_bad_ev = make_me_results(
+            d / "rb2_bad_ev", probe_sha, wl_sha, pol,
+            ev_mutate=lambda ev: ev.update({"schema_version": 999}),
+        )
+        rc, out, tb = run_cli(ME_GATE, ["--normalize", str(rb2_bad_ev), "--config", str(d / "config.json")])
+        check("r2-B2d deny_evidence schema 999 => fail(1)", rc, 1, out, tb, "VERDICT: FAIL")
+
+        rb2_bad_phase = make_me_results(
+            d / "rb2_bad_phase", probe_sha, wl_sha, pol,
+            report_mutate=lambda rep, rdir: (rdir / "probe_phase.json").write_bytes(b"NOT JSON {{{"),
+        )
+        rc, out, tb = run_cli(ME_GATE, ["--normalize", str(rb2_bad_phase), "--config", str(d / "config.json")])
+        check("r2-B2e corrupt probe_phase.json => fail(1)", rc, 1, out, tb, "VERDICT: FAIL")
+
+        # Symlink escaping results_dir for companion evidence file
+        outside_raw = d / "outside_deny_raw.log"
+        outside_raw.write_bytes(b"outside raw log\n")
+        outside_sha = "sha256:" + hashlib.sha256(b"outside raw log\n").hexdigest()
+        rb2_sym = make_me_results(
+            d / "rb2_sym", probe_sha, wl_sha, pol,
+            report_mutate=lambda rep, rdir: (
+                (rdir / "deny_raw.log").unlink(),
+                os.symlink(outside_raw, rdir / "deny_raw.log"),
+                rep["evidence_summary"]["delivery"].update({"raw_evidence_sha256": outside_sha}),
+            ),
+            ev_mutate=lambda ev: ev["delivery"].update({"raw_evidence_sha256": outside_sha}),
+        )
+        rc, out, tb = run_cli(ME_GATE, ["--normalize", str(rb2_sym), "--config", str(d / "config.json")])
+        check("r2-B2f symlink escape deny_raw.log => fail(1)", rc, 1, out, tb, "VERDICT: FAIL")
+
+        # Real M1 container evidence MUST still normalize cleanly to PENDING(2)
+        real_m1_dir = REPO / "experiments" / "m1" / "results" / "egress" / "container"
+        if real_m1_dir.is_dir():
+            rc, out, tb = run_cli(ME_GATE, ["--normalize", str(real_m1_dir), "--config", str(REPO / "deploy" / "mars-egress-config.json")])
+            check("r2-B2g real M1 container evidence => pending(2)", rc, 2, out, tb, "VERDICT: PENDING")
+
+        # ---- r2 M1: Mars type confusion, NUL byte, chmod 000 without traceback ----
+        for bad_val, label in ((None, "null"), (123, "int"), (True, "bool"), ([], "list"), ({}, "dict")):
+            c_ecs = json.loads(json.dumps(cfg))
+            c_ecs["expect_config_sha256"] = bad_val
+            p_ecs = d / f"cfg_ecs_{label}.json"
+            write_json(p_ecs, c_ecs)
+            rc, out, tb = run_cli(ME_GATE, ["--validate-config", str(p_ecs)])
+            check(f"r2-M1a expect_config_sha256={label} => usage(64) no tb", rc, 64, out, tb)
+
+        c_nul = json.loads(json.dumps(cfg))
+        c_nul["probe_script_ref"] = "probe\u0000egress.py"
+        write_json(d / "cfg_nul.json", c_nul)
+        rc, out, tb = run_cli(ME_GATE, ["--validate-config", str(d / "cfg_nul.json")])
+        check("r2-M1b NUL byte probe_script_ref => usage(64) no tb", rc, 64, out, tb)
+
+        if os.geteuid() != 0:
+            rb2_chmod = make_me_results(d / "rb2_chmod", probe_sha, wl_sha, pol)
+            os.chmod(rb2_chmod / "deny_raw.log", 0o000)
+            try:
+                rc, out, tb = run_cli(ME_GATE, ["--normalize", str(rb2_chmod), "--config", str(d / "config.json")])
+                check("r2-M1c chmod 000 deny_raw.log => fail(1) no tb", rc, 1, out, tb, "VERDICT: FAIL")
+            finally:
+                os.chmod(rb2_chmod / "deny_raw.log", 0o600)
+
+        # ---- r2 M2: --normalize rejects fake / tampered cfg repo pins ----
+        c_fake_ref = json.loads(json.dumps(cfg))
+        c_fake_ref["probe_script_ref"] = "nonexistent_probe.py"
+        c_fake_ref["whitelist_ref"] = "nonexistent_whitelist.json"
+        write_json(d / "cfg_fake_ref.json", c_fake_ref)
+        rc, out, tb = run_cli(ME_GATE, ["--normalize", str(r1c), "--config", str(d / "cfg_fake_ref.json")])
+        check("r2-M2a --normalize fake repo refs => usage(64)", rc, 64, out, tb, "CONFIG PIN MISMATCH")
+
+        c_bad_pin = json.loads(json.dumps(cfg))
+        c_bad_pin["expect_policy_digest"] = "sha256:" + "00" * 32
+        write_json(d / "cfg_bad_pin.json", c_bad_pin)
+        rc, out, tb = run_cli(ME_GATE, ["--normalize", str(r1c), "--config", str(d / "cfg_bad_pin.json")])
+        check("r2-M2b --normalize tampered policy pin => usage(64)", rc, 64, out, tb, "CONFIG PIN MISMATCH")
 
     failures = [r for r in results if not r[1]]
     print(f"m2-gates CLI adversarial suite: {len(results)} checks, {len(failures)} failures")

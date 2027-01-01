@@ -143,7 +143,14 @@ python3 deploy/mars-egress-probe.py --normalize <results-dir> \
   --config deploy/mars-egress-config.json --json-out mars-egress-verdict.json
 ```
 
-归一化判定：`probe_report.overall==pass` 且通过结构/pin/伴随证据校验（`phase=="evaluation"`、`errors==[]`、`cases` 非空、`probe_script_sha256`/`config_sha256`/`policy_digest` 与配置精确一致、`evidence_summary.delivery.collected_outside_container==true`、4 个伴随证据文件存在且 `deny_raw.log`/`probe_phase.json` SHA-256 与 `phase2.exitcode.txt==0` 匹配）且完成 Mars 真机证明（`deployment.real_host==true`、`attestation.status==mars_real_machine`、`attestation.attested_by` 与 `deployment.enforcement_point`/`resolver_host` 均非空且不含 `TODO`/`TBD`）→ **PASS**；探针 `fail`、报告损坏/重复键/非对象、或任何 pin/证据失配 → **FAIL**；探针通过但缺完整 Mars 证明（容器替代或占位未填）→ **PENDING**（绝不当 PASS）。证据留存路径：`probe_phase.json`、`probe_report.json`、`deny_evidence.json`、`deny_raw.log`、`phase*/exitcode.txt`，归档至 `experiments/m1/results/egress/mars/`。
+归一化判定：`--normalize` 入口先执行与 `--validate-config` 等价的仓库 pin 校验（`probe_script_ref`/`whitelist_ref` 可解析且 `probe_script_sha256`/`expect_config_sha256`/`expect_policy_digest` 与仓库文件一致，失配或伪造配置返回 exit 64），再校验 `probe_report.json` 及 4 个伴随证据文件均在结果目录内（`resolve().is_relative_to(rdir.resolve())` 拒绝对外 symlink）且为常规文件：
+- `probe_report.json`：`schema_version==1`、`phase=="evaluation"`、`errors==[]`、`cases` 非空且每项为含 `id`/`kind`/`inconclusive`/`probe_rejected`/`passed` 的对象（`overall=="pass"` 时不允许 `inconclusive==true`，deny 用例须 `probe_rejected==true && passed==false`，allow 用例须 `passed==true && probe_rejected==false`）、`environment` 非空对象、`probe_window_start_unix_ms`/`probe_window_end_unix_ms` 合法、顶层 `probe_phase_report_sha256` 与 `evidence_summary.delivery` 完整字段及 3 项 pin 一致；
+- `deny_raw.log` 非空且 SHA-256 匹配 `delivery.raw_evidence_sha256`；
+- `probe_phase.json` SHA-256 同时匹配顶层与 `delivery.probe_phase_report_sha256`，且为合法 JSON（`schema_version==1`、`phase=="probe"`、pin 与 cfg 一致）；
+- `deny_evidence.json` 为合法 JSON（`schema_version==3`、pin 与 cfg 一致、`delivery.collected_outside_container==true` 且 hash 匹配、`deny_events` 为对象数组）；
+- `phase2.exitcode.txt == "0"`。
+
+通过上述校验且完成 Mars 真机证明（`deployment.real_host==true`、`attestation.status==mars_real_machine`、`attestation.attested_by` 与 `deployment.enforcement_point`/`resolver_host` 均非空且不含 `TODO`/`TBD`）→ **PASS**；探针 `fail`、报告/伴随证据损坏/重复键/非对象/symlink 越界、或任何 pin/证据失配 → **FAIL**（1）；配置 pin 不符或坏输入（含类型混淆/NUL 字节/不可读配置）→ **USAGE**（64，无 traceback）；探针与证据合法但缺完整 Mars 证明（容器替代或占位未填）→ **PENDING**（2，绝不当 PASS）。证据留存路径：`probe_phase.json`、`probe_report.json`、`deny_evidence.json`、`deny_raw.log`、`phase*/exitcode.txt`，归档至 `experiments/m1/results/egress/mars/`。
 
 ### 3.4 残余风险与待 Mars 复验项（docs/18 §2.3 原文，不重写为已覆盖）
 
@@ -166,8 +173,8 @@ python3 deploy/mars-egress-probe.py --normalize <results-dir> \
 
 | # | 检查 | 通过条件 | 缺/坏时 |
 |---|---|---|---|
-| 1 | digest | `image_digest` 形如 `sha256:<64hex>` 且与 digest 证据一致（`attestation` 的 `image_digest` 匹配，或 `manifest_json` 字节 SHA-256 == `image_digest` 且与可选 `declared_sha256` 一致） | 无/畸形/缺失引用/SHA-256 不符 → FAIL |
-| 2 | 签名 | 遍历并聚合**全部**签名条目（不短路，任一条 FAIL 则整体 FAIL）；`ref`/`key_ref`/`blob_ref` 须为 `base_dir` 内非空常规文件（拒绝对路径与 `..` 越界）；有公钥与 `cosign` 时对内容 SHA-256 绑定 `image_digest` 的 `blob_ref` 执行离线 `cosign verify-blob --offline --insecure-ignore-tlog`（含超时限制；离线模式跳过透明日志 tlog，生产联网验签须另外启用 tlog） | 必签而缺失/空文件/目录/越界/blob 未绑定/验签失败 → FAIL；无公钥或 `cosign` 未装 → PENDING（**绝不 PASS**） |
+| 1 | digest | `require.digest` 为真时，`image_digest` 形如 `sha256:<64hex>` 且**必须**提供 `digest_evidence` 对象（`attestation` 的 `image_digest` 匹配，或 `manifest_json` 字节 SHA-256 == `image_digest` 且与可选 `declared_sha256` 一致） | 缺失/`null`/畸形/缺失引用/SHA-256 不符 → FAIL；类型非对象 → USAGE(64) |
+| 2 | 签名 | 遍历并聚合**全部**签名条目（不短路，任一条 FAIL 则整体 FAIL）；`ref`/`key_ref`/`blob_ref` 须为 `base_dir` 内非空常规文件（拒绝对路径与 `..` 越界）；有公钥与 `cosign` 时对内容 SHA-256 绑定 `image_digest` 的 `blob_ref` 执行离线 `cosign verify-blob --offline --insecure-ignore-tlog`（含超时限制；离线模式跳过透明日志 tlog，生产联网验签须另外启用 tlog） | 必签而缺失/空文件/目录/越界/`key_ref` 或 `blob_ref` 字段存在但空或非字符串/blob 未绑定/验签失败 → FAIL；`key_ref`/`blob_ref` 缺失（或 `null`）或 `cosign` 未装 → PENDING（**绝不 PASS**） |
 | 3 | SBOM | 存在且解析为 SPDX 2.x（`spdxVersion` 匹配 `SPDX-2.*`、`SPDXID`/`name` 非空）或 CycloneDX 1.x（`bomFormat=="CycloneDX"`、`specVersion` 匹配 `1.*`、`components` 为列表）；`artifact_ref` 必须为非空字符串且等于 `image_digest` | 缺/格式错/`artifact_ref` 缺失/null/不符 → FAIL |
 | 4 | 漏洞报告 | 已知 scanner schema（grype `matches[]` / trivy `Results[]`）；`config.vulnerability.scanners` 须为非空白名单列表（`grype`/`trivy`）；仅接受 `negligible`/`low`/`medium`/`high`/`critical` 严重级，`unknown`/缺失/非字符串/未识别严重级一律 fail-closed；阈值拒绝布尔值/负数/非整数与未知键 | 未知 scanner / 未知或缺失严重级 / 超阈值 → FAIL |
 
@@ -177,12 +184,12 @@ python3 deploy/mars-egress-probe.py --normalize <results-dir> \
 |---|---|---|
 | 无 digest / 畸形 digest | FAIL | 1 |
 | `require.signature` 且无签名条目 | FAIL | 1 |
-| 签名条目无公钥 / cosign 未装（离线，且路径与 blob 绑定合规） | PENDING（非通过） | 2 |
-| 签名空路径 / 目录 / 0 字节 / 越界 / blob 未绑定 `image_digest` / 验签失败 | FAIL | 1 |
+| 签名条目缺失 `key_ref`/`blob_ref`（或 `null`）/ cosign 未装（离线，且路径与 blob 绑定合规） | PENDING（非通过） | 2 |
+| 签名空路径 / `key_ref` 或 `blob_ref` 存在但空或非字符串 / 目录 / 0 字节 / 越界 / blob 未绑定 `image_digest` / 验签失败 | FAIL | 1 |
 | 无 SBOM / SBOM 格式错 / `artifact_ref` 缺失或与 digest 不符 | FAIL | 1 |
 | 无漏洞报告 / 未知 scanner / 未知或缺失严重级 | FAIL | 1 |
-| 漏洞计数超阈值（默认 critical=0、high=0） | FAIL | 1 |
-| 输入 JSON 未知键/重复键/超限/坏 schema（含 `scanners` 非法、`thresholds` 含 bool/负数/未知键） | USAGE | 64 |
+| 漏洞计数超阈值（省略 `critical`/`high` 键时默认 0；仅显式 `null` 表示禁用该项阈值） | FAIL | 1 |
+| 输入 JSON 未知键/重复键/超限（流式 4 MiB 上限）/坏 schema（含 `scanners` 非法、`thresholds` 含 bool/负数/未知键、`digest_evidence` 非对象） | USAGE | 64 |
 
 退出码约定（两个 deploy gate 脚本统一）：`0=PASS`、`1=FAIL`、`2=PENDING`、`64=USAGE/坏输入`。**任何非 0 都不得当作通过**（fail-closed）。
 
@@ -214,7 +221,7 @@ python3 deploy/supply-chain-gate.py --record deploy/tests/fixtures/supply-chain/
 python3 deploy/supply-chain-gate.py --self-test                                  # 期望 exit 0
 ```
 
-自测结果（`deploy/tests/results/`，已实跑）：`--self-test` = **41 checks / 0 failures**（覆盖 digest 坏、签名缺/null/空路径/0 字节/未绑定 blob/多条目聚合、离线 PENDING、漏洞严重级 Unknown/Catastrophic/缺失/空白/超阈值、matches 非法类型、SBOM 格式/schema/`artifact_ref` 缺失/null/不符、路径穿越与绝对路径、`digest_evidence` 非对象、`manifest_json` SHA 匹配与失配、重复键与顶层非对象 JSON、config 未知键/`scanners`/阈值 bool/负/字符串/拼写错误）。
+自测结果（`deploy/tests/results/`，已实跑）：`--self-test` = **47 checks / 0 failures**（覆盖 digest 坏/`digest_evidence` 省略与 `null`、签名缺/null/空路径/空或非字符串 `key_ref` 与 `blob_ref`/0 字节/未绑定 blob/多条目聚合、离线 PENDING、漏洞严重级 Unknown/Catastrophic/缺失/空白/超阈值/省略 `thresholds` 默认 `critical=0,high=0`、matches 非法类型、SBOM 格式/schema/`artifact_ref` 缺失/null/不符、路径穿越与绝对路径、`digest_evidence` 非对象、`manifest_json` SHA 匹配与失配、重复键与顶层非对象 JSON、config 未知键/`scanners`/阈值 bool/负/字符串/拼写错误）。
 
 ### 5.2 `deploy/mars-egress-probe.py`
 
@@ -225,11 +232,11 @@ python3 deploy/mars-egress-probe.py --normalize <results-dir> --config deploy/ma
 python3 deploy/mars-egress-probe.py --self-test                                        # 期望 exit 0
 ```
 
-自测结果：`--self-test` = **18 checks / 0 failures**（PASS/FAIL/PENDING 归一化矩阵、伪造/篡改 pin/阶段/伴随证据/phase2 退出码/损坏与数组报告拒绝、配置校验与 `expect_policy_digest` 一致性、`real_host`/attestation 一致性）；`--validate-config` 对真实 pin 的探针/白名单 sha256 及计算出的 `expect_policy_digest` 全部一致，`real_host=false` 与 `attestation.status='pending_mars'` 一致（预期）。
+自测结果：`--self-test` = **23 checks / 0 failures**（PASS/FAIL/PENDING 归一化矩阵、伪造/篡改 pin/阶段/伴随证据/空 case/坏 `deny_evidence` schema/伪造仓库 pin/phase2 退出码/损坏与数组报告拒绝、配置校验与类型混淆/`\u0000`/`expect_policy_digest` 一致性、`real_host`/attestation 一致性）；`--validate-config` 对真实 pin 的探针/白名单 sha256 及计算出的 `expect_policy_digest` 全部一致，`real_host=false` 与 `attestation.status='pending_mars'` 一致（预期）。
 
 ### 5.3 离线自测总纲
 
-`deploy/tests/run-m2-gates-self-tests.sh`（本机可重复、幂等、离线）实跑 **8 断言 0 失败**：supply-chain `--self-test`、4 条 CLI fixture 退出码、mars-egress `--self-test`、mars-egress `--validate-config`、以及 `deploy/tests/test_m2_gates_cli_adversarial.py`（针对 r1 盲审 B1–B5 / M1–M5 / Minor 的 CLI 级对抗回归）。结果落 `deploy/tests/results/results.txt` 与 `summary.json`。
+`deploy/tests/run-m2-gates-self-tests.sh`（本机可重复、幂等、离线）实跑 **8 断言 0 失败**：supply-chain `--self-test`（47）、4 条 CLI fixture 退出码、mars-egress `--self-test`（23）、mars-egress `--validate-config`、以及 `deploy/tests/test_m2_gates_cli_adversarial.py`（**62 checks / 0 failures**，覆盖 r1 B1–B5 / M1–M5 / Minor 与 r2 B1–B2 / M1–M3 / Minor 全部 CLI 级对抗回归及真实 M1 容器证据 `PENDING(2)` 兼容性）。结果落 `deploy/tests/results/results.txt` 与 `summary.json`。
 
 ### 5.4 `deploy/m2-gates-checklist.json`
 

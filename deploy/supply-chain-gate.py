@@ -69,6 +69,7 @@ HEX = set("0123456789abcdef")
 # deliberately absent: they are fail-closed, never silently ignored.
 KNOWN_SEVERITIES = {"negligible", "low", "medium", "high", "critical"}
 THRESHOLD_KEYS = ("critical", "high", "medium", "low")
+DEFAULT_THRESHOLDS = {"critical": 0, "high": 0, "medium": None, "low": None}
 
 
 # --------------------------------------------------------------------------
@@ -110,9 +111,10 @@ def load_json(path, source, strict_keys=None):
     unknown keys in operator-owned objects. Applied after parse.
     """
     p = Path(path)
-    raw = p.read_bytes()
+    with open(p, "rb") as fh:
+        raw = fh.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
-        raise ParseError(f"{source}: byte limit exceeded ({len(raw)} > {MAX_BYTES})")
+        raise ParseError(f"{source}: byte limit exceeded (> {MAX_BYTES})")
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -167,8 +169,19 @@ def normalize_digest(v):
     return None
 
 
-def sha256_file(path):
-    return "sha256:" + hashlib.sha256(Path(path).read_bytes()).hexdigest()
+def sha256_file(path, max_bytes=MAX_BYTES):
+    h = hashlib.sha256()
+    total = 0
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ParseError(f"{path}: byte limit exceeded (> {max_bytes})")
+            h.update(chunk)
+    return "sha256:" + h.hexdigest()
 
 
 def resolve_file_in_base(base_dir, ref, source):
@@ -313,80 +326,92 @@ def _record_severity(raw, where, counts, errors):
 
 
 def _check_digest(record, config, base_dir, checks, paths):
+    if not config["require"]["digest"]:
+        checks.append({"id": "digest", "verdict": "pass",
+                       "detail": "digest not required by config"})
+        return
     image_digest = record.get("image_digest")
     ev = record.get("digest_evidence")
     if not is_sha256_digest(image_digest):
         checks.append({"id": "digest", "verdict": "fail",
                        "detail": f"image_digest malformed or missing: {image_digest!r}"})
         return
+    if ev is None:
+        checks.append({"id": "digest", "verdict": "fail",
+                       "detail": "digest_evidence missing (required when require.digest is true)"})
+        return
+    if not isinstance(ev, dict):
+        checks.append({"id": "digest", "verdict": "fail",
+                       "detail": "digest_evidence must be an object"})
+        return
     registry_crosscheck = "not_available_offline"
     detail = f"digest well-formed: {image_digest}"
-    if ev is not None:
-        if not isinstance(ev, dict):
-            checks.append({"id": "digest", "verdict": "fail",
-                           "detail": "digest_evidence must be an object"})
+    kind = ev.get("kind")
+    if kind == "attestation":
+        try:
+            p = resolve_file_in_base(base_dir, ev.get("ref"), "digest_evidence")
+        except ParseError as exc:
+            checks.append({"id": "digest", "verdict": "fail", "detail": str(exc)})
             return
-        kind = ev.get("kind")
-        if kind == "attestation":
-            try:
-                p = resolve_file_in_base(base_dir, ev.get("ref"), "digest_evidence")
-            except ParseError as exc:
-                checks.append({"id": "digest", "verdict": "fail", "detail": str(exc)})
-                return
-            try:
-                att = load_json(
-                    p, "digest_evidence",
-                    strict_keys=[([], {"image_digest", "source", "observed_at"})],
-                )
-            except ParseError as exc:
-                checks.append({"id": "digest", "verdict": "fail",
-                               "detail": f"digest attestation unreadable: {exc}"})
-                return
-            if not isinstance(att.get("image_digest"), str) or att.get("image_digest") != image_digest:
-                checks.append({"id": "digest", "verdict": "fail",
-                               "detail": "digest attestation image_digest != record.image_digest"})
-                return
-            detail += f"; attestation ref={ev.get('ref')}"
-            registry_crosscheck = att.get("source", "unknown")
-        elif kind == "manifest_json":
-            try:
-                p = resolve_file_in_base(base_dir, ev.get("ref"), "digest_evidence")
-            except ParseError as exc:
-                checks.append({"id": "digest", "verdict": "fail", "detail": str(exc)})
-                return
-            declared = normalize_digest(ev.get("declared_sha256"))
-            if ev.get("declared_sha256") is not None and declared is None:
-                checks.append({"id": "digest", "verdict": "fail",
-                               "detail": "digest_evidence.declared_sha256 malformed"})
-                return
+        try:
+            att = load_json(
+                p, "digest_evidence",
+                strict_keys=[([], {"image_digest", "source", "observed_at"})],
+            )
+        except (ParseError, OSError) as exc:
+            checks.append({"id": "digest", "verdict": "fail",
+                           "detail": f"digest attestation unreadable: {exc}"})
+            return
+        if not isinstance(att.get("image_digest"), str) or att.get("image_digest") != image_digest:
+            checks.append({"id": "digest", "verdict": "fail",
+                           "detail": "digest attestation image_digest != record.image_digest"})
+            return
+        detail += f"; attestation ref={ev.get('ref')}"
+        registry_crosscheck = att.get("source", "unknown")
+    elif kind == "manifest_json":
+        try:
+            p = resolve_file_in_base(base_dir, ev.get("ref"), "digest_evidence")
+        except ParseError as exc:
+            checks.append({"id": "digest", "verdict": "fail", "detail": str(exc)})
+            return
+        declared = normalize_digest(ev.get("declared_sha256"))
+        if ev.get("declared_sha256") is not None and declared is None:
+            checks.append({"id": "digest", "verdict": "fail",
+                           "detail": "digest_evidence.declared_sha256 malformed"})
+            return
+        try:
             actual = sha256_file(p)
-            if declared is not None and declared != actual:
-                checks.append({"id": "digest", "verdict": "fail",
-                               "detail": f"digest_evidence.declared_sha256 {declared!r} != manifest bytes {actual!r}"})
-                return
-            if actual != image_digest:
-                checks.append({"id": "digest", "verdict": "fail",
-                               "detail": f"manifest sha256 {actual!r} != image_digest {image_digest!r} (cannot bind offline)"})
-                return
-            try:
-                man = load_json(p, "digest manifest")
-            except ParseError as exc:
-                checks.append({"id": "digest", "verdict": "fail",
-                               "detail": f"manifest unreadable: {exc}"})
-                return
-            if not isinstance(man.get("config"), dict) or not isinstance(man.get("layers"), list):
-                checks.append({"id": "digest", "verdict": "fail",
-                               "detail": "manifest_json missing config/layers"})
-                return
-            detail += f"; manifest sha256 == image_digest (ref={ev.get('ref')})"
-            registry_crosscheck = "manifest_sha256_bound"
-        else:
+        except (ParseError, OSError) as exc:
             checks.append({"id": "digest", "verdict": "fail",
-                           "detail": f"unsupported digest_evidence kind {kind!r}"})
+                           "detail": f"manifest unreadable/oversized: {exc}"})
             return
+        if declared is not None and declared != actual:
+            checks.append({"id": "digest", "verdict": "fail",
+                           "detail": f"digest_evidence.declared_sha256 {declared!r} != manifest bytes {actual!r}"})
+            return
+        if actual != image_digest:
+            checks.append({"id": "digest", "verdict": "fail",
+                           "detail": f"manifest sha256 {actual!r} != image_digest {image_digest!r} (cannot bind offline)"})
+            return
+        try:
+            man = load_json(p, "digest manifest")
+        except (ParseError, OSError) as exc:
+            checks.append({"id": "digest", "verdict": "fail",
+                           "detail": f"manifest unreadable: {exc}"})
+            return
+        if not isinstance(man.get("config"), dict) or not isinstance(man.get("layers"), list):
+            checks.append({"id": "digest", "verdict": "fail",
+                           "detail": "manifest_json missing config/layers"})
+            return
+        detail += f"; manifest sha256 == image_digest (ref={ev.get('ref')})"
+        registry_crosscheck = "manifest_sha256_bound"
+    else:
+        checks.append({"id": "digest", "verdict": "fail",
+                       "detail": f"unsupported digest_evidence kind {kind!r}"})
+        return
     checks.append({"id": "digest", "verdict": "pass",
                    "detail": detail, "registry_crosscheck": registry_crosscheck})
-    paths["digest_evidence"] = ev.get("ref") if isinstance(ev, dict) else None
+    paths["digest_evidence"] = ev.get("ref")
 
 
 def _check_signature(record, config, base_dir, checks, paths):
@@ -425,10 +450,14 @@ def _check_signature(record, config, base_dir, checks, paths):
         if sig_p.stat().st_size == 0:
             entries.append(("fail", f"{where}.ref is an empty (0-byte) file"))
             continue
-        key_ref = sig.get("key_ref")
-        if not isinstance(key_ref, str) or not key_ref:
+        if "key_ref" not in sig or sig["key_ref"] is None:
             entries.append(("pending",
                             f"{where} present but no public key (key_ref) => cannot verify offline"))
+            continue
+        key_ref = sig["key_ref"]
+        if not isinstance(key_ref, str) or not key_ref.strip():
+            entries.append(("fail",
+                            f"{where}.key_ref must be a non-empty string"))
             continue
         try:
             key_p = resolve_file_in_base(base_dir, key_ref, f"{where}.key_ref")
@@ -438,10 +467,14 @@ def _check_signature(record, config, base_dir, checks, paths):
         if key_p.stat().st_size == 0:
             entries.append(("fail", f"{where}.key_ref is an empty (0-byte) file"))
             continue
-        blob_ref = sig.get("blob_ref")
-        if not isinstance(blob_ref, str) or not blob_ref:
+        if "blob_ref" not in sig or sig["blob_ref"] is None:
             entries.append(("pending",
                             f"{where} public key present but no blob_ref to verify against"))
+            continue
+        blob_ref = sig["blob_ref"]
+        if not isinstance(blob_ref, str) or not blob_ref.strip():
+            entries.append(("fail",
+                            f"{where}.blob_ref must be a non-empty string"))
             continue
         try:
             blob_p = resolve_file_in_base(base_dir, blob_ref, f"{where}.blob_ref")
@@ -455,7 +488,12 @@ def _check_signature(record, config, base_dir, checks, paths):
         # blob being verified must hash to image_digest. Otherwise a valid
         # signature over an unrelated file could be replayed to bless a
         # malicious image_digest.
-        if sha256_file(blob_p) != image_digest:
+        try:
+            blob_sha = sha256_file(blob_p)
+        except (ParseError, OSError) as exc:
+            entries.append(("fail", f"{where}.blob_ref unreadable/oversized: {exc}"))
+            continue
+        if blob_sha != image_digest:
             entries.append(("fail",
                             f"{where}.blob_ref content sha256 != image_digest (signature not bound to this image)"))
             continue
@@ -619,7 +657,7 @@ def _check_vuln(record, config, base_dir, checks, paths):
     if counts.get("unknown", 0) > 0:
         violations.append(f"unknown={counts['unknown']} (hard limit 0, fail-closed)")
     for key in THRESHOLD_KEYS:
-        limit = thresholds.get(key)
+        limit = thresholds[key] if key in thresholds else DEFAULT_THRESHOLDS[key]
         if limit is None:
             continue
         if counts.get(key, 0) > limit:
@@ -915,6 +953,33 @@ def _self_test():
         # 28. valid config passes validate_config
         check("valid config passes validate_config",
               _expect_parse_error(lambda: validate_config(cfg), "cfg") is None)
+
+        # 29. r2 B1: omitted / null digest_evidence when require.digest=true => fail
+        rec_no_de = record()
+        del rec_no_de["digest_evidence"]
+        v, _ = run_gate(rec_no_de, config(require={"digest": True, "signature": False, "sbom": True, "vulnerabilities": True}), base)
+        check("r2 B1 omitted digest_evidence => fail", v == "fail", str(v))
+        v, _ = run_gate(record({"digest_evidence": None}),
+                        config(require={"digest": True, "signature": False, "sbom": True, "vulnerabilities": True}), base)
+        check("r2 B1 null digest_evidence => fail", v == "fail", str(v))
+
+        # 30. r2 M3: omitted thresholds keys default critical=0, high=0 (fail-closed)
+        _write_json({"matches": [{"vulnerability": {"severity": "Critical"}}]}, base / "vulns.crit.json")
+        v, _ = run_gate(
+            record({"vulnerabilities": {"ref": "vulns.crit.json", "scanner": "grype"}}),
+            config(require={"digest": True, "signature": False, "sbom": True, "vulnerabilities": True}, thresholds={}),
+            base,
+        )
+        check("r2 M3 thresholds={} + Critical => fail", v == "fail", str(v))
+
+        # 31. r2 Minor 1: empty / non-string key_ref or blob_ref => fail (not pending)
+        for sig_over, label in (
+            ({"kind": "cosign_detached", "ref": "sig.cosign.sig", "key_ref": ""}, "empty key_ref"),
+            ({"kind": "cosign_detached", "ref": "sig.cosign.sig", "key_ref": 123}, "non-str key_ref"),
+            ({"kind": "cosign_detached", "ref": "sig.cosign.sig", "key_ref": "sig.cosign.sig", "blob_ref": ""}, "empty blob_ref"),
+        ):
+            v, _ = run_gate(record({"signatures": [sig_over]}), cfg, base)
+            check(f"r2 Minor1 {label} => fail", v == "fail", str(v))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return results
