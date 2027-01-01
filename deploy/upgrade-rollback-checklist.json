@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "profile_id": "opencode-v1",
+  "from_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+  "to_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+  "quiesce_required": true,
+  "preserve_authoritative_state": true,
+  "upgrade_steps": [
+    "Quiesce all active runners using opencode-v1 and verify zero live leases.",
+    "Verify target image sha256 digest and record pre-upgrade authority.json backup checksum.",
+    "Switch runner deployment manifest to to_digest and restart controller and runner processes.",
+    "Execute post-upgrade health, egress, and capability smoke verification."
+  ],
+  "rollback_steps": [
+    "Stop new task admission and quiesce runners running to_digest.",
+    "Restore runner deployment manifest to from_digest and verify pinned sha256 digest.",
+    "Keep authoritative state file intact and restart controller and runner processes.",
+    "Verify existing migrations, fences, and alerts remain readable after rollback."
+  ],
+  "verification_checks": [
+    "GET /v1/capabilities returns expected protocol_version and generic_phase_transition_exposed=false.",
+    "GET /admin/v1/policy-ceilings matches pre-upgrade ceiling digests.",
+    "Container runs non-root with read-only rootfs and no docker socket or host HOME mounts."
+  ]
+}
