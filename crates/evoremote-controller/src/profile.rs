@@ -6,42 +6,15 @@
 //! container policy, reference `docs/24` for secret injection (refs only), and
 //! cite verified E4 spike freeze-capability evidence.
 
-use crate::production::ChecklistError;
+use crate::production::{
+    CONDITIONAL_ASCII_PHRASES, CONDITIONAL_CJK_PHRASES, ChecklistError,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::Path;
 
 pub const PROFILE_MATRIX_SCHEMA_VERSION: u32 = 1;
 pub const UPGRADE_ROLLBACK_SCHEMA_VERSION: u32 = 1;
-
-const CONDITIONAL_ASCII_PHRASES: &[&str] = &[
-    "as appropriate",
-    "as needed",
-    "as necessary",
-    "conditional",
-    "depending on",
-    "if available",
-    "if needed",
-    "if necessary",
-    "if required",
-    "if so",
-    "only if",
-    "optional",
-    "when needed",
-    "when necessary",
-    "when required",
-];
-
-const CONDITIONAL_CJK_PHRASES: &[&str] = &[
-    "条件",
-    "允许时",
-    "如果需要",
-    "如需",
-    "必要时",
-    "需要时",
-    "可选",
-    "视情况",
-];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -178,6 +151,40 @@ fn is_normalized_id(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+fn is_root_user(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("root") {
+        return true;
+    }
+    let uid = trimmed.split(':').next().unwrap_or(trimmed);
+    !uid.is_empty() && uid.bytes().all(|b| b == b'0')
+}
+
+fn is_valid_protocol_version(raw: &str) -> bool {
+    !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) && raw.parse::<u64>().is_ok_and(|v| v >= 1)
+}
+
+fn is_valid_egress_entry(raw: &str) -> bool {
+    if raw != raw.trim() || raw.contains('*') || raw.contains('/') || raw.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((host, port_str)) = raw.rsplit_once(':') else {
+        return false;
+    };
+    if host.is_empty() || host.contains(':') {
+        return false;
+    }
+    if !port_str.bytes().all(|b| b.is_ascii_digit()) || port_str.is_empty() {
+        return false;
+    }
+    matches!(port_str.parse::<u16>(), Ok(1..=65535))
+}
+
+fn dirs_are_nested(a: &str, b: &str) -> bool {
+    a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
+}
+
 fn is_canonical_abs_dir(raw: &str) -> bool {
     !raw.is_empty()
         && raw.len() <= 4096
@@ -259,7 +266,16 @@ impl ProfileEntry {
         ] {
             require_non_empty(field, val)?;
         }
-        if self.user == "root" || self.user == "0" || self.user.starts_with("0:") {
+        if !is_valid_protocol_version(&self.protocol_version) {
+            return Err(err(
+                "invalid_protocol_version",
+                format!(
+                    "profile {} protocol_version must be a positive integer string",
+                    self.profile_id
+                ),
+            ));
+        }
+        if is_root_user(&self.user) {
             return Err(err(
                 "root_user_denied",
                 format!("profile {} must not run as root", self.profile_id),
@@ -289,6 +305,15 @@ impl ProfileEntry {
                 "workspace, state, and tmp directories must be distinct",
             ));
         }
+        if dirs_are_nested(dirs[0], dirs[1])
+            || dirs_are_nested(dirs[0], dirs[2])
+            || dirs_are_nested(dirs[1], dirs[2])
+        {
+            return Err(err(
+                "nested_profile_directory",
+                "workspace, state, and tmp directories must not be nested inside one another",
+            ));
+        }
         let cp = &self.container_policy;
         if !cp.non_root
             || !cp.read_only_root
@@ -313,24 +338,35 @@ impl ProfileEntry {
             ));
         }
         if self.egress_whitelist.is_empty()
-            || self.egress_whitelist.iter().any(|h| h.trim().is_empty())
+            || self.egress_whitelist.iter().any(|h| !is_valid_egress_entry(h))
         {
             return Err(err(
                 "invalid_egress_whitelist",
-                "egress_whitelist must be a non-empty list of non-empty entries",
+                "egress_whitelist must be a non-empty list of host:port entries (no wildcards or CIDRs)",
             ));
         }
         let sec = &self.secret_injection_scope;
-        if !sec.doc_ref.contains("docs/24") {
+        if sec.doc_ref != "docs/24-m2-security-gates.md" {
             return Err(err(
                 "missing_secret_doc_ref",
-                "secret_injection_scope.doc_ref must reference docs/24",
+                "secret_injection_scope.doc_ref must reference docs/24-m2-security-gates.md",
             ));
         }
         if !sec.refs_only || !sec.bundle_values_forbidden {
             return Err(err(
                 "insecure_secret_injection_scope",
                 "secret_injection_scope must enforce refs_only=true and bundle_values_forbidden=true",
+            ));
+        }
+        if sec.allowed_secret_namespaces.is_empty()
+            || sec
+                .allowed_secret_namespaces
+                .iter()
+                .any(|ns| ns.trim().is_empty() || ns.trim() == "*")
+        {
+            return Err(err(
+                "invalid_secret_namespaces",
+                "allowed_secret_namespaces must be non-empty and must not contain empty or wildcard '*' entries",
             ));
         }
         if self.admission_status == AdmissionStatus::Admitted {
@@ -451,6 +487,15 @@ impl ProfileMatrix {
                 )
             })?;
         entry.validate_admission()?;
+        if entry.admission_status != AdmissionStatus::Admitted {
+            return Err(err(
+                "profile_not_admitted",
+                format!(
+                    "profile {} has admission_status {:?}, expected admitted",
+                    entry.profile_id, entry.admission_status
+                ),
+            ));
+        }
         Ok(entry)
     }
 }

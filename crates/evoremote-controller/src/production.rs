@@ -228,7 +228,7 @@ pub const PRIVATE_TUNNEL_TOKENS: &[&str] = &[
     "zerotier",
 ];
 
-const CONDITIONAL_ASCII_PHRASES: &[&str] = &[
+pub(crate) const CONDITIONAL_ASCII_PHRASES: &[&str] = &[
     "as appropriate",
     "as needed",
     "as necessary",
@@ -246,7 +246,7 @@ const CONDITIONAL_ASCII_PHRASES: &[&str] = &[
     "when required",
 ];
 
-const CONDITIONAL_CJK_PHRASES: &[&str] = &[
+pub(crate) const CONDITIONAL_CJK_PHRASES: &[&str] = &[
     "条件",
     "允许时",
     "如果需要",

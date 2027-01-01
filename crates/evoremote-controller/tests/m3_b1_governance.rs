@@ -931,3 +931,477 @@ fn retention_cleanup_is_idempotent_per_tenant_preserves_security_records_and_val
     );
     assert_eq!(unauth.status, 401);
 }
+
+// =========================================================================
+// r1 review regression suite (Majors C-1/C-2/A4-1/A3-1/C-3 + Minors)
+// =========================================================================
+
+#[test]
+fn alert_retention_cleanup_is_persistent_across_restart_and_fail_closed_on_rewrite_error() {
+    let env = TestEnv::new("r1-alert-persist");
+    let daemon = RunningDaemon::start(env.base_config(true)).unwrap();
+    let addr = daemon.addr();
+
+    // Trigger persistence failure for tenant-a, then restore state file and restart.
+    force_persist_failure(addr, &env.token_a, &env, "r1a");
+    restore_state_file(&env);
+    drop(daemon);
+
+    let daemon = RunningDaemon::start(env.base_config(true)).unwrap();
+    let addr = daemon.addr();
+    let alerts = http_raw(addr, "GET", "/v1/alerts", Some(&env.token_a), &[]);
+    assert_eq!(alerts.status, 200);
+    let a_json = alerts.json();
+    assert_eq!(a_json["total"], 1);
+    let alert_id = a_json["alerts"][0]["alert_id"].as_str().unwrap().to_owned();
+
+    // Advance past alert_retention_ms while UNACKNOWLEDGED -> must NOT prune (kills M13).
+    env.clock.fetch_add(2 * 24 * 60 * 60 * 1000, Ordering::SeqCst);
+    let state_before = std::fs::read(env.data_path()).unwrap();
+    let noop = post_json(
+        addr,
+        "/admin/v1/retention/cleanup",
+        Some(&env.admin_token),
+        json!({
+            "config": {
+                "idempotency_retention_ms": 365 * 24 * 60 * 60 * 1000u64,
+                "audit_retention_ms": 365 * 24 * 60 * 60 * 1000u64,
+                "event_retention_ms": 365 * 24 * 60 * 60 * 1000u64,
+                "alert_retention_ms": 86_400_000u64,
+                "dry_run": false
+            }
+        }),
+    );
+    assert_eq!(noop.status, 200, "noop cleanup: {}", noop.body);
+    assert_eq!(noop.json()["removed"]["alerts"], 0);
+    // Minor-C-3: no-op cleanup must NOT rewrite authority.json.
+    assert_eq!(std::fs::read(env.data_path()).unwrap(), state_before);
+
+    // Acknowledge the alert, then advance past retention.
+    let ack = post_json(
+        addr,
+        &format!("/v1/alerts/{alert_id}/ack"),
+        Some(&env.token_a),
+        envelope(None, None, None, json!({})),
+    );
+    assert_eq!(ack.status, 200, "ack: {}", ack.body);
+    env.clock.fetch_add(2 * 24 * 60 * 60 * 1000, Ordering::SeqCst);
+
+    // Inject failure-audit rewrite failure (replace file with directory).
+    let audit_log = env.dir.join("failure-audit.jsonl");
+    let backup_audit = std::fs::read(&audit_log).unwrap();
+    std::fs::remove_file(&audit_log).unwrap();
+    std::fs::create_dir_all(&audit_log).unwrap();
+
+    let fail_cleanup = post_json(
+        addr,
+        "/admin/v1/retention/cleanup",
+        Some(&env.admin_token),
+        json!({
+            "config": {
+                "idempotency_retention_ms": 365 * 24 * 60 * 60 * 1000u64,
+                "audit_retention_ms": 365 * 24 * 60 * 60 * 1000u64,
+                "event_retention_ms": 365 * 24 * 60 * 60 * 1000u64,
+                "alert_retention_ms": 86_400_000u64,
+                "dry_run": false
+            }
+        }),
+    );
+    assert_eq!(fail_cleanup.status, 503, "expected 503: {}", fail_cleanup.body);
+    // In-memory alert MUST remain intact (persist-first, kills M12).
+    let still_there = http_raw(addr, "GET", "/v1/alerts", Some(&env.token_a), &[]);
+    assert_eq!(still_there.json()["total"], 1);
+
+    // Restore failure-audit.jsonl; now inject authority.json commit failure so
+    // commit_state_for_tenant fails AFTER rewrite (kills M12).
+    std::fs::remove_dir_all(&audit_log).unwrap();
+    std::fs::write(&audit_log, &backup_audit).unwrap();
+    let backup_state = std::fs::read(env.data_path()).unwrap();
+    std::fs::remove_file(env.data_path()).unwrap();
+    std::fs::create_dir_all(env.data_path()).unwrap();
+
+    let state_fail_cleanup = post_json(
+        addr,
+        "/admin/v1/retention/cleanup",
+        Some(&env.admin_token),
+        json!({
+            "config": {
+                "idempotency_retention_ms": 365 * 24 * 60 * 60 * 1000u64,
+                "audit_retention_ms": 365 * 24 * 60 * 60 * 1000u64,
+                "event_retention_ms": 365 * 24 * 60 * 60 * 1000u64,
+                "alert_retention_ms": 86_400_000u64,
+                "dry_run": false
+            }
+        }),
+    );
+    assert_eq!(state_fail_cleanup.status, 503, "expected 503 on state persist fail: {}", state_fail_cleanup.body);
+    assert_eq!(
+        http_raw(addr, "GET", "/v1/alerts", Some(&env.token_a), &[]).json()["total"],
+        1,
+        "in-memory alert must remain intact when commit_state fails"
+    );
+
+    // Restore both files and restart (previous failure latched blocked=true), then run cleanup successfully.
+    std::fs::remove_dir_all(env.data_path()).unwrap();
+    std::fs::write(env.data_path(), &backup_state).unwrap();
+    std::fs::write(&audit_log, &backup_audit).unwrap();
+    drop(daemon);
+    let daemon = RunningDaemon::start(env.base_config(true)).unwrap();
+    let addr = daemon.addr();
+
+    let ok_cleanup = post_json(
+        addr,
+        "/admin/v1/retention/cleanup",
+        Some(&env.admin_token),
+        json!({
+            "config": {
+                "idempotency_retention_ms": 365 * 24 * 60 * 60 * 1000u64,
+                "audit_retention_ms": 365 * 24 * 60 * 60 * 1000u64,
+                "event_retention_ms": 365 * 24 * 60 * 60 * 1000u64,
+                "alert_retention_ms": 86_400_000u64,
+                "dry_run": false
+            }
+        }),
+    );
+    assert_eq!(ok_cleanup.status, 200, "ok cleanup: {}", ok_cleanup.body);
+    assert_eq!(ok_cleanup.json()["removed"]["alerts"], 1);
+    assert_eq!(ok_cleanup.json()["by_tenant"]["tenant-a"]["alerts"], 1);
+    assert_eq!(http_raw(addr, "GET", "/v1/alerts", Some(&env.token_a), &[]).json()["total"], 0);
+    drop(daemon);
+
+    // Restart: pruned alert MUST stay gone (total=0) and repeat cleanup removes 0.
+    let daemon = RunningDaemon::start(env.base_config(true)).unwrap();
+    let addr = daemon.addr();
+    assert_eq!(http_raw(addr, "GET", "/v1/alerts", Some(&env.token_a), &[]).json()["total"], 0);
+
+    let repeat = post_json(
+        addr,
+        "/admin/v1/retention/cleanup",
+        Some(&env.admin_token),
+        json!({
+            "config": {
+                "idempotency_retention_ms": 365 * 24 * 60 * 60 * 1000u64,
+                "audit_retention_ms": 365 * 24 * 60 * 60 * 1000u64,
+                "event_retention_ms": 365 * 24 * 60 * 60 * 1000u64,
+                "alert_retention_ms": 86_400_000u64,
+                "dry_run": false
+            }
+        }),
+    );
+    assert_eq!(repeat.status, 200);
+    assert_eq!(repeat.json()["removed"]["alerts"], 0);
+}
+
+#[test]
+fn failure_audit_append_recovers_from_truncated_tail_and_tightens_0600() {
+    let env = TestEnv::new("r1-trunc-tail");
+    let audit_log = env.dir.join("failure-audit.jsonl");
+    std::fs::write(&audit_log, "{\"alert_id\":\"trunc").unwrap();
+    std::fs::set_permissions(&audit_log, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let daemon = RunningDaemon::start(env.base_config(true)).unwrap();
+    let addr = daemon.addr();
+    force_persist_failure(addr, &env.token_b, &env, "r1b");
+
+    // Existing 0644 file must be tightened to 0600.
+    let mode = std::fs::metadata(&audit_log).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "expected 0600, got {:o}", mode);
+
+    restore_state_file(&env);
+    drop(daemon);
+
+    // Restart must NOT lose tenant-b's real alert behind the truncated tail line.
+    let daemon = RunningDaemon::start(env.base_config(true)).unwrap();
+    let alerts_b = http_raw(daemon.addr(), "GET", "/v1/alerts", Some(&env.token_b), &[]);
+    assert_eq!(alerts_b.status, 200);
+    assert_eq!(alerts_b.json()["total"], 1);
+}
+
+#[test]
+fn admin_ceiling_http_rejections_are_audited_and_blocked_returns_503() {
+    // 1. No admin tokens configured -> unified 401 message (no config-state disclosure).
+    let env_no_admin = TestEnv::new("r1-no-admin");
+    let daemon_no_admin = RunningDaemon::start(env_no_admin.base_config(false)).unwrap();
+    let resp_no_admin = http_raw(
+        daemon_no_admin.addr(),
+        "GET",
+        "/admin/v1/policy-ceilings",
+        Some("bad-token"),
+        &[],
+    );
+    assert_eq!(resp_no_admin.status, 401);
+    assert!(!resp_no_admin.body.contains("no admin token configured"));
+    drop(daemon_no_admin);
+
+    // 2. With admin configured, ADMIN_ROUTES are not exposed on /v1/capabilities.
+    let env = TestEnv::new("r1-admin-audit");
+    let daemon = RunningDaemon::start(env.base_config(true)).unwrap();
+    let addr = daemon.addr();
+    let caps = http_raw(addr, "GET", "/v1/capabilities", Some(&env.token_a), &[]);
+    assert_eq!(caps.status, 200);
+    for route in evoremote_controller::daemon::ADMIN_ROUTES {
+        assert!(!caps.body.contains(route), "admin route leaked in capabilities: {route}");
+    }
+
+    // Wrong token produces identical 401 message.
+    let resp_wrong = http_raw(addr, "GET", "/admin/v1/policy-ceilings", Some("bad-token"), &[]);
+    assert_eq!(resp_wrong.status, 401);
+    assert_eq!(resp_no_admin.json()["message"], resp_wrong.json()["message"]);
+
+    // Invalid ceiling_id (kills M15), >512 note (kills M16), invalid scope, invalid policy -> all audited!
+    let bad_cases = vec![
+        json!({"tenant_id": "tenant-a", "scope": "tenant", "ceiling_id": "bad/id", "note": "", "policy": sample_policy_json(600, 900, 10)}),
+        json!({"tenant_id": "tenant-a", "scope": "tenant", "ceiling_id": "ok-id", "note": "x".repeat(513), "policy": sample_policy_json(600, 900, 10)}),
+        json!({"tenant_id": "tenant-a", "scope": "task", "ceiling_id": "ok-id-2", "note": "", "policy": sample_policy_json(600, 900, 10)}),
+        json!({"tenant_id": "tenant-a", "scope": {"task": 5}, "ceiling_id": "ok-id-3", "note": "", "policy": sample_policy_json(600, 900, 10)}),
+        json!({"tenant_id": "tenant-a", "scope": "tenant", "ceiling_id": "ok-id-4", "note": "", "policy": {"bad": true}}),
+    ];
+    for payload in &bad_cases {
+        let r = post_json(addr, "/admin/v1/policy-ceilings", Some(&env.admin_token), payload.clone());
+        assert!(r.status == 400 || r.status == 422, "expected 4xx, got {}: {}", r.status, r.body);
+    }
+    let audit = http_raw(addr, "GET", "/v1/audit", Some(&env.token_a), &[]);
+    assert_eq!(audit.status, 200);
+    let rej_count = audit.json()["audit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            e["operation"] == "policy_ceiling_register"
+                && e["outcome"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("rejected:"))
+        })
+        .count();
+    assert_eq!(rej_count, bad_cases.len(), "every HTTP rejection must be audited");
+
+    // 3. When blocked, ceiling register (including conflicting ceiling, kills M21)
+    // and retention cleanup dry_run (kills M10) return 503.
+    let seed_tight = post_json(
+        addr,
+        "/admin/v1/policy-ceilings",
+        Some(&env.admin_token),
+        json!({"tenant_id": "tenant-a", "scope": "tenant", "ceiling_id": "tight-pre", "note": "", "policy": sample_policy_json(600, 900, 10)}),
+    );
+    assert_eq!(seed_tight.status, 200);
+    force_persist_failure(addr, &env.token_a, &env, "r1-blk");
+    let reg_blk = post_json(
+        addr,
+        "/admin/v1/policy-ceilings",
+        Some(&env.admin_token),
+        json!({"tenant_id": "tenant-a", "scope": {"task": "task-conflict"}, "ceiling_id": "blk-id", "note": "", "policy": sample_policy_json(900, 900, 10)}),
+    );
+    assert_eq!(reg_blk.status, 503, "blocked register must 503: {}", reg_blk.body);
+
+    let cln_blk = post_json(
+        addr,
+        "/admin/v1/retention/cleanup",
+        Some(&env.admin_token),
+        json!({
+            "config": {
+                "idempotency_retention_ms": 86_400_000u64,
+                "audit_retention_ms": 86_400_000u64,
+                "event_retention_ms": 86_400_000u64,
+                "alert_retention_ms": 86_400_000u64,
+                "dry_run": true
+            }
+        }),
+    );
+    assert_eq!(cln_blk.status, 503, "blocked cleanup must 503: {}", cln_blk.body);
+}
+
+#[test]
+fn intersect_ceilings_rejects_numeric_relaxation_even_under_intersect_min() {
+    use evoremote_controller::approval::{CeilingScope, PolicyCeiling, intersect_ceilings, policy_digest};
+    let tight_policy = parse_bounded_policy(serde_json::to_string(&sample_policy_json(600, 900, 10)).unwrap().as_bytes()).unwrap();
+    let loose_policy = parse_bounded_policy(serde_json::to_string(&sample_policy_json(900, 900, 10)).unwrap().as_bytes()).unwrap();
+    let upper = PolicyCeiling {
+        ceiling_id: "tenant-tight".to_owned(),
+        tenant_id: id("tenant-a"),
+        scope: CeilingScope::Tenant,
+        policy_digest: policy_digest(&tight_policy).unwrap(),
+        policy: tight_policy,
+        registered_at_unix_ms: 0,
+        note: String::new(),
+    };
+    let lower = PolicyCeiling {
+        ceiling_id: "task-loose".to_owned(),
+        tenant_id: id("tenant-a"),
+        scope: CeilingScope::Task(id("task-1")),
+        policy_digest: policy_digest(&loose_policy).unwrap(),
+        policy: loose_policy,
+        registered_at_unix_ms: 0,
+        note: String::new(),
+    };
+    let err = intersect_ceilings(&upper, &lower).unwrap_err();
+    assert_eq!(err.detail, "policy_ceiling_conflict");
+}
+
+#[test]
+fn retention_cleanup_protects_terminal_rejected_and_named_ops_and_enforces_tenant_scope() {
+    // Upper bound validation on audit_retention_ms (kills M14).
+    let over_cfg = RetentionGovernanceConfig {
+        audit_retention_ms: u64::MAX,
+        ..RetentionGovernanceConfig::default()
+    };
+    assert!(over_cfg.validate().is_err());
+
+    let env = TestEnv::new("r1-ret-protect");
+    let daemon = RunningDaemon::start(env.base_config(true)).unwrap();
+    let addr = daemon.addr();
+
+    // Register a ceiling for tenant-a (protected audit).
+    let reg = post_json(
+        addr,
+        "/admin/v1/policy-ceilings",
+        Some(&env.admin_token),
+        json!({"tenant_id": "tenant-a", "scope": "tenant", "ceiling_id": "t-a-ceil", "note": "", "policy": sample_policy_json(600, 900, 10)}),
+    );
+    assert_eq!(reg.status, 200);
+
+    // Create a migration for tenant-a, trigger a Rejected validate (exceeds ceiling), then abort it (terminal).
+    let (v_a, mig_a) = create_and_validate_migration(
+        addr,
+        &env.token_a,
+        "ret-prot-a",
+        sample_policy_json(601, 900, 10),
+    );
+    assert_eq!(v_a.status, 422);
+    let abort_a = post_json(
+        addr,
+        &format!("/v1/migrations/{mig_a}/abort"),
+        Some(&env.token_a),
+        envelope(Some("task-ret-prot-a"), Some(&mig_a), Some("abort-ret-prot-a"), json!({})),
+    );
+    assert_eq!(abort_a.status, 200, "abort: {}", abort_a.body);
+
+    // Create a migration for tenant-b and abort it so it ALSO has expired terminal
+    // non-protected audits (ensuring M20 tenant_scope removal is strictly caught).
+    let (v_b, mig_b) = create_and_validate_migration(
+        addr,
+        &env.token_b,
+        "ret-prot-b",
+        sample_policy_json(600, 900, 10),
+    );
+    assert_eq!(v_b.status, 200);
+    let abort_b = post_json(
+        addr,
+        &format!("/v1/migrations/{mig_b}/abort"),
+        Some(&env.token_b),
+        envelope(Some("task-ret-prot-b"), Some(&mig_b), Some("abort-ret-prot-b"), json!({})),
+    );
+    assert_eq!(abort_b.status, 200, "abort_b: {}", abort_b.body);
+
+    // Advance 200 days.
+    env.clock.fetch_add(200 * 24 * 60 * 60 * 1000, Ordering::SeqCst);
+
+    // dry_run must NOT mutate state (kills M22).
+    let before_bytes = std::fs::read(env.data_path()).unwrap();
+    let dry = post_json(
+        addr,
+        "/admin/v1/retention/cleanup",
+        Some(&env.admin_token),
+        json!({
+            "tenant_id": "tenant-a",
+            "config": {
+                "idempotency_retention_ms": 86_400_000u64,
+                "audit_retention_ms": 86_400_000u64,
+                "event_retention_ms": 86_400_000u64,
+                "alert_retention_ms": 86_400_000u64,
+                "dry_run": true
+            }
+        }),
+    );
+    assert_eq!(dry.status, 200);
+    assert_eq!(std::fs::read(env.data_path()).unwrap(), before_bytes);
+
+    // Real tenant-a scoped cleanup.
+    let audit_b_before = http_raw(addr, "GET", "/v1/audit", Some(&env.token_b), &[]).json();
+    let run_a = post_json(
+        addr,
+        "/admin/v1/retention/cleanup",
+        Some(&env.admin_token),
+        json!({
+            "tenant_id": "tenant-a",
+            "config": {
+                "idempotency_retention_ms": 86_400_000u64,
+                "audit_retention_ms": 86_400_000u64,
+                "event_retention_ms": 86_400_000u64,
+                "alert_retention_ms": 86_400_000u64,
+                "dry_run": false
+            }
+        }),
+    );
+    assert_eq!(run_a.status, 200, "run_a: {}", run_a.body);
+    assert!(run_a.json()["removed"]["audits"].as_u64().unwrap() > 0);
+    assert!(run_a.json()["by_tenant"]["tenant-a"]["audits"].as_u64().unwrap() > 0);
+    assert!(run_a.json()["by_tenant"].get("tenant-b").is_none());
+
+    // Tenant-a: Rejected audit (kills M6a), abort & policy_ceiling_register (kills M6b) MUST remain.
+    let audit_a = http_raw(addr, "GET", "/v1/audit", Some(&env.token_a), &[]).json();
+    let entries_a = audit_a["audit"].as_array().unwrap();
+    assert!(
+        entries_a
+            .iter()
+            .any(|e| e["outcome"].as_str().is_some_and(|s| s.starts_with("rejected:"))),
+        "Rejected audit must be kept"
+    );
+    assert!(entries_a.iter().any(|e| e["operation"] == "abort"), "abort audit must be kept");
+    assert!(entries_a.iter().any(|e| e["operation"] == "policy_ceiling_register"), "ceiling audit must be kept");
+
+    // Tenant-b MUST be completely untouched (kills M20).
+    let audit_b_after = http_raw(addr, "GET", "/v1/audit", Some(&env.token_b), &[]).json();
+    assert_eq!(
+        audit_b_before["audit"].as_array().unwrap().len(),
+        audit_b_after["audit"].as_array().unwrap().len()
+    );
+}
+
+#[test]
+fn profile_matrix_cross_check_strict_rules_and_admission_status() {
+    let matrix = ProfileMatrix::from_path(&repo_deploy_path("profile-matrix.json")).unwrap();
+    let mut verified_blocked = matrix.clone();
+    verified_blocked.profiles[0].capabilities.freeze_capability_evidence.status =
+        EvidenceStatus::Verified;
+    verified_blocked.profiles[0].capabilities.freeze_capability_evidence.reference =
+        Some("docs/e4-spike-freeze-evidence.md".to_owned());
+    verified_blocked.profiles[0].capabilities.freeze_capability_evidence.sha256_digest =
+        Some(sha256_tag("e4-ev"));
+    verified_blocked.profiles[0]
+        .capabilities
+        .freeze_capability_evidence
+        .terminal_wait_and_kill_verified = true;
+    verified_blocked.profiles[0]
+        .capabilities
+        .freeze_capability_evidence
+        .process_tree_stop_verified = true;
+    // admission_status is still BlockedPendingEvidence -> must fail on validate_for_admission.
+    assert_eq!(
+        verified_blocked.validate_for_admission("opencode-v1").unwrap_err().code,
+        "profile_not_admitted"
+    );
+
+    let mut bad = matrix.clone();
+    bad.profiles[0].user = "Root".to_owned();
+    assert_eq!(bad.validate().unwrap_err().code, "root_user_denied");
+
+    let mut bad = matrix.clone();
+    bad.profiles[0].protocol_version = "banana".to_owned();
+    assert_eq!(bad.validate().unwrap_err().code, "invalid_protocol_version");
+
+    let mut bad = matrix.clone();
+    bad.profiles[0].egress_whitelist = vec!["*:*".to_owned()];
+    assert_eq!(bad.validate().unwrap_err().code, "invalid_egress_whitelist");
+
+    let mut bad = matrix.clone();
+    bad.profiles[0].secret_injection_scope.doc_ref = "docs/2400".to_owned();
+    assert_eq!(bad.validate().unwrap_err().code, "missing_secret_doc_ref");
+
+    let mut bad = matrix.clone();
+    bad.profiles[0].secret_injection_scope.allowed_secret_namespaces = vec!["*".to_owned()];
+    assert_eq!(bad.validate().unwrap_err().code, "invalid_secret_namespaces");
+
+    let mut bad = matrix.clone();
+    bad.profiles[0].directories.workspace = "/work/state/ws".to_owned();
+    assert_eq!(bad.validate().unwrap_err().code, "nested_profile_directory");
+}

@@ -714,7 +714,7 @@ fn authenticate_admin(
 ) -> Result<(), ProtocolError> {
     if admins.is_empty() {
         return Err(ProtocolError::unauthenticated(
-            "operator admin endpoint is disabled (no admin token configured)",
+            "unknown operator admin credential",
         ));
     }
     let token = bearer_token(headers)
@@ -731,18 +731,46 @@ fn authenticate_admin(
 #[serde(deny_unknown_fields)]
 struct AdminRegisterCeilingBody {
     tenant_id: String,
-    scope: AdminCeilingScope,
-    ceiling_id: String,
+    scope: Value,
+    ceiling_id: Value,
     #[serde(default)]
-    note: String,
+    note: Option<Value>,
     policy: Value,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum AdminCeilingScope {
-    Tenant,
-    Task(String),
+fn parse_admin_ceiling_scope(raw: Value) -> Result<crate::approval::CeilingScope, ProtocolError> {
+    match raw {
+        Value::String(s) if s == "tenant" => Ok(crate::approval::CeilingScope::Tenant),
+        Value::Object(map) if map.len() == 1 => {
+            if let Some(Value::String(task_raw)) = map.get("task") {
+                let task_id = TaskId::try_from(task_raw.clone()).map_err(|e| {
+                    ProtocolError::new(
+                        "invalid_id",
+                        400,
+                        format!("invalid task_id: {e}"),
+                        false,
+                        json!({}),
+                    )
+                })?;
+                Ok(crate::approval::CeilingScope::Task(task_id))
+            } else {
+                Err(ProtocolError::new(
+                    "invalid_request",
+                    400,
+                    "scope must be \"tenant\" or {\"task\": \"<task_id>\"}",
+                    false,
+                    json!({}),
+                ))
+            }
+        }
+        _ => Err(ProtocolError::new(
+            "invalid_request",
+            400,
+            "scope must be \"tenant\" or {\"task\": \"<task_id>\"}",
+            false,
+            json!({}),
+        )),
+    }
 }
 
 fn validate_admin_ceiling_id(value: &str) -> Result<(), ProtocolError> {
@@ -811,44 +839,105 @@ fn route_inner(state: &AppState, request: &HttpRequest) -> Result<HttpResponse, 
             let tenant_id = TenantId::try_from(body.tenant_id).map_err(|e| {
                 ProtocolError::new("invalid_id", 400, format!("invalid tenant_id: {e}"), false, json!({}))
             })?;
-            validate_admin_ceiling_id(&body.ceiling_id)?;
-            if body.note.len() > 512 {
-                return Err(ProtocolError::new(
-                    "invalid_note",
-                    400,
-                    "note must be <=512 bytes",
-                    false,
-                    json!({}),
-                ));
-            }
-            let scope = match body.scope {
-                AdminCeilingScope::Tenant => crate::approval::CeilingScope::Tenant,
-                AdminCeilingScope::Task(raw) => {
-                    let task_id = TaskId::try_from(raw).map_err(|e| {
-                        ProtocolError::new("invalid_id", 400, format!("invalid task_id: {e}"), false, json!({}))
-                    })?;
-                    crate::approval::CeilingScope::Task(task_id)
+            let ceiling_id = match body.ceiling_id {
+                Value::String(s) => match validate_admin_ceiling_id(&s) {
+                    Ok(()) => s,
+                    Err(err) => {
+                        let mut guard = state.authority.lock().unwrap();
+                        let _ = guard.audit_policy_ceiling_rejection(&tenant_id, None, &err);
+                        return Err(err);
+                    }
+                },
+                _ => {
+                    let err = ProtocolError::new(
+                        "invalid_ceiling_id",
+                        400,
+                        "ceiling_id must be a string",
+                        false,
+                        json!({}),
+                    );
+                    let mut guard = state.authority.lock().unwrap();
+                    let _ = guard.audit_policy_ceiling_rejection(&tenant_id, None, &err);
+                    return Err(err);
                 }
             };
-            let policy_bytes = serde_json::to_vec(&body.policy).map_err(|e| {
-                ProtocolError::new("invalid_policy", 400, format!("policy encode failed: {e}"), false, json!({}))
-            })?;
-            let policy = crate::approval::parse_bounded_policy(&policy_bytes).map_err(|e| {
-                ProtocolError::new(
-                    e.detail,
-                    422,
-                    e.message,
-                    false,
-                    json!({"policy_error": e.code}),
-                )
-            })?;
+            let note = match body.note {
+                None => String::new(),
+                Some(Value::String(s)) if s.len() <= 512 => s,
+                Some(Value::String(_)) => {
+                    let err = ProtocolError::new(
+                        "invalid_note",
+                        400,
+                        "note must be <=512 bytes",
+                        false,
+                        json!({}),
+                    );
+                    let mut guard = state.authority.lock().unwrap();
+                    let _ = guard.audit_policy_ceiling_rejection(&tenant_id, None, &err);
+                    return Err(err);
+                }
+                Some(_) => {
+                    let err = ProtocolError::new(
+                        "invalid_note",
+                        400,
+                        "note must be a string",
+                        false,
+                        json!({}),
+                    );
+                    let mut guard = state.authority.lock().unwrap();
+                    let _ = guard.audit_policy_ceiling_rejection(&tenant_id, None, &err);
+                    return Err(err);
+                }
+            };
+            let scope = match parse_admin_ceiling_scope(body.scope) {
+                Ok(s) => s,
+                Err(err) => {
+                    let mut guard = state.authority.lock().unwrap();
+                    let _ = guard.audit_policy_ceiling_rejection(&tenant_id, None, &err);
+                    return Err(err);
+                }
+            };
+            let task_ref = match &scope {
+                crate::approval::CeilingScope::Tenant => None,
+                crate::approval::CeilingScope::Task(t) => Some(t),
+            };
+            let policy_bytes = match serde_json::to_vec(&body.policy) {
+                Ok(b) => b,
+                Err(e) => {
+                    let err = ProtocolError::new(
+                        "invalid_policy",
+                        400,
+                        format!("policy encode failed: {e}"),
+                        false,
+                        json!({}),
+                    );
+                    let mut guard = state.authority.lock().unwrap();
+                    let _ = guard.audit_policy_ceiling_rejection(&tenant_id, task_ref, &err);
+                    return Err(err);
+                }
+            };
+            let policy = match crate::approval::parse_bounded_policy(&policy_bytes) {
+                Ok(p) => p,
+                Err(e) => {
+                    let err = ProtocolError::new(
+                        e.detail,
+                        422,
+                        e.message,
+                        false,
+                        json!({"policy_error": e.code}),
+                    );
+                    let mut guard = state.authority.lock().unwrap();
+                    let _ = guard.audit_policy_ceiling_rejection(&tenant_id, task_ref, &err);
+                    return Err(err);
+                }
+            };
             let mut guard = state.authority.lock().unwrap();
             let value = guard.register_policy_ceiling(
                 &tenant_id,
                 scope,
                 policy,
-                &body.ceiling_id,
-                body.note,
+                &ceiling_id,
+                note,
             )?;
             return Ok(HttpResponse::json(200, &value));
         }
