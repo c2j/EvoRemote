@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "gate_id": "m2-supply-chain-v1",
+  "require": {
+    "digest": true,
+    "signature": false,
+    "sbom": true,
+    "vulnerabilities": true
+  },
+  "sbom_formats": ["spdx", "cyclonedx"],
+  "vulnerability": {
+    "scanners": ["grype", "trivy"],
+    "thresholds": {
+      "critical": 0,
+      "high": 0,
+      "medium": null,
+      "low": null
+    }
+  }
+}
