@@ -444,11 +444,22 @@ pub enum ScopeDecision {
 }
 
 pub fn classify_scope(policy: &ApprovalPolicy, scope: &ApprovalScope) -> ScopeDecision {
+    classify_parts(policy, scope.tool_class.as_str(), scope.logical_path_prefix.as_deref())
+}
+
+/// Same decision rule as [`classify_scope`] over raw rule coordinates, so a
+/// ceiling rule can be classified against a declared policy without
+/// constructing a wire [`ApprovalScope`].
+fn classify_parts(
+    policy: &ApprovalPolicy,
+    tool_class: &str,
+    logical_path_prefix: Option<&str>,
+) -> ScopeDecision {
     let mut matched = false;
     let mut best: Option<(usize, ScopeDecision)> = None;
     for tool in &policy.tools {
-        if tool.tool_class == scope.tool_class.as_str()
-            && prefix_covers(tool.logical_path_prefix.as_deref(), scope.logical_path_prefix.as_deref())
+        if tool.tool_class == tool_class
+            && prefix_covers(tool.logical_path_prefix.as_deref(), logical_path_prefix)
         {
             matched = true;
             let specificity = tool.logical_path_prefix.as_ref().map_or(0, |p| p.len());
@@ -530,6 +541,297 @@ pub fn check_policy_widening(old: &ApprovalPolicy, new: &ApprovalPolicy) -> Resu
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Server-side policy ceilings (docs/17 §2 "policy ceiling", §3.3 step 5,
+// docs/02 §11.1 "lower layers must not relax upper-layer prohibitions")
+// ---------------------------------------------------------------------------
+
+/// Upper bound on persisted ceilings: one tenant-scope ceiling plus task-scope
+/// ceilings per tenant, bounded so operator configuration cannot grow the
+/// authoritative state without limit.
+pub const MAX_POLICY_CEILINGS: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CeilingScope {
+    /// Organization-wide bound for every task of the tenant.
+    Tenant,
+    /// Task-level bound stacked on top of the tenant ceiling.
+    Task(TaskId),
+}
+
+impl CeilingScope {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Tenant => "tenant".to_owned(),
+            Self::Task(task_id) => format!("task:{task_id}"),
+        }
+    }
+}
+
+/// A server-side upper policy bound registered by the operator (never by a
+/// package). A declared approval policy may only equal or tighten it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyCeiling {
+    pub ceiling_id: String,
+    pub tenant_id: TenantId,
+    pub scope: CeilingScope,
+    pub policy: ApprovalPolicy,
+    pub policy_digest: String,
+    pub registered_at_unix_ms: u64,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CeilingSource {
+    pub ceiling_id: String,
+    pub scope: CeilingScope,
+    pub policy_digest: String,
+}
+
+/// The most restrictive combination of every ceiling that applies to one
+/// tenant + task: the tenant-scope ceiling and, when registered, the
+/// task-scope ceiling. `None` means the operator registered no upper bound.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoldedCeiling {
+    pub policy: ApprovalPolicy,
+    pub sources: Vec<CeilingSource>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CeilingApplication {
+    pub effective_policy: ApprovalPolicy,
+    pub effective_digest: String,
+    /// Human-readable list of the dimensions the ceiling tightened.
+    pub tightened_by: Vec<String>,
+}
+
+fn restrictiveness(decision: ToolDecision) -> u8 {
+    match decision {
+        ToolDecision::PreGrantable => 0,
+        ToolDecision::RequiresApproval => 1,
+        ToolDecision::Denied => 2,
+    }
+}
+
+fn default_as_tool_decision(decision: DefaultDecision) -> ToolDecision {
+    match decision {
+        DefaultDecision::Deny => ToolDecision::Denied,
+        DefaultDecision::RequireApproval => ToolDecision::RequiresApproval,
+    }
+}
+
+fn decision_name(decision: ToolDecision) -> &'static str {
+    match decision {
+        ToolDecision::PreGrantable => "pre_grantable",
+        ToolDecision::RequiresApproval => "requires_approval",
+        ToolDecision::Denied => "denied",
+    }
+}
+
+fn rule_name(rule: &PolicyTool) -> String {
+    match &rule.logical_path_prefix {
+        Some(prefix) => format!("{}:{prefix}", rule.tool_class),
+        None => rule.tool_class.clone(),
+    }
+}
+
+fn scopes_overlap(a: &PolicyTool, b: &PolicyTool) -> bool {
+    a.tool_class == b.tool_class
+        && (prefix_covers(a.logical_path_prefix.as_deref(), b.logical_path_prefix.as_deref())
+            || prefix_covers(b.logical_path_prefix.as_deref(), a.logical_path_prefix.as_deref()))
+}
+
+fn same_rule_key(a: &PolicyTool, b: &PolicyTool) -> bool {
+    a.tool_class == b.tool_class && a.logical_path_prefix == b.logical_path_prefix
+}
+
+/// Intersects `declared` with `bound` and returns the effective policy.
+///
+/// Rejected (fail-closed, never silently clipped) when the declaration
+/// *explicitly* relaxes the bound: a tool rule overlapping a stricter bound
+/// rule, or a tool rule not covered by any bound rule but looser than the
+/// bound's `default_decision`, or a network binding other than the bound's.
+/// Silence is not relaxation: a scope the declaration does not mention
+/// inherits the stricter bound decision in the effective policy. Numeric
+/// caps are intersected with `min`. `error_detail` distinguishes a package
+/// violating a ceiling (`policy_ceiling_violation`) from two ceilings that
+/// are inconsistent with each other (`policy_ceiling_conflict`).
+fn intersect_with_bound(
+    declared: &ApprovalPolicy,
+    bound: &ApprovalPolicy,
+    sources: &[CeilingSource],
+    error_detail: &'static str,
+) -> Result<CeilingApplication, PolicyError> {
+    let source_ids = sources
+        .iter()
+        .map(|source| source.ceiling_id.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let reject = |message: String| {
+        PolicyError::new(
+            "invalid_category_content",
+            error_detail,
+            format!("{message} [ceiling: {source_ids}]"),
+        )
+    };
+    if declared.network != bound.network {
+        return Err(reject(format!(
+            "network binding {} differs from the policy ceiling network {}",
+            declared.network.egress_profile_id, bound.network.egress_profile_id
+        )));
+    }
+    let bound_default = default_as_tool_decision(bound.default_decision);
+    for rule in &declared.tools {
+        for bound_rule in &bound.tools {
+            if scopes_overlap(rule, bound_rule)
+                && restrictiveness(rule.decision) < restrictiveness(bound_rule.decision)
+            {
+                return Err(reject(format!(
+                    "tool rule {} decision {} relaxes ceiling rule {} ({})",
+                    rule_name(rule),
+                    decision_name(rule.decision),
+                    rule_name(bound_rule),
+                    decision_name(bound_rule.decision)
+                )));
+            }
+        }
+        // The part of the rule's region no bound rule covers is governed by
+        // the bound default; a rule whose root is uncovered relaxes it when
+        // it is looser than that default.
+        let covered = bound.tools.iter().any(|bound_rule| {
+            bound_rule.tool_class == rule.tool_class
+                && prefix_covers(bound_rule.logical_path_prefix.as_deref(), rule.logical_path_prefix.as_deref())
+        });
+        if !covered && restrictiveness(rule.decision) < restrictiveness(bound_default) {
+            return Err(reject(format!(
+                "tool rule {} decision {} relaxes ceiling default_decision {}",
+                rule_name(rule),
+                decision_name(rule.decision),
+                decision_name(bound_default)
+            )));
+        }
+    }
+    let mut effective = declared.clone();
+    let mut tightened_by = Vec::new();
+    if restrictiveness(default_as_tool_decision(bound.default_decision))
+        > restrictiveness(default_as_tool_decision(declared.default_decision))
+    {
+        effective.default_decision = bound.default_decision;
+        tightened_by.push(format!(
+            "default_decision={}",
+            match bound.default_decision {
+                DefaultDecision::Deny => "deny",
+                DefaultDecision::RequireApproval => "require_approval",
+            }
+        ));
+    }
+    if bound.grant_policy.max_ttl_seconds < declared.grant_policy.max_ttl_seconds {
+        effective.grant_policy.max_ttl_seconds = bound.grant_policy.max_ttl_seconds;
+        tightened_by.push(format!(
+            "grant_policy.max_ttl_seconds={}",
+            bound.grant_policy.max_ttl_seconds
+        ));
+    }
+    if bound.resources.max_wall_clock_seconds < declared.resources.max_wall_clock_seconds {
+        effective.resources.max_wall_clock_seconds = bound.resources.max_wall_clock_seconds;
+        tightened_by.push(format!(
+            "resources.max_wall_clock_seconds={}",
+            bound.resources.max_wall_clock_seconds
+        ));
+    }
+    if bound.resources.max_tool_calls < declared.resources.max_tool_calls {
+        effective.resources.max_tool_calls = bound.resources.max_tool_calls;
+        tightened_by.push(format!(
+            "resources.max_tool_calls={}",
+            bound.resources.max_tool_calls
+        ));
+    }
+    // Bound rules the declaration leaves more permissive at their scope
+    // (because it is silent there or decides by default) are inherited into
+    // the effective policy. A rule with the identical (tool_class, prefix)
+    // key is already at least as strict after the checks above.
+    for bound_rule in &bound.tools {
+        if declared.tools.iter().any(|rule| same_rule_key(rule, bound_rule)) {
+            continue;
+        }
+        let declared_here = match classify_parts(
+            declared,
+            &bound_rule.tool_class,
+            bound_rule.logical_path_prefix.as_deref(),
+        ) {
+            ScopeDecision::PreGrantable => ToolDecision::PreGrantable,
+            ScopeDecision::RequiresApproval => ToolDecision::RequiresApproval,
+            ScopeDecision::Denied => ToolDecision::Denied,
+            ScopeDecision::Undeclared => default_as_tool_decision(declared.default_decision),
+        };
+        if restrictiveness(bound_rule.decision) > restrictiveness(declared_here) {
+            tightened_by.push(format!(
+                "{}={}",
+                rule_name(bound_rule),
+                decision_name(bound_rule.decision)
+            ));
+            effective.tools.push(bound_rule.clone());
+        }
+    }
+    effective.tools.sort_by(|a, b| {
+        (a.tool_class.as_str(), a.logical_path_prefix.as_deref())
+            .cmp(&(b.tool_class.as_str(), b.logical_path_prefix.as_deref()))
+    });
+    let effective_digest = policy_digest(&effective)?;
+    Ok(CeilingApplication {
+        effective_policy: effective,
+        effective_digest,
+        tightened_by,
+    })
+}
+
+/// Applies the folded server-side ceilings to a package's declared approval
+/// policy (docs/17 §3.3 step 5).
+pub fn apply_policy_ceiling(
+    declared: &ApprovalPolicy,
+    ceiling: &FoldedCeiling,
+) -> Result<CeilingApplication, PolicyError> {
+    intersect_with_bound(declared, &ceiling.policy, &ceiling.sources, "policy_ceiling_violation")
+}
+
+/// Folds a lower (task-scope) ceiling under an upper (tenant-scope) one.
+/// Fails when the lower ceiling would relax the upper one: operator
+/// configuration may only stack further restrictions.
+pub fn intersect_ceilings(
+    upper: &PolicyCeiling,
+    lower: &PolicyCeiling,
+) -> Result<CeilingApplication, PolicyError> {
+    if upper.tenant_id != lower.tenant_id {
+        return Err(PolicyError::new(
+            "invalid_category_content",
+            "policy_ceiling_conflict",
+            "task-scope ceiling belongs to a different tenant than the tenant-scope ceiling",
+        ));
+    }
+    intersect_with_bound(
+        &lower.policy,
+        &upper.policy,
+        &[CeilingSource {
+            ceiling_id: upper.ceiling_id.clone(),
+            scope: upper.scope.clone(),
+            policy_digest: upper.policy_digest.clone(),
+        }],
+        "policy_ceiling_conflict",
+    )
+}
+
+fn ceiling_source(ceiling: &PolicyCeiling) -> CeilingSource {
+    CeilingSource {
+        ceiling_id: ceiling.ceiling_id.clone(),
+        scope: ceiling.scope.clone(),
+        policy_digest: ceiling.policy_digest.clone(),
+    }
 }
 
 /// Checks that every requested scope is pre_grantable in the policy.
@@ -817,9 +1119,30 @@ pub struct StoredApprovalPolicy {
     pub migration_id: MigrationId,
     pub policy_version: u64,
     pub policy_digest: String,
+    /// The package's declared policy exactly as validated (digest-bound; the
+    /// baseline for tighten/widening comparisons).
     pub policy: ApprovalPolicy,
+    /// Declared policy intersected with the server-side ceilings in force at
+    /// validate/tighten time (docs/17 §3.3 step 5). Every runtime decision
+    /// and grant check reads this. `None` only for records persisted before
+    /// ceilings existed; such records fall back to `policy`.
+    #[serde(default)]
+    pub effective_policy: Option<ApprovalPolicy>,
+    #[serde(default)]
+    pub effective_policy_digest: Option<String>,
+    /// Ceilings the effective policy was intersected with (source annotation
+    /// required by docs/17 §3.3 step 5). Empty when no ceiling applied.
+    #[serde(default)]
+    pub ceiling_sources: Vec<CeilingSource>,
     pub profile_supports_lease_begin: bool,
     pub registered_at_unix_ms: u64,
+}
+
+impl StoredApprovalPolicy {
+    /// The policy decisions are made against: declared ∩ ceiling.
+    pub fn effective(&self) -> &ApprovalPolicy {
+        self.effective_policy.as_ref().unwrap_or(&self.policy)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -835,6 +1158,12 @@ pub struct ApprovalIdempotencyRecord {
     pub code: Option<String>,
     pub body: Value,
     pub created_at_unix_ms: u64,
+    /// Migration the recorded operation targeted, when known. The 30-day
+    /// retention clock only starts once this migration is terminal; records
+    /// persisted before this field existed have `None` and are only released
+    /// once the whole tenant is quiescent (conservative fallback).
+    #[serde(default)]
+    pub migration_id: Option<MigrationId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -856,9 +1185,48 @@ pub struct ApprovalDomain {
     pub barriers: Vec<RevocationBarrier>,
     pub idempotency: Vec<ApprovalIdempotencyRecord>,
     pub egress_profiles: Vec<EgressProfileRecord>,
+    /// Server-side policy ceilings registered by the operator (docs/17 §3.3
+    /// step 5). At most one tenant-scope and one task-scope ceiling per
+    /// (tenant, task); persisted with the authority state.
+    pub policy_ceilings: Vec<PolicyCeiling>,
 }
 
 impl ApprovalDomain {
+    pub fn ceiling_for(&self, tenant_id: &TenantId, scope: &CeilingScope) -> Option<&PolicyCeiling> {
+        self.policy_ceilings
+            .iter()
+            .find(|ceiling| ceiling.tenant_id == *tenant_id && &ceiling.scope == scope)
+    }
+
+    /// Folds every ceiling that applies to `tenant_id` + `task_id` into the
+    /// most restrictive bound. `Err` when a registered task-scope ceiling
+    /// would relax its tenant-scope ceiling (inconsistent operator
+    /// configuration): callers must fail closed.
+    pub fn folded_ceiling(
+        &self,
+        tenant_id: &TenantId,
+        task_id: &TaskId,
+    ) -> Result<Option<FoldedCeiling>, PolicyError> {
+        let tenant_scope = self.ceiling_for(tenant_id, &CeilingScope::Tenant).cloned();
+        let task_scope = self
+            .ceiling_for(tenant_id, &CeilingScope::Task(task_id.clone()))
+            .cloned();
+        match (tenant_scope, task_scope) {
+            (None, None) => Ok(None),
+            (Some(only), None) | (None, Some(only)) => Ok(Some(FoldedCeiling {
+                policy: only.policy.clone(),
+                sources: vec![ceiling_source(&only)],
+            })),
+            (Some(upper), Some(lower)) => {
+                let folded = intersect_ceilings(&upper, &lower)?;
+                Ok(Some(FoldedCeiling {
+                    policy: folded.effective_policy,
+                    sources: vec![ceiling_source(&upper), ceiling_source(&lower)],
+                }))
+            }
+        }
+    }
+
     pub fn register_egress_profile(
         &mut self,
         profile_id: &str,
@@ -1056,6 +1424,27 @@ impl ApprovalDomain {
             .retain(|record| now.saturating_sub(record.created_at_unix_ms) < POLICY_DIGEST_RETENTION_MS);
     }
 
+    /// Scoped form of [`Self::cleanup_idempotency`] for wiring into the
+    /// authority: removes exactly the records the caller declares
+    /// `releasable` (retention elapsed AND the target migration terminal
+    /// with no pending approval / live lease) and returns them so the
+    /// cleanup can be audited. Records are never removed by age alone.
+    pub fn release_idempotency(
+        &mut self,
+        releasable: impl Fn(&ApprovalIdempotencyRecord) -> bool,
+    ) -> Vec<ApprovalIdempotencyRecord> {
+        let mut removed = Vec::new();
+        self.idempotency.retain(|record| {
+            if releasable(record) {
+                removed.push(record.clone());
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    }
+
     pub fn active_lease_for_attempt(
         &self,
         tenant_id: &TenantId,
@@ -1207,9 +1596,12 @@ pub fn evaluate_runtime_request(
             json!({"policy_denied": false, "denial_kind": "disabled"}),
         );
     }
-    let scope_decision = classify_scope(&policy.policy, request.scope);
+    // Decisions read the effective policy (declared ∩ ceiling) so a scope the
+    // package is silent about still inherits a ceiling's denial/restriction.
+    let effective = policy.effective();
+    let scope_decision = classify_scope(effective, request.scope);
     if scope_decision == ScopeDecision::Denied {
-        let matched_rule = matching_rule(&policy.policy, request.scope);
+        let matched_rule = matching_rule(effective, request.scope);
         return GateDecision::rejected(
             "disabled",
             "disabled",
@@ -2120,6 +2512,7 @@ pub fn revoke_grants_for_migration(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use std::sync::{Arc, Barrier, Mutex};
 
     fn tenant() -> TenantId {
@@ -2182,6 +2575,9 @@ mod tests {
             policy_version: 2,
             policy_digest: digest,
             policy,
+            effective_policy: None,
+            effective_policy_digest: None,
+            ceiling_sources: Vec::new(),
             profile_supports_lease_begin: supports,
             registered_at_unix_ms: 1,
         }
@@ -2690,6 +3086,7 @@ mod tests {
             code: None,
             body: response.clone(),
             created_at_unix_ms: 100,
+            migration_id: None,
         });
         let stored = domain
             .idempotency_lookup(
@@ -2748,6 +3145,7 @@ mod tests {
             code: Some("grant_conflict".to_owned()),
             body: rejection_body,
             created_at_unix_ms: 200,
+            migration_id: None,
         });
         assert_eq!(domain.idempotency.len(), 1);
         let stored = domain
@@ -3377,5 +3775,270 @@ mod tests {
         }
         assert!(begin_before_revoke >= ROUNDS / 100);
         assert!(settle_after_revoke >= ROUNDS / 100);
+    }
+
+    // -- policy ceilings (docs/17 §3.3 step 5) -------------------------------
+
+    fn policy_from(value: Value) -> ApprovalPolicy {
+        parse_bounded_policy(&serde_json::to_vec(&value).unwrap()).expect("policy json")
+    }
+
+    fn ceiling_policy_json() -> Value {
+        json!({
+            "schema_version": 1,
+            "default_decision": "require_approval",
+            "tools": [
+                {"tool_class": "terminal", "logical_path_prefix": null, "decision": "pre_grantable"},
+                {"tool_class": "fs_write", "logical_path_prefix": "secret/", "decision": "denied"},
+                {"tool_class": "network", "logical_path_prefix": null, "decision": "denied"}
+            ],
+            "network": {
+                "egress_profile_id": "opencode-v1-m1-isolated",
+                "egress_policy_digest": "sha256:02f1905d3d225b4a0e9548bc21ffcd71cc560d3d02746f5a0fe810a3a51f5871"
+            },
+            "grant_policy": {"max_ttl_seconds": 1800},
+            "resources": {"max_wall_clock_seconds": 3600, "max_tool_calls": 50}
+        })
+    }
+
+    fn folded(policy: ApprovalPolicy, id: &str) -> FoldedCeiling {
+        FoldedCeiling {
+            policy,
+            sources: vec![CeilingSource {
+                ceiling_id: id.to_owned(),
+                scope: CeilingScope::Tenant,
+                policy_digest: policy_digest(&policy_from(ceiling_policy_json())).unwrap(),
+            }],
+        }
+    }
+
+    fn tool_decisions(policy: &ApprovalPolicy) -> BTreeMap<(String, Option<String>), ToolDecision> {
+        policy
+            .tools
+            .iter()
+            .map(|tool| {
+                (
+                    (tool.tool_class.clone(), tool.logical_path_prefix.clone()),
+                    tool.decision,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn policy_ceiling_rejects_explicit_relaxation_and_intersects_silence() {
+        let ceiling = folded(policy_from(ceiling_policy_json()), "org-a");
+        let violation = |result: &Result<CeilingApplication, PolicyError>| {
+            match result {
+                Err(error) => {
+                    assert_eq!(error.code, "invalid_category_content");
+                    assert_eq!(error.detail, "policy_ceiling_violation", "{error:?}");
+                    assert!(error.message.contains("[ceiling: org-a]"), "{error:?}");
+                }
+                Ok(application) => panic!("expected ceiling violation, got {application:?}"),
+            }
+        };
+
+        // Explicit relaxation of a ceiling-denied rule.
+        let mut declared = ceiling_policy_json();
+        declared["tools"][1]["decision"] = json!("requires_approval");
+        violation(&apply_policy_ceiling(&policy_from(declared), &ceiling));
+        let mut declared = ceiling_policy_json();
+        declared["tools"][1]["decision"] = json!("pre_grantable");
+        violation(&apply_policy_ceiling(&policy_from(declared), &ceiling));
+        // A rule nested inside a denied region relaxes it.
+        let mut declared = ceiling_policy_json();
+        declared["tools"][1] = json!({"tool_class": "fs_write", "logical_path_prefix": "secret/keys/", "decision": "pre_grantable"});
+        violation(&apply_policy_ceiling(&policy_from(declared), &ceiling));
+        // A broader rule covering the denied region relaxes it.
+        let mut declared = ceiling_policy_json();
+        declared["tools"][1] = json!({"tool_class": "fs_write", "logical_path_prefix": null, "decision": "requires_approval"});
+        violation(&apply_policy_ceiling(&policy_from(declared), &ceiling));
+        // pre_grantable under a requires_approval ceiling rule.
+        let mut req_ceiling = ceiling_policy_json();
+        req_ceiling["tools"][0]["decision"] = json!("requires_approval");
+        let req_ceiling = folded(policy_from(req_ceiling), "org-a");
+        let mut declared = ceiling_policy_json();
+        declared["tools"][0]["decision"] = json!("pre_grantable");
+        violation(&apply_policy_ceiling(&policy_from(declared), &req_ceiling));
+        // Network binding other than the ceiling's.
+        let mut declared = ceiling_policy_json();
+        declared["network"]["egress_policy_digest"] =
+            json!(format!("sha256:{}", "b".repeat(64)));
+        violation(&apply_policy_ceiling(&policy_from(declared), &ceiling));
+
+        // Legitimate tightening passes: stricter decisions and lower caps.
+        let mut declared = ceiling_policy_json();
+        declared["tools"][0]["decision"] = json!("denied");
+        declared["grant_policy"]["max_ttl_seconds"] = json!(600);
+        let application =
+            apply_policy_ceiling(&policy_from(declared), &ceiling).expect("tightening accepted");
+        let decisions = tool_decisions(&application.effective_policy);
+        assert_eq!(
+            decisions[&("terminal".to_owned(), None)],
+            ToolDecision::Denied
+        );
+        assert_eq!(application.effective_policy.grant_policy.max_ttl_seconds, 600);
+        assert!(application.tightened_by.is_empty(), "{application:?}");
+
+        // Silence is intersection, not relaxation: the declaration omits the
+        // denied fs_write:secret/ rule and declares a higher TTL cap.
+        let mut declared = ceiling_policy_json();
+        declared["tools"].as_array_mut().unwrap().remove(1);
+        declared["grant_policy"]["max_ttl_seconds"] = json!(28800);
+        declared["resources"]["max_tool_calls"] = json!(500);
+        let application = apply_policy_ceiling(&policy_from(declared.clone()), &ceiling)
+            .expect("silence accepted");
+        let decisions = tool_decisions(&application.effective_policy);
+        assert_eq!(
+            decisions[&("fs_write".to_owned(), Some("secret/".to_owned()))],
+            ToolDecision::Denied,
+            "ceiling denial must be inherited into the effective policy"
+        );
+        assert_eq!(application.effective_policy.grant_policy.max_ttl_seconds, 1800);
+        assert_eq!(application.effective_policy.resources.max_tool_calls, 50);
+        assert_eq!(application.effective_policy.resources.max_wall_clock_seconds, 3600);
+        assert_eq!(
+            application.tightened_by,
+            vec![
+                "grant_policy.max_ttl_seconds=1800".to_owned(),
+                "resources.max_tool_calls=50".to_owned(),
+                "fs_write:secret/=denied".to_owned(),
+            ]
+        );
+        assert_ne!(
+            application.effective_digest,
+            policy_digest(&policy_from(declared.clone())).unwrap()
+        );
+        // The declaration itself is never mutated.
+        assert!(!declared["tools"].as_array().unwrap().iter().any(|tool| tool["tool_class"] == "fs_write"));
+
+        // A ceiling default of deny governs every rule the ceiling does not cover.
+        let mut strict_ceiling = ceiling_policy_json();
+        strict_ceiling["default_decision"] = json!("deny");
+        let strict = folded(policy_from(strict_ceiling.clone()), "org-strict");
+        let mut declared = strict_ceiling.clone();
+        declared["default_decision"] = json!("require_approval");
+        declared["tools"].as_array_mut().unwrap().push(json!({"tool_class": "browser", "logical_path_prefix": null, "decision": "requires_approval"}));
+        let err = apply_policy_ceiling(&policy_from(declared), &strict).unwrap_err();
+        assert_eq!(err.code, "invalid_category_content");
+        assert_eq!(err.detail, "policy_ceiling_violation", "{err:?}");
+        assert!(err.message.contains("[ceiling: org-strict]"), "{err:?}");
+        // Same ceiling, declaration silent: effective default is deny.
+        let mut declared = strict_ceiling.clone();
+        declared["default_decision"] = json!("require_approval");
+        declared["tools"].as_array_mut().unwrap().remove(1);
+        let application = apply_policy_ceiling(&policy_from(declared), &strict).unwrap();
+        assert_eq!(application.effective_policy.default_decision, DefaultDecision::Deny);
+        assert_eq!(application.tightened_by, vec!["default_decision=deny".to_owned(), "fs_write:secret/=denied".to_owned()]);
+    }
+
+    #[test]
+    fn policy_ceiling_folds_tenant_and_task_scopes_and_rejects_inconsistent_config() {
+        let mut domain = ApprovalDomain::default();
+        let tenant_id = tenant();
+        let task_id = task();
+        assert_eq!(domain.folded_ceiling(&tenant_id, &task_id).unwrap(), None);
+
+        let org = policy_from(ceiling_policy_json());
+        let org_ceiling = PolicyCeiling {
+            ceiling_id: "org-a".to_owned(),
+            tenant_id: tenant_id.clone(),
+            scope: CeilingScope::Tenant,
+            policy_digest: policy_digest(&org).unwrap(),
+            policy: org.clone(),
+            registered_at_unix_ms: 1,
+            note: String::new(),
+        };
+        let mut stricter_task = ceiling_policy_json();
+        stricter_task["tools"][0]["decision"] = json!("requires_approval");
+        stricter_task["grant_policy"]["max_ttl_seconds"] = json!(900);
+        let task_ceiling = PolicyCeiling {
+            ceiling_id: "task-1".to_owned(),
+            tenant_id: tenant_id.clone(),
+            scope: CeilingScope::Task(task_id.clone()),
+            policy_digest: policy_digest(&policy_from(stricter_task.clone())).unwrap(),
+            policy: policy_from(stricter_task.clone()),
+            registered_at_unix_ms: 2,
+            note: String::new(),
+        };
+        intersect_ceilings(&org_ceiling, &task_ceiling).expect("stricter task ceiling stacks");
+        domain.policy_ceilings.push(org_ceiling.clone());
+        domain.policy_ceilings.push(task_ceiling.clone());
+        let folded = domain
+            .folded_ceiling(&tenant_id, &task_id)
+            .unwrap()
+            .expect("folded ceiling");
+        assert_eq!(folded.sources.len(), 2);
+        assert_eq!(
+            tool_decisions(&folded.policy)[&("terminal".to_owned(), None)],
+            ToolDecision::RequiresApproval
+        );
+        assert_eq!(folded.policy.grant_policy.max_ttl_seconds, 900);
+        // Another task of the same tenant sees only the tenant ceiling.
+        let other_task = TaskId::new("task-other").unwrap();
+        let folded = domain.folded_ceiling(&tenant_id, &other_task).unwrap().unwrap();
+        assert_eq!(folded.sources.len(), 1);
+        assert_eq!(folded.policy.grant_policy.max_ttl_seconds, 1800);
+
+        // A task ceiling that relaxes the tenant ceiling is rejected, and the
+        // domain reports the inconsistency instead of silently widening.
+        let mut relaxing = ceiling_policy_json();
+        relaxing["tools"][1]["decision"] = json!("requires_approval");
+        let relaxing = PolicyCeiling {
+            ceiling_id: "task-bad".to_owned(),
+            tenant_id: tenant_id.clone(),
+            scope: CeilingScope::Task(task_id.clone()),
+            policy_digest: policy_digest(&policy_from(relaxing.clone())).unwrap(),
+            policy: policy_from(relaxing),
+            registered_at_unix_ms: 3,
+            note: String::new(),
+        };
+        let error = intersect_ceilings(&org_ceiling, &relaxing).unwrap_err();
+        assert_eq!(error.detail, "policy_ceiling_conflict");
+        domain.policy_ceilings[1] = relaxing;
+        let error = domain.folded_ceiling(&tenant_id, &task_id).unwrap_err();
+        assert_eq!(error.detail, "policy_ceiling_conflict");
+    }
+
+    #[test]
+    fn scoped_idempotency_release_removes_only_releasable_records_and_reports_them() {
+        let mut domain = ApprovalDomain::default();
+        let tenant_id = tenant();
+        let record = |key: &str, created: u64, migration_id: Option<MigrationId>| {
+            ApprovalIdempotencyRecord {
+                tenant_id: tenant_id.clone(),
+                principal_id: "device-a".to_owned(),
+                operation: "approval_answer".to_owned(),
+                resource_scope: format!("task:{key}"),
+                key: key.to_owned(),
+                request_fingerprint: format!("fp-{key}"),
+                status: 200,
+                code: None,
+                body: json!({"key": key}),
+                created_at_unix_ms: created,
+                migration_id,
+            }
+        };
+        let terminal = Some(migration());
+        let live = Some(MigrationId::new("mig-live").unwrap());
+        domain.remember_idempotency(record("old-terminal", 100, terminal.clone()));
+        domain.remember_idempotency(record("old-live", 100, live.clone()));
+        domain.remember_idempotency(record("fresh-terminal", 101, terminal));
+        domain.remember_idempotency(record("legacy", 100, None));
+        let now = 100 + POLICY_DIGEST_RETENTION_MS;
+        let removed = domain.release_idempotency(|entry| {
+            entry.migration_id.as_ref() == Some(&migration())
+                && now.saturating_sub(entry.created_at_unix_ms) >= POLICY_DIGEST_RETENTION_MS
+        });
+        assert_eq!(
+            removed.iter().map(|entry| entry.key.as_str()).collect::<Vec<_>>(),
+            vec!["old-terminal"]
+        );
+        let remaining: Vec<&str> = domain.idempotency.iter().map(|entry| entry.key.as_str()).collect();
+        assert_eq!(remaining, vec!["old-live", "fresh-terminal", "legacy"]);
+        // A release that matches nothing is a no-op.
+        assert!(domain.release_idempotency(|_| false).is_empty());
+        assert_eq!(domain.idempotency.len(), 3);
     }
 }

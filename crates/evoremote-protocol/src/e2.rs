@@ -253,6 +253,40 @@ pub struct AnswerApprovalBody {
     pub grant_version: u64,
 }
 
+/// Upper bound on the number of items in one
+/// [`BatchAnswerApprovalsBody`]; larger batches are rejected before any item
+/// is evaluated so a batch cannot hold the authority lock for unbounded time.
+pub const MAX_BATCH_APPROVAL_ANSWERS: usize = 64;
+
+/// One item of a next-day batch answer (docs/17 §5.3 / §6). Every item
+/// carries the same binding fields as [`AnswerApprovalBody`] plus its own
+/// idempotency key: each item is evaluated and committed independently
+/// through the single-answer path, so a batch never weakens the per-answer
+/// gate and replays per item.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchAnswerItem {
+    pub approval_id: crate::ApprovalId,
+    pub option_id: String,
+    pub execution_epoch: u64,
+    pub attempt_id: AttemptId,
+    pub grant_version: u64,
+    pub idempotency_key: crate::IdempotencyKey,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchAnswerApprovalsBody {
+    pub answers: Vec<BatchAnswerItem>,
+}
+
+/// Acknowledging a persistence-failure alert is naturally idempotent per
+/// tenant (a second acknowledgement replays the current state), so the body
+/// is empty and carries no idempotency key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcknowledgeAlertBody {}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrantIssueBody {

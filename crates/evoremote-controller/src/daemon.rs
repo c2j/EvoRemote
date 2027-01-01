@@ -30,6 +30,8 @@ const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const EXTERNAL_ROUTES: &[&str] = &[
     "GET /v1/capabilities",
     "GET /v1/observability",
+    "GET /v1/alerts",
+    "POST /v1/alerts/{id}/ack",
     "POST /v1/migrations",
     "GET /v1/migrations/{id}",
     "POST /v1/migrations/{id}/uploads",
@@ -46,6 +48,8 @@ pub const EXTERNAL_ROUTES: &[&str] = &[
     "GET /v1/tasks/{id}/events",
     "POST /v1/tasks/{id}/messages",
     "POST /v1/tasks/{id}/cancel",
+    "GET /v1/tasks/{id}/approvals",
+    "POST /v1/tasks/{id}/approvals/batch-answer",
     "POST /v1/tasks/{id}/approvals/{approval}/answer",
     "GET /v1/tasks/{id}/attempts/{attempt}/barrier",
     "POST /v1/tasks/{id}/lease-timeout-sweep",
@@ -695,6 +699,22 @@ fn route_inner(state: &AppState, request: &HttpRequest) -> Result<HttpResponse, 
         return Ok(HttpResponse::json(200, &value));
     }
 
+    // ---- persistence failure alerts -----------------------------------
+    if method == "GET" && segments == ["v1", "alerts"] {
+        let device = authenticate_device(&request.headers, &state.devices)?;
+        let guard = state.authority.lock().unwrap();
+        let value = guard.list_alerts(&device)?;
+        return Ok(HttpResponse::json(200, &value));
+    }
+    if method == "POST" && segments.len() == 4 && segments[0] == "v1" && segments[1] == "alerts" && segments[3] == "ack" {
+        let device = authenticate_device(&request.headers, &state.devices)?;
+        let _envelope: ControlRequest<evoremote_protocol::e2::AcknowledgeAlertBody> =
+            parse_control(&request.body)?;
+        let mut guard = state.authority.lock().unwrap();
+        let value = guard.acknowledge_alert(&device, segments[2])?;
+        return Ok(HttpResponse::json(200, &value));
+    }
+
     // ---- audit --------------------------------------------------------
     if method == "GET" && segments == ["v1", "audit"] {
         let device = authenticate_device(&request.headers, &state.devices)?;
@@ -983,6 +1003,27 @@ fn route_inner(state: &AppState, request: &HttpRequest) -> Result<HttpResponse, 
                     envelope.idempotency_key.as_ref(),
                     envelope.body,
                 )?;
+                return Ok(HttpResponse::json(200, &value));
+            }
+            ("GET", ["approvals"]) => {
+                let device = authenticate_device(&request.headers, &state.devices)?;
+                let query = query_params(&request.target);
+                let attempt_filter = match query.get("attempt_id") {
+                    Some(raw) => Some(parse_id::<evoremote_protocol::AttemptId>(raw)?),
+                    None => None,
+                };
+                let guard = state.authority.lock().unwrap();
+                let value =
+                    guard.list_pending_approvals(&device, &task_id, attempt_filter.as_ref())?;
+                return Ok(HttpResponse::json(200, &value));
+            }
+            ("POST", ["approvals", "batch-answer"]) => {
+                let device = authenticate_device(&request.headers, &state.devices)?;
+                let envelope: ControlRequest<evoremote_protocol::e2::BatchAnswerApprovalsBody> =
+                    parse_control(&request.body)?;
+                check_any_task_scope(&envelope, &task_id)?;
+                let mut guard = state.authority.lock().unwrap();
+                let value = guard.batch_answer_approvals(&device, &task_id, envelope.body)?;
                 return Ok(HttpResponse::json(200, &value));
             }
             ("POST", ["approvals", approval, "answer"]) => {

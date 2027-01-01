@@ -590,8 +590,104 @@ fn now_unix_ms() -> u64 {
 
 pub type Clock = Box<dyn Fn() -> u64 + Send + Sync>;
 
+/// Next-day visible alert emitted when authoritative state persistence fails
+/// or owner lock is lost (docs/21 §1.3, docs/01 §10.3). Stored both in memory
+/// (visible even while `blocked == true`) and best-effort appended to an
+/// out-of-band JSONL failure-audit log separate from the state file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistenceFailureAlert {
+    pub alert_id: String,
+    pub scope: String,
+    pub reason: String,
+    pub error: String,
+    pub occurred_at_unix_ms: u64,
+    pub acknowledged: bool,
+    pub acknowledged_at_unix_ms: Option<u64>,
+    pub acknowledged_by: Option<String>,
+}
+
+const MAX_FAILURE_ALERTS: usize = 256;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum FailureAuditEntry {
+    Alert {
+        alert: PersistenceFailureAlert,
+    },
+    Ack {
+        alert_id: String,
+        acknowledged_by: String,
+        acknowledged_at_unix_ms: u64,
+    },
+}
+
+fn failure_audit_path(state_path: &Path) -> PathBuf {
+    crate::data_dir(state_path).join("failure-audit.jsonl")
+}
+
+fn append_failure_audit_entry(path: &Path, entry: &FailureAuditEntry) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut line = serde_json::to_vec(entry)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    line.push(b'\n');
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(&line)?;
+    file.sync_all()
+}
+
+fn load_failure_alerts(path: &Path) -> Vec<PersistenceFailureAlert> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut alerts: Vec<PersistenceFailureAlert> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<FailureAuditEntry>(trimmed) {
+            Ok(FailureAuditEntry::Alert { alert }) => {
+                if !alerts.iter().any(|existing| existing.alert_id == alert.alert_id) {
+                    alerts.push(alert);
+                }
+            }
+            Ok(FailureAuditEntry::Ack {
+                alert_id,
+                acknowledged_by,
+                acknowledged_at_unix_ms,
+            }) => {
+                if let Some(alert) = alerts.iter_mut().find(|entry| entry.alert_id == alert_id) {
+                    alert.acknowledged = true;
+                    alert.acknowledged_by = Some(acknowledged_by);
+                    alert.acknowledged_at_unix_ms = Some(acknowledged_at_unix_ms);
+                }
+            }
+            Err(_) => {
+                // Ignore truncated/corrupt tail lines from crashes.
+            }
+        }
+    }
+    if alerts.len() > MAX_FAILURE_ALERTS {
+        let excess = alerts.len() - MAX_FAILURE_ALERTS;
+        alerts.drain(..excess);
+    }
+    alerts
+}
+
 pub struct Authority {
     path: PathBuf,
+    failure_audit_log: PathBuf,
+    alerts: Vec<PersistenceFailureAlert>,
     state: AuthorityState,
     clock: Clock,
     owner: crate::OwnerGuard,
@@ -783,9 +879,13 @@ impl Authority {
         }
         let production = ProductionPolicy::default();
         let idempotency_retention_ms = production.idempotency_retention_ms;
+        let failure_audit_log = failure_audit_path(&path);
+        let alerts = load_failure_alerts(&failure_audit_log);
         let clock_for_struct = clock;
         let mut authority = Self {
             path,
+            failure_audit_log,
+            alerts,
             state: AuthorityState::new(state.incarnation.clone()),
             clock: clock_for_struct,
             owner,
@@ -830,6 +930,149 @@ impl Authority {
         );
     }
 
+    /// Registers or replaces a server-side policy ceiling for a tenant or a
+    /// tenant+task scope (docs/17 §3.3 step 5). Never callable from a package:
+    /// operator configuration only. Rejects inconsistent tenant/task stacks
+    /// fail-closed and audits both accepted and rejected updates.
+    pub fn register_policy_ceiling(
+        &mut self,
+        tenant_id: &TenantId,
+        scope: approval::CeilingScope,
+        policy: approval::ApprovalPolicy,
+        ceiling_id: &str,
+        note: impl Into<String>,
+    ) -> Result<Value, ProtocolError> {
+        self.check_blocked()?;
+        let now = self.now();
+        let actor = "operator.policy_ceiling";
+        let task_ref = match &scope {
+            approval::CeilingScope::Tenant => None,
+            approval::CeilingScope::Task(task_id) => Some(task_id),
+        };
+        if let Err(error) = approval::validate_policy(&policy) {
+            let err = ProtocolError::new(
+                error.detail,
+                422,
+                error.message,
+                false,
+                json!({"reason": error.detail, "policy_error": error.code}),
+            );
+            self.audit_reject_only(
+                tenant_id,
+                actor,
+                task_ref,
+                None,
+                "policy_ceiling_register",
+                &err,
+                now,
+            )?;
+            return Err(err);
+        }
+        let digest = approval::policy_digest(&policy).map_err(|error| {
+            ProtocolError::new(
+                error.detail,
+                422,
+                error.message,
+                false,
+                json!({"reason": error.detail, "policy_error": error.code}),
+            )
+        })?;
+        let record = approval::PolicyCeiling {
+            ceiling_id: ceiling_id.to_owned(),
+            tenant_id: tenant_id.clone(),
+            scope: scope.clone(),
+            policy,
+            policy_digest: digest.clone(),
+            registered_at_unix_ms: now,
+            note: note.into(),
+        };
+        let mut candidate = self.state.clone();
+        if let Some(pos) = candidate
+            .approval_domain
+            .policy_ceilings
+            .iter()
+            .position(|existing| existing.tenant_id == *tenant_id && existing.scope == scope)
+        {
+            candidate.approval_domain.policy_ceilings[pos] = record.clone();
+        } else {
+            if candidate.approval_domain.policy_ceilings.len() >= approval::MAX_POLICY_CEILINGS {
+                let err = ProtocolError::conflict_details(
+                    "policy_ceiling_limit_reached",
+                    format!(
+                        "policy ceiling store reached maximum {}",
+                        approval::MAX_POLICY_CEILINGS
+                    ),
+                    json!({"max_policy_ceilings": approval::MAX_POLICY_CEILINGS}),
+                );
+                self.audit_reject_only(
+                    tenant_id,
+                    actor,
+                    task_ref,
+                    None,
+                    "policy_ceiling_register",
+                    &err,
+                    now,
+                )?;
+                return Err(err);
+            }
+            candidate.approval_domain.policy_ceilings.push(record.clone());
+        }
+        // Validate that the registered stack stays self-consistent: every
+        // task-scope ceiling under this tenant must not relax the tenant
+        // ceiling.
+        let tenant_ceiling = candidate
+            .approval_domain
+            .ceiling_for(tenant_id, &approval::CeilingScope::Tenant)
+            .cloned();
+        if let Some(upper) = tenant_ceiling {
+            for lower in candidate.approval_domain.policy_ceilings.iter().filter(|c| {
+                c.tenant_id == *tenant_id && matches!(c.scope, approval::CeilingScope::Task(_))
+            }) {
+                if let Err(error) = approval::intersect_ceilings(&upper, lower) {
+                    let err = ProtocolError::conflict_details(
+                        error.detail,
+                        error.message,
+                        json!({"reason": error.detail, "ceiling_id": lower.ceiling_id}),
+                    );
+                    self.audit_reject_only(
+                        tenant_id,
+                        actor,
+                        task_ref,
+                        None,
+                        "policy_ceiling_register",
+                        &err,
+                        now,
+                    )?;
+                    return Err(err);
+                }
+            }
+        }
+        let response = json!({
+            "ceiling_id": record.ceiling_id,
+            "tenant_id": record.tenant_id,
+            "scope": record.scope.describe(),
+            "policy_digest": record.policy_digest,
+            "registered_at_unix_ms": record.registered_at_unix_ms,
+        });
+        Self::audit_apply(
+            &mut candidate,
+            tenant_id,
+            actor,
+            task_ref,
+            None,
+            "policy_ceiling_register",
+            format!(
+                "registered policy ceiling {} for scope {} (digest {})",
+                record.ceiling_id,
+                record.scope.describe(),
+                digest
+            ),
+            now,
+        );
+        self.commit_state(candidate)?;
+        Ok(response)
+    }
+
     pub fn now(&self) -> u64 {
         (self.clock)()
     }
@@ -845,14 +1088,16 @@ impl Authority {
         Ok(())
     }
 
-    /// Persist first, then apply. Failed persist leaves memory unchanged and
-    /// latches the explicit blocked state.
+    /// Persist first, then apply. Failed persist leaves memory unchanged,
+    /// latches the explicit blocked state, and records a next-day visible
+    /// alert in memory plus best-effort out-of-band `failure-audit.jsonl`.
     fn commit_state(&mut self, candidate: AuthorityState) -> Result<(), ProtocolError> {
         if self.blocked {
             return Err(ProtocolError::service_blocked());
         }
         if !self.owner.still_owns_path() {
             self.blocked = true;
+            self.record_persistence_failure("owner_lock_replaced", "owner lock replaced");
             return Err(ProtocolError::persistence_failed("owner lock replaced"));
         }
         match persist_state(&self.path, &self.owner, &candidate) {
@@ -861,10 +1106,84 @@ impl Authority {
                 Ok(())
             }
             Err(error) => {
+                let message = error.to_string();
                 self.blocked = true;
-                Err(ProtocolError::persistence_failed(error.to_string()))
+                self.record_persistence_failure("state_persist_failed", &message);
+                Err(ProtocolError::persistence_failed(message))
             }
         }
+    }
+
+    fn record_persistence_failure(&mut self, reason: &str, error: &str) {
+        let now = self.now();
+        let alert = PersistenceFailureAlert {
+            alert_id: crate::random_token("alert"),
+            scope: "system".to_owned(),
+            reason: reason.to_owned(),
+            error: error.to_owned(),
+            occurred_at_unix_ms: now,
+            acknowledged: false,
+            acknowledged_at_unix_ms: None,
+            acknowledged_by: None,
+        };
+        if self.alerts.len() >= MAX_FAILURE_ALERTS {
+            let excess = self.alerts.len() - MAX_FAILURE_ALERTS + 1;
+            self.alerts.drain(..excess);
+        }
+        self.alerts.push(alert.clone());
+        let _ = append_failure_audit_entry(
+            &self.failure_audit_log,
+            &FailureAuditEntry::Alert { alert },
+        );
+    }
+
+    /// Read-only list of next-day visible persistence-failure alerts. Readable
+    /// even when the authority is `blocked == true`.
+    pub fn list_alerts(&self, _device: &DevicePrincipal) -> Result<Value, ProtocolError> {
+        let unacknowledged = self.alerts.iter().filter(|alert| !alert.acknowledged).count();
+        Ok(json!({
+            "blocked": self.blocked,
+            "total": self.alerts.len(),
+            "unacknowledged": unacknowledged,
+            "alerts": self.alerts,
+        }))
+    }
+
+    /// Marks a persistence-failure alert acknowledged. Naturally idempotent:
+    /// acknowledging an already-acknowledged alert replays its current state.
+    /// Does not clear `blocked`.
+    pub fn acknowledge_alert(
+        &mut self,
+        device: &DevicePrincipal,
+        alert_id: &str,
+    ) -> Result<Value, ProtocolError> {
+        let now = self.now();
+        let Some(alert) = self.alerts.iter_mut().find(|entry| entry.alert_id == alert_id) else {
+            return Err(ProtocolError::not_found("alert_not_found", "alert not found"));
+        };
+        let already = alert.acknowledged;
+        if !already {
+            alert.acknowledged = true;
+            alert.acknowledged_at_unix_ms = Some(now);
+            alert.acknowledged_by = Some(device.device_id.as_str().to_owned());
+            let _ = append_failure_audit_entry(
+                &self.failure_audit_log,
+                &FailureAuditEntry::Ack {
+                    alert_id: alert.alert_id.clone(),
+                    acknowledged_by: device.device_id.as_str().to_owned(),
+                    acknowledged_at_unix_ms: now,
+                },
+            );
+        }
+        Ok(json!({
+            "alert": alert.clone(),
+            "replayed": already,
+            "blocked": self.blocked,
+        }))
+    }
+
+    pub fn failure_audit_log_path(&self) -> &Path {
+        &self.failure_audit_log
     }
 
     fn staging_dir(&self) -> PathBuf {
@@ -1099,6 +1418,7 @@ impl Authority {
             key,
             body_value,
             &error,
+            migration_id,
             now,
         );
         self.commit_state(candidate)?;
@@ -1140,6 +1460,7 @@ impl Authority {
             key,
             body_value,
             &error,
+            migration_id,
             now,
         );
         self.commit_state(candidate)?;
@@ -1422,7 +1743,109 @@ impl Authority {
         candidate
             .idempotency
             .retain(|record| now.saturating_sub(record.created_at_unix_ms) < retention);
+        self.cleanup_approval_idempotency(candidate, now);
         Ok(())
+    }
+
+    /// Scoped wiring of [`approval::ApprovalDomain::cleanup_idempotency`] /
+    /// [`approval::ApprovalDomain::release_idempotency`] (docs/17 B5, 30-day
+    /// retention after a migration is terminal). A record is only released
+    /// when retention has elapsed AND its target migration is terminal (aborted
+    /// or superseded by a newer executing migration) with no unresolved
+    /// pending approval and no live (`Issued`/`Active`) lease.
+    fn cleanup_approval_idempotency(&self, candidate: &mut AuthorityState, now: u64) {
+        let retention = approval::POLICY_DIGEST_RETENTION_MS;
+        let migrations = &candidate.migrations;
+        let approvals = &candidate.approvals;
+        let live_leases: Vec<(TenantId, MigrationId)> = candidate
+            .approval_domain
+            .leases
+            .iter()
+            .filter(|lease| {
+                matches!(
+                    lease.state,
+                    approval::LeaseState::Issued | approval::LeaseState::Active
+                )
+            })
+            .map(|lease| (lease.tenant_id.clone(), lease.migration_id.clone()))
+            .collect();
+        let mut removed_by_tenant: BTreeMap<TenantId, usize> = BTreeMap::new();
+        let removed = candidate.approval_domain.release_idempotency(|record| {
+            if now.saturating_sub(record.created_at_unix_ms) < retention {
+                return false;
+            }
+            let tenant_id = &record.tenant_id;
+            match record.migration_id.as_ref() {
+                Some(migration_id) => {
+                    let Some(migration) = migrations.iter().find(|entry| {
+                        entry.tenant_id == *tenant_id && entry.migration_id == *migration_id
+                    }) else {
+                        return false;
+                    };
+                    let has_live_lease = live_leases.iter().any(|(lease_tenant, lease_mig)| {
+                        lease_tenant == tenant_id && lease_mig == migration_id
+                    });
+                    if has_live_lease {
+                        return false;
+                    }
+                    let has_pending_for_task = approvals.iter().any(|approval| {
+                        approval.tenant_id == *tenant_id
+                            && approval.task_id == migration.task_id
+                            && approval_is_unresolved_pending(approval)
+                    });
+                    if has_pending_for_task {
+                        return false;
+                    }
+                    if migration.phase == MigrationPhase::Aborted {
+                        return true;
+                    }
+                    // Superseded only when another migration for the same task
+                    // is executing at a strictly higher epoch.
+                    migrations.iter().any(|other| {
+                        other.tenant_id == *tenant_id
+                            && other.task_id == migration.task_id
+                            && other.migration_id != *migration_id
+                            && matches!(
+                                other.phase,
+                                MigrationPhase::Committed | MigrationPhase::Resumed
+                            )
+                            && other.owner.execution_epoch > migration.owner.execution_epoch
+                    })
+                }
+                None => {
+                    // Legacy record without migration_id: release only when
+                    // the whole tenant is quiescent.
+                    let has_active_migration = migrations.iter().any(|entry| {
+                        entry.tenant_id == *tenant_id && entry.phase != MigrationPhase::Aborted
+                    });
+                    let has_pending = approvals.iter().any(|approval| {
+                        approval.tenant_id == *tenant_id
+                            && approval_is_unresolved_pending(approval)
+                    });
+                    let has_live_lease = live_leases
+                        .iter()
+                        .any(|(lease_tenant, _)| lease_tenant == tenant_id);
+                    !has_active_migration && !has_pending && !has_live_lease
+                }
+            }
+        });
+        for record in removed {
+            *removed_by_tenant.entry(record.tenant_id).or_insert(0) += 1;
+        }
+        for (tenant_id, count) in removed_by_tenant {
+            Self::audit_apply(
+                candidate,
+                &tenant_id,
+                "authority.cleanup",
+                None,
+                None,
+                "approval_idempotency_cleanup",
+                format!(
+                    "released {count} terminal approval idempotency record(s) past {retention}ms retention"
+                ),
+                now,
+            );
+        }
     }
 
     /// Returns the stored response for an exact replay, or `idempotency_conflict`
@@ -2815,7 +3238,32 @@ impl Authority {
                     }
                 }
             }
-            (policy, digest, profile.lease_begin_supported)
+            // Server-side policy ceiling (docs/17 §3.3 step 5). The declared
+            // policy may only equal or tighten the operator-registered
+            // tenant/task ceilings: an explicit relaxation is rejected
+            // fail-closed (never silently clipped) and audited through the
+            // validate rejection below; silence is intersected into the
+            // effective policy recorded with the bound policy. Checked after
+            // the version/widening rules so their error precedence is kept.
+            let ceiling_application = match self
+                .state
+                .approval_domain
+                .folded_ceiling(&device.tenant_id, &migration.task_id)
+            {
+                Ok(None) => None,
+                Ok(Some(folded)) => match approval::apply_policy_ceiling(&policy, &folded) {
+                    Ok(application) => Some((folded, application)),
+                    Err(error) => {
+                        let rejection = reject_invalid(error.message.clone(), Some(error.detail));
+                        return self.reject_package(device, actor, &migration, migration_id, &rejection, now);
+                    }
+                },
+                Err(error) => {
+                    let rejection = reject_invalid(error.message.clone(), Some(error.detail));
+                    return self.reject_package(device, actor, &migration, migration_id, &rejection, now);
+                }
+            };
+            (policy, digest, profile.lease_begin_supported, ceiling_application)
         };
         let mut candidate = self.state.clone();
         if candidate.migrations[index].phase == MigrationPhase::Exporting {
@@ -2891,8 +3339,9 @@ impl Authority {
             now,
         )?;
         let policy_digest_value = Some(parsed_policy.1.clone());
+        let ceiling_report = ceiling_view(parsed_policy.3.as_ref());
         {
-            let (policy, digest, profile_supports_lease_begin) = &parsed_policy;
+            let (policy, digest, profile_supports_lease_begin, ceiling_application) = &parsed_policy;
             candidate.approval_domain.policies.push(approval::StoredApprovalPolicy {
                 tenant_id: device.tenant_id.clone(),
                 task_id: migration.task_id.clone(),
@@ -2900,6 +3349,16 @@ impl Authority {
                 policy_version: migration.policy_version,
                 policy_digest: digest.clone(),
                 policy: policy.clone(),
+                effective_policy: ceiling_application
+                    .as_ref()
+                    .map(|(_, application)| application.effective_policy.clone()),
+                effective_policy_digest: ceiling_application
+                    .as_ref()
+                    .map(|(_, application)| application.effective_digest.clone()),
+                ceiling_sources: ceiling_application
+                    .as_ref()
+                    .map(|(folded, _)| folded.sources.clone())
+                    .unwrap_or_default(),
                 profile_supports_lease_begin: *profile_supports_lease_begin,
                 registered_at_unix_ms: now,
             });
@@ -2938,6 +3397,7 @@ impl Authority {
             "replayed": false,
             "tool_call_count": validation.tool_call_count,
             "non_retryable_tool_calls": validation.non_retryable_tool_calls,
+            "policy_ceiling": ceiling_report,
         });
         Self::audit_apply(
             &mut candidate,
@@ -2946,7 +3406,14 @@ impl Authority {
             Some(&migration.task_id),
             Some(migration_id),
             "validate",
-            "package accepted; Ready credential issued",
+            if parsed_policy.3.is_some() {
+                format!(
+                    "package accepted; Ready credential issued; policy ceiling applied: {}",
+                    ceiling_report["tightened_by"]
+                )
+            } else {
+                "package accepted; Ready credential issued".to_owned()
+            },
             now,
         );
         Self::push_event(
@@ -4852,6 +5319,7 @@ impl Authority {
                 body.idempotency_key.as_ref(),
                 &body_value,
                 &response,
+                Some(&migration.migration_id),
                 now,
             );
             self.commit_state(candidate)?;
@@ -4924,6 +5392,7 @@ impl Authority {
                 body.idempotency_key.as_ref(),
                 &body_value,
                 &response,
+                Some(&migration.migration_id),
                 now,
             );
             self.commit_state(candidate)?;
@@ -4994,10 +5463,158 @@ impl Authority {
             body.idempotency_key.as_ref(),
             &body_value,
             &error,
+            Some(&migration.migration_id),
             now,
         );
         self.commit_state(candidate)?;
         Err(error)
+    }
+
+    /// Read-only listing of unresolved pending approvals for a task, optionally
+    /// filtered by `attempt_id`. Cross-tenant callers receive `404 task_not_found`
+    /// with no existence oracle.
+    pub fn list_pending_approvals(
+        &self,
+        device: &DevicePrincipal,
+        task_id: &TaskId,
+        attempt_id: Option<&AttemptId>,
+    ) -> Result<Value, ProtocolError> {
+        if Self::latest_task_index(&self.state, &device.tenant_id, task_id).is_none() {
+            return Err(ProtocolError::not_found("task_not_found", "task not found"));
+        }
+        let now = self.now();
+        let pending: Vec<Value> = self
+            .state
+            .approvals
+            .iter()
+            .filter(|record| {
+                record.tenant_id == device.tenant_id
+                    && record.task_id == *task_id
+                    && approval_is_unresolved_pending(record)
+                    && attempt_id.is_none_or(|filter| record.attempt_id == *filter)
+            })
+            .map(|record| {
+                json!({
+                    "approval_id": record.approval_id,
+                    "task_id": record.task_id,
+                    "attempt_id": record.attempt_id,
+                    "execution_epoch": record.execution_epoch,
+                    "grant_version": record.grant_version,
+                    "scope": record.scope,
+                    "description": record.description,
+                    "options": record.options,
+                    "state": record.state.as_deref().unwrap_or("pending"),
+                    "expires_at_unix_ms": record.expires_at_unix_ms,
+                    "expired": now > record.expires_at_unix_ms,
+                    "policy_version": record.policy_version,
+                    "policy_digest": record.policy_digest,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "task_id": task_id,
+            "attempt_id": attempt_id,
+            "count": pending.len(),
+            "pending": pending,
+        }))
+    }
+
+    /// Next-day batch approval answering (docs/21 §1.1, docs/17 §5.3/§6).
+    /// Evaluates every item independently through [`Self::answer_approval_with_key`]
+    /// with its own epoch/attempt/grant_version/state-gate/idempotency key.
+    /// Partial failures are reported explicitly per item without rolling back
+    /// or suppressing already-committed items.
+    pub fn batch_answer_approvals(
+        &mut self,
+        device: &DevicePrincipal,
+        task_id: &TaskId,
+        body: evoremote_protocol::e2::BatchAnswerApprovalsBody,
+    ) -> Result<Value, ProtocolError> {
+        self.check_blocked()?;
+        if Self::latest_task_index(&self.state, &device.tenant_id, task_id).is_none() {
+            return Err(ProtocolError::not_found("task_not_found", "task not found"));
+        }
+        if body.answers.len() > evoremote_protocol::e2::MAX_BATCH_APPROVAL_ANSWERS {
+            let now = self.now();
+            let err = ProtocolError::new(
+                "batch_too_large",
+                400,
+                format!(
+                    "batch contains {} answers, maximum is {}",
+                    body.answers.len(),
+                    evoremote_protocol::e2::MAX_BATCH_APPROVAL_ANSWERS
+                ),
+                false,
+                json!({
+                    "count": body.answers.len(),
+                    "max_batch_size": evoremote_protocol::e2::MAX_BATCH_APPROVAL_ANSWERS,
+                }),
+            );
+            self.audit_reject_only(
+                &device.tenant_id,
+                device.device_id.as_str(),
+                Some(task_id),
+                None,
+                "approval_batch_answer",
+                &err,
+                now,
+            )?;
+            return Err(err);
+        }
+        let mut results = Vec::with_capacity(body.answers.len());
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+        for (index, item) in body.answers.into_iter().enumerate() {
+            let approval_id = item.approval_id.clone();
+            let single = AnswerApprovalBody {
+                option_id: item.option_id,
+                execution_epoch: item.execution_epoch,
+                attempt_id: item.attempt_id,
+                grant_version: item.grant_version,
+            };
+            match self.answer_approval_with_key(
+                device,
+                task_id,
+                &approval_id,
+                single,
+                Some(&item.idempotency_key),
+            ) {
+                Ok(value) => {
+                    succeeded += 1;
+                    results.push(json!({
+                        "index": index,
+                        "approval_id": approval_id,
+                        "ok": true,
+                        "status": 200,
+                        "response": value,
+                    }));
+                }
+                Err(err) => {
+                    // Persistence failure / blocked authority halts the batch
+                    // immediately (fail-closed; no further mutations attempted).
+                    if err.code == "service_blocked" || err.code == "persistence_failed" {
+                        return Err(err);
+                    }
+                    failed += 1;
+                    results.push(json!({
+                        "index": index,
+                        "approval_id": approval_id,
+                        "ok": false,
+                        "status": err.status,
+                        "code": err.code,
+                        "message": err.message,
+                        "details": err.details,
+                    }));
+                }
+            }
+        }
+        Ok(json!({
+            "task_id": task_id,
+            "total": succeeded + failed,
+            "succeeded": succeeded,
+            "failed": failed,
+            "results": results,
+        }))
     }
 
     pub fn answer_approval(
@@ -5315,6 +5932,7 @@ impl Authority {
                     idempotency_key,
                     &body_value,
                     &error,
+                    Some(&migration.migration_id),
                     now,
                 );
                 self.commit_state(candidate)?;
@@ -5344,6 +5962,7 @@ impl Authority {
                     idempotency_key,
                     &body_value,
                     &error,
+                    Some(&migration.migration_id),
                     now,
                 );
                 self.commit_state(candidate)?;
@@ -5596,6 +6215,7 @@ impl Authority {
             idempotency_key,
             &body_value,
             &response,
+            Some(&migration.migration_id),
             now,
         );
         self.commit_state(candidate)?;
@@ -7079,6 +7699,7 @@ impl Authority {
         key: Option<&IdempotencyKey>,
         body_value: &Value,
         response: &Value,
+        migration_id: Option<&MigrationId>,
         now: u64,
     ) {
         Self::approval_remember_outcome(
@@ -7092,10 +7713,12 @@ impl Authority {
             200,
             None,
             response.clone(),
+            migration_id,
             now,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn approval_remember_rejection(
         candidate: &mut AuthorityState,
         tenant_id: &TenantId,
@@ -7105,6 +7728,7 @@ impl Authority {
         key: Option<&IdempotencyKey>,
         body_value: &Value,
         error: &ProtocolError,
+        migration_id: Option<&MigrationId>,
         now: u64,
     ) {
         Self::approval_remember_outcome(
@@ -7118,10 +7742,12 @@ impl Authority {
             error.status,
             Some(error.code.clone()),
             Self::approval_error_response_body(error),
+            migration_id,
             now,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn approval_remember_outcome(
         candidate: &mut AuthorityState,
         tenant_id: &TenantId,
@@ -7133,6 +7759,7 @@ impl Authority {
         status: u16,
         code: Option<String>,
         body: Value,
+        migration_id: Option<&MigrationId>,
         now: u64,
     ) {
         let Some(key) = key else {
@@ -7152,6 +7779,7 @@ impl Authority {
                 code,
                 body,
                 created_at_unix_ms: now,
+                migration_id: migration_id.cloned(),
             });
     }
 
@@ -7250,7 +7878,7 @@ impl Authority {
                 now,
             );
         }
-        if let Err(error) = approval::validate_grant_scope(&policy.policy, &body.scope) {
+        if let Err(error) = approval::validate_grant_scope(policy.effective(), &body.scope) {
             return self.reject_approval_audited(
                 &device.tenant_id,
                 actor,
@@ -7270,7 +7898,7 @@ impl Authority {
             );
         }
         let max_ttl = policy
-            .policy
+            .effective()
             .grant_policy
             .max_ttl_seconds
             .min(approval::M1_MAX_GRANT_TTL_SECONDS);
@@ -7411,6 +8039,7 @@ impl Authority {
             Some(key),
             &body_value,
             &response,
+            Some(migration_id),
             now,
         );
         self.commit_state(candidate)?;
@@ -7583,6 +8212,7 @@ impl Authority {
             Some(key),
             &body_value,
             &response,
+            Some(migration_id),
             now,
         );
         self.commit_state(candidate)?;
@@ -7797,6 +8427,55 @@ impl Authority {
                 now,
             );
         }
+        let ceiling_application = match self
+            .state
+            .approval_domain
+            .folded_ceiling(&device.tenant_id, &migration.task_id)
+        {
+            Ok(None) => None,
+            Ok(Some(folded)) => match approval::apply_policy_ceiling(&policy, &folded) {
+                Ok(application) => Some((folded, application)),
+                Err(error) => {
+                    return self.reject_approval_audited(
+                        &device.tenant_id,
+                        actor,
+                        Some(&migration.task_id),
+                        Some(migration_id),
+                        "policy_tighten",
+                        "policy_tighten",
+                        &resource_scope,
+                        Some(key),
+                        &body_value,
+                        ProtocolError::conflict_details(
+                            error.detail,
+                            error.message,
+                            json!({"reason": error.detail, "policy_error": error.code}),
+                        ),
+                        now,
+                    );
+                }
+            },
+            Err(error) => {
+                return self.reject_approval_audited(
+                    &device.tenant_id,
+                    actor,
+                    Some(&migration.task_id),
+                    Some(migration_id),
+                    "policy_tighten",
+                    "policy_tighten",
+                    &resource_scope,
+                    Some(key),
+                    &body_value,
+                    ProtocolError::conflict_details(
+                        error.detail,
+                        error.message,
+                        json!({"reason": error.detail, "policy_error": error.code}),
+                    ),
+                    now,
+                );
+            }
+        };
+        let ceiling_report = ceiling_view(ceiling_application.as_ref());
         let committed = matches!(
             migration.phase,
             MigrationPhase::Committed | MigrationPhase::Resumed
@@ -7813,6 +8492,16 @@ impl Authority {
             policy_version: body.policy_version,
             policy_digest: digest.clone(),
             policy,
+            effective_policy: ceiling_application
+                .as_ref()
+                .map(|(_, application)| application.effective_policy.clone()),
+            effective_policy_digest: ceiling_application
+                .as_ref()
+                .map(|(_, application)| application.effective_digest.clone()),
+            ceiling_sources: ceiling_application
+                .as_ref()
+                .map(|(folded, _)| folded.sources.clone())
+                .unwrap_or_default(),
             profile_supports_lease_begin: supports,
             registered_at_unix_ms: now,
         });
@@ -7851,6 +8540,7 @@ impl Authority {
             "tightened": true,
             "policy_version": body.policy_version,
             "policy_digest": digest,
+            "policy_ceiling": ceiling_report,
             "barriers": barriers.iter().map(|barrier| barrier_view(barrier)).collect::<Vec<_>>(),
             "drained": barriers.iter().all(|barrier| barrier.state == approval::BarrierState::Drained),
             "revocation_pending": barriers.iter().any(|barrier| barrier.state == approval::BarrierState::Draining),
@@ -7877,6 +8567,7 @@ impl Authority {
             Some(key),
             &body_value,
             &response,
+            Some(migration_id),
             now,
         );
         self.commit_state(candidate)?;
@@ -8037,6 +8728,7 @@ impl Authority {
                     body.idempotency_key.as_ref(),
                     &body_value,
                     &response,
+                    Some(&migration.migration_id),
                     now,
                 );
                 self.commit_state(candidate)?;
@@ -8064,6 +8756,7 @@ impl Authority {
                     body.idempotency_key.as_ref(),
                     &body_value,
                     &protocol_error,
+                    Some(&migration.migration_id),
                     now,
                 );
                 self.commit_state(candidate)?;
@@ -8226,6 +8919,7 @@ impl Authority {
                     body.idempotency_key.as_ref(),
                     &body_value,
                     &response,
+                    Some(&migration.migration_id),
                     now,
                 );
                 self.commit_state(candidate)?;
@@ -8253,6 +8947,7 @@ impl Authority {
                     body.idempotency_key.as_ref(),
                     &body_value,
                     &protocol_error,
+                    Some(&migration.migration_id),
                     now,
                 );
                 self.commit_state(candidate)?;
@@ -8429,10 +9124,14 @@ impl Authority {
             })
             .cloned()
             .collect();
+        let before_idempotency = candidate.approval_domain.idempotency.len();
+        self.cleanup_approval_idempotency(&mut candidate, now);
+        let idempotency_cleaned = candidate.approval_domain.idempotency.len() != before_idempotency;
         let changed = !expiry_barriers.is_empty()
             || !expired_leases.is_empty()
             || !review_ids.is_empty()
-            || !expired_approvals.is_empty();
+            || !expired_approvals.is_empty()
+            || idempotency_cleaned;
         if changed {
             self.commit_state(candidate)?;
         }
@@ -8454,6 +9153,27 @@ fn approval_protocol_error(error: approval::ApprovalError) -> ProtocolError {
         error.message,
         json!({"reason": error.reason}),
     )
+}
+
+/// Wire view of how the server-side policy ceiling affected an accepted
+/// policy (docs/17 §3.3 step 5 "注明来源").
+fn ceiling_view(
+    application: Option<&(approval::FoldedCeiling, approval::CeilingApplication)>,
+) -> Value {
+    match application {
+        None => json!({
+            "applied": false,
+            "sources": [],
+            "tightened_by": [],
+            "effective_policy_digest": Value::Null,
+        }),
+        Some((folded, application)) => json!({
+            "applied": true,
+            "sources": folded.sources,
+            "tightened_by": application.tightened_by,
+            "effective_policy_digest": application.effective_digest,
+        }),
+    }
 }
 
 fn grant_view(grant: &approval::GrantRecord) -> Value {
