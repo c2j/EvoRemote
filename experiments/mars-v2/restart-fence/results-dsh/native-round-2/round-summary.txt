@@ -1,0 +1,15 @@
+order=standard
+repo_head=fb0a35242d2bdfe4c81a050b13aa5deb2b318c13
+node=v22.21.1
+started_at=2027-01-02T01:14:31,341623764+08:00
+uname=Linux 6.8.0-149-generic x86_64
+fstype=ext4
+primitives exit_code=0 at=2027-01-02T01:14:31,427474999+08:00
+old-handle exit_code=0 at=2027-01-02T01:14:31,612783112+08:00
+old-handle-post-exit exit_code=0 at=2027-01-02T01:14:31,707377935+08:00
+setup exit_code=0 at=2027-01-02T01:14:31,803499387+08:00
+restart-holder spawn exit_code=0 at=2027-01-02T01:14:32,010873404+08:00 holder_pid=645757
+handoff exit_code=0 at=2027-01-02T01:14:32,110467813+08:00
+holder_pid=645757 kill_at=2027-01-02T01:14:32,111953513+08:00
+verify exit_code=0 at=2027-01-02T01:14:32,217463210+08:00
+finished_at=2027-01-02T01:14:32,218769531+08:00

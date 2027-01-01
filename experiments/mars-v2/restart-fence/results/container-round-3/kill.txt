@@ -1,0 +1,3 @@
+setup_pid=614724
+docker_wait_rc=0
+killed_at=2027-01-02T01:07:07,210755712+08:00

@@ -1,0 +1,458 @@
+[
+  {
+    "attempt_id": "rst-src-attempt",
+    "event_id": "evt_1",
+    "execution_epoch": 1,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "migration_id": "rst-mig",
+      "phase": "preparing"
+    },
+    "sequence": 1,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "migration_created"
+  },
+  {
+    "attempt_id": "rst-src-attempt",
+    "event_id": "evt_2",
+    "execution_epoch": 1,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "migration_id": "rst-mig"
+    },
+    "sequence": 2,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "validated_ready"
+  },
+  {
+    "attempt_id": "rst-src-attempt",
+    "event_id": "evt_3",
+    "execution_epoch": 1,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "grant": {
+        "expires_at_unix_ms": 1700003600000,
+        "grant_id": "grant_3f7ecbcfb25ae487341eea02a56ddb64",
+        "grant_version": 1,
+        "issued_at_unix_ms": 1700000000000,
+        "issued_by": "user-a",
+        "migration_id": "rst-mig",
+        "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78",
+        "policy_version": 7,
+        "redeemed_at_unix_ms": null,
+        "redeemed_attempt_id": null,
+        "redeemed_epoch": null,
+        "scope": [
+          {
+            "logical_path_prefix": null,
+            "tool_class": "terminal"
+          }
+        ],
+        "state": "issued",
+        "task_id": "rst-task",
+        "tenant_id": "tenant-a",
+        "terminal_reason": null
+      },
+      "migration_id": "rst-mig"
+    },
+    "sequence": 3,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "grant_issued"
+  },
+  {
+    "attempt_id": "rst-src-attempt",
+    "event_id": "evt_4",
+    "execution_epoch": 1,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "fenced_epoch": 1,
+      "migration_id": "rst-mig"
+    },
+    "sequence": 4,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "source_released"
+  },
+  {
+    "attempt_id": "rst-tgt-attempt",
+    "event_id": "evt_5",
+    "execution_epoch": 2,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "attempt_id": "rst-tgt-attempt",
+      "execution_epoch": 2,
+      "grant_id": "grant_3f7ecbcfb25ae487341eea02a56ddb64",
+      "grant_version": 1,
+      "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78"
+    },
+    "sequence": 5,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "grant_redeemed"
+  },
+  {
+    "attempt_id": "rst-tgt-attempt",
+    "event_id": "evt_6",
+    "execution_epoch": 2,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "migration_id": "rst-mig",
+      "new_epoch": 2,
+      "old_epoch": 1,
+      "owner": {
+        "attempt_id": "rst-tgt-attempt",
+        "execution_epoch": 2,
+        "kind": "remote_runner",
+        "runner_id": "rst-target"
+      },
+      "start_intent_id": "intent_260643638f73665b1fbb98a0878bbe02"
+    },
+    "sequence": 6,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "execution_committed"
+  },
+  {
+    "attempt_id": "rst-tgt-attempt",
+    "event_id": "evt_7",
+    "execution_epoch": 2,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "sessionId": "ses-rst-one",
+      "update": {
+        "replayed": true,
+        "sessionUpdate": "session_replayed"
+      }
+    },
+    "sequence": 7,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "session_update"
+  },
+  {
+    "attempt_id": "rst-tgt-attempt",
+    "event_id": "evt_8",
+    "execution_epoch": 2,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "intent_id": "intent_260643638f73665b1fbb98a0878bbe02",
+      "migration_id": "rst-mig"
+    },
+    "sequence": 8,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "execution_resumed"
+  },
+  {
+    "attempt_id": "rst-tgt-attempt",
+    "event_id": "evt_9",
+    "execution_epoch": 2,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "attempt_id": "rst-tgt-attempt",
+      "execution_epoch": 2,
+      "intent_id": "intent_260643638f73665b1fbb98a0878bbe02",
+      "migration_id": "rst-mig",
+      "platform_instance_id": "rst-platform",
+      "session_id": "ses-rst-one",
+      "workspace": "/tmp/evoremote-e3-restart-probe-601763-1-1798823059736365218/runner-state/workspaces/ws-f0c21f2c9b677a0c"
+    },
+    "sequence": 9,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "attempt_started"
+  },
+  {
+    "attempt_id": "rst-tgt-attempt",
+    "event_id": "evt_10",
+    "execution_epoch": 2,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "mode": "session/load",
+      "replayed": false,
+      "restore_mode": "package_import_plus_session_load",
+      "session_id": "ses-rst-one",
+      "session_package_path": "/tmp/evoremote-e3-restart-probe-601763-1-1798823059736365218/runner-state/sessions/session-a8afc3fbe86d3d7728a0231e3e34e87fdd50182ca30e3ef31418e91d9d259113.json"
+    },
+    "sequence": 10,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "session_resumed"
+  },
+  {
+    "attempt_id": "rst-tgt-attempt",
+    "event_id": "evt_11",
+    "execution_epoch": 2,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "artifact_hashes": {
+        "prebuilt.txt": "sha256:f73c4551629fdaf665aad4baeb7a808af8d23d2fd705e067c5d2623e0b826c62"
+      },
+      "missing": 0,
+      "rebuilt": 1,
+      "session_digest": "sha256:117f04203de142b069dbc4ff748ad8fd04d27675646238cbff47ddeb222fc1a8",
+      "session_id": "ses-rst-one",
+      "snapshot_files": [
+        "notes.txt"
+      ],
+      "workspace_digest": "sha256:8d3ce4546954caf7cae78442bb0629e1f1f186898fbe61bc34c5de7dd1713c76"
+    },
+    "sequence": 11,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "restore_completed"
+  },
+  {
+    "attempt_id": "rst-tgt-attempt",
+    "event_id": "evt_12",
+    "execution_epoch": 2,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "bytes": 15,
+      "operation": "fs_write",
+      "operation_id": "op-2-1",
+      "path": "result.txt",
+      "sha256": "sha256:24f6f1f40b058e4d3f5dacb4dd0bceb7704255ae14fb7cf2dae4b9b402ca26f9"
+    },
+    "sequence": 12,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "fs_write"
+  },
+  {
+    "attempt_id": "rst-tgt-attempt",
+    "event_id": "evt_13",
+    "execution_epoch": 2,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "command": "sh",
+      "operation_id": "op-2-2",
+      "pgid": 601790,
+      "pid": 601790,
+      "terminal_id": "term-14977c45-1"
+    },
+    "sequence": 13,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "terminal_spawned"
+  },
+  {
+    "attempt_id": "rst-tgt-attempt",
+    "event_id": "evt_14",
+    "execution_epoch": 2,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "exit": {
+        "exit_code": 0
+      },
+      "operation_id": "op-2-2",
+      "terminal_id": "term-14977c45-1"
+    },
+    "sequence": 14,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "terminal_exit"
+  },
+  {
+    "attempt_id": "rst-tgt-attempt",
+    "event_id": "evt_15",
+    "execution_epoch": 2,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "sessionId": "ses-rst-one",
+      "update": {
+        "content": {
+          "text": "completed terminal_output=terminal-ok",
+          "type": "text"
+        },
+        "sessionUpdate": "agent_message_chunk"
+      }
+    },
+    "sequence": 15,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "session_update"
+  },
+  {
+    "attempt_id": "rst-tgt-attempt",
+    "event_id": "evt_16",
+    "execution_epoch": 2,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "stop_reason": "end_turn",
+      "updates": 1
+    },
+    "sequence": 16,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "session_prompt_completed"
+  },
+  {
+    "attempt_id": "rst-tgt-attempt",
+    "event_id": "evt_17",
+    "execution_epoch": 2,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "result": {
+        "artifacts": {
+          "notes.txt": "sha256:000cb139939e4f7e757f4ceda42e28ed824252d7aae0ea6fe0e7db4e3fe6a34d",
+          "prebuilt.txt": "sha256:f73c4551629fdaf665aad4baeb7a808af8d23d2fd705e067c5d2623e0b826c62",
+          "result.txt": "sha256:2b75bd610ee3ba55c204f09014e6fc3c85f840ff2bcfec669d0df451f404feea"
+        },
+        "attempt_id": "rst-tgt-attempt",
+        "completed_at_unix_ms": 1700000000000,
+        "execution_epoch": 2,
+        "session_id": "ses-rst-one",
+        "workspace": "/tmp/evoremote-e3-restart-probe-601763-1-1798823059736365218/runner-state/workspaces/ws-f0c21f2c9b677a0c",
+        "workspace_digest": "sha256:a970f59cb8165b2fd523736dbb58992650a6b539fb9d7dd09487e82c2fc368ad"
+      },
+      "runtime_state": "stopped",
+      "terminal_stop_evidences": []
+    },
+    "sequence": 17,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "attempt_completed"
+  },
+  {
+    "attempt_id": "rst-tgt-attempt",
+    "event_id": "evt_18",
+    "execution_epoch": 2,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "migration_id": "rv-rst-mig"
+    },
+    "sequence": 18,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "reverse_migration_created"
+  },
+  {
+    "attempt_id": "rst-tgt-attempt",
+    "event_id": "evt_19",
+    "execution_epoch": 2,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "migration_id": "rv-rst-mig"
+    },
+    "sequence": 19,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "validated_ready"
+  },
+  {
+    "attempt_id": "rst-tgt-attempt",
+    "event_id": "evt_20",
+    "execution_epoch": 2,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "grant": {
+        "expires_at_unix_ms": 1700003600000,
+        "grant_id": "grant_d45e8297d04a216852e5a494c2f5eba5",
+        "grant_version": 1,
+        "issued_at_unix_ms": 1700000000000,
+        "issued_by": "user-a",
+        "migration_id": "rv-rst-mig",
+        "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78",
+        "policy_version": 7,
+        "redeemed_at_unix_ms": null,
+        "redeemed_attempt_id": null,
+        "redeemed_epoch": null,
+        "scope": [
+          {
+            "logical_path_prefix": null,
+            "tool_class": "terminal"
+          }
+        ],
+        "state": "issued",
+        "task_id": "rst-task",
+        "tenant_id": "tenant-a",
+        "terminal_reason": null
+      },
+      "migration_id": "rv-rst-mig"
+    },
+    "sequence": 20,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "grant_issued"
+  },
+  {
+    "attempt_id": "rst-tgt-attempt",
+    "event_id": "evt_21",
+    "execution_epoch": 2,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "fenced_epoch": 2,
+      "migration_id": "rv-rst-mig"
+    },
+    "sequence": 21,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "source_released"
+  },
+  {
+    "attempt_id": "rv-rst-desk-attempt",
+    "event_id": "evt_22",
+    "execution_epoch": 3,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "attempt_id": "rv-rst-desk-attempt",
+      "execution_epoch": 3,
+      "grant_id": "grant_d45e8297d04a216852e5a494c2f5eba5",
+      "grant_version": 1,
+      "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78"
+    },
+    "sequence": 22,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "grant_redeemed"
+  },
+  {
+    "attempt_id": "rv-rst-desk-attempt",
+    "event_id": "evt_23",
+    "execution_epoch": 3,
+    "execution_id": "rst-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "migration_id": "rv-rst-mig",
+      "new_epoch": 3,
+      "old_epoch": 2,
+      "owner": {
+        "attempt_id": "rv-rst-desk-attempt",
+        "execution_epoch": 3,
+        "kind": "local_runner",
+        "runner_id": "rv-rst-desk-runner"
+      },
+      "start_intent_id": "intent_e38f1bb820e7f6a2c1109e600ee4b200"
+    },
+    "sequence": 23,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "type": "execution_committed"
+  }
+]

@@ -415,6 +415,100 @@ fn replay_rejections(
     }
 }
 
+fn evidence_dir() -> Option<String> {
+    env_var("EV_M1_PROBE_EVIDENCE_DIR")
+}
+
+fn write_evidence_file(dir: &Path, name: &str, bytes: &[u8]) {
+    let tmp = dir.join(format!("{name}.tmp"));
+    fs::write(&tmp, bytes).expect("write evidence tmp");
+    fs::rename(&tmp, dir.join(name)).expect("publish evidence");
+}
+
+/// Dump one probe phase to `EV_M1_PROBE_EVIDENCE_DIR` so real-machine runs
+/// keep raw rejection evidence on disk: the replay report (response codes),
+/// the full audit trail, the task view, the task event stream, the persisted
+/// authority hash, and wall-clock metadata. No-op without the env var, so
+/// normal `cargo test` behavior is unchanged.
+fn dump_probe_evidence(
+    evidence_root: &str,
+    tag: &str,
+    addr: SocketAddr,
+    flow: &Flow,
+    data_path: &Path,
+    report: &Value,
+) {
+    let dir = PathBuf::from(evidence_root);
+    fs::create_dir_all(&dir).expect("create evidence dir");
+    let wall_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("wall clock")
+        .as_millis();
+    write_evidence_file(
+        &dir,
+        &format!("{tag}-replay-report.json"),
+        &serde_json::to_vec_pretty(report).expect("serialize replay report"),
+    );
+    write_evidence_file(
+        &dir,
+        &format!("{tag}-audit.json"),
+        &serde_json::to_vec_pretty(&get_audit(addr)).expect("serialize audit"),
+    );
+    let task = get_task(addr, &flow.task_id);
+    write_evidence_file(
+        &dir,
+        &format!("{tag}-task.json"),
+        &serde_json::to_vec_pretty(&task.json).expect("serialize task"),
+    );
+    write_evidence_file(
+        &dir,
+        &format!("{tag}-task-events.json"),
+        &serde_json::to_vec_pretty(&task_events(addr, &flow.task_id)).expect("serialize events"),
+    );
+    if let Ok(bytes) = fs::read(data_path) {
+        write_evidence_file(
+            &dir,
+            &format!("{tag}-authority-sha256.txt"),
+            format!("{}\n", sha256_prefixed(&bytes)).as_bytes(),
+        );
+    }
+    let meta = json!({
+        "tag": tag,
+        "wall_clock_unix_ms": wall_ms,
+        "controller_addr": addr.to_string(),
+        "test_pid": std::process::id(),
+    });
+    write_evidence_file(
+        &dir,
+        &format!("{tag}-meta.json"),
+        &serde_json::to_vec_pretty(&meta).expect("serialize meta"),
+    );
+    println!(
+        "M1_RESTART_PROBE_EVIDENCE tag={tag} dir={}",
+        dir.display()
+    );
+}
+
+fn dump_setup_summary(
+    evidence_root: &str,
+    tag: &str,
+    addr: SocketAddr,
+    setup: &ProbeSetup,
+    data_path: &Path,
+) {
+    let summary = json!({
+        "task_id": setup.flow.task_id,
+        "migration_id": setup.flow.migration_id,
+        "reverse_migration_id": setup.reverse_migration_id,
+        "forward_intent_id": setup.forward_intent_id,
+        "runner_effects_count": setup.runner_effects_count,
+        "runner_attempt_state": setup.runner_attempt_state,
+        "pre_restart_audit": setup.pre_restart_audit,
+        "authority_sha256_after_reverse": setup.authority_sha256_after_reverse,
+    });
+    dump_probe_evidence(evidence_root, tag, addr, &setup.flow, data_path, &summary);
+}
+
 fn run_runner_child(
     addr: SocketAddr,
     flow: &Flow,
@@ -638,6 +732,9 @@ fn m1_restart_probe_controller_kill9_and_runner_process_restart() {
     let first_pid = first.pid();
     let state_dir = env.dir.join("runner-state");
     let setup = setup_reverse_committed(addr, &env, &state_dir, "rst");
+    if let Some(root) = evidence_dir() {
+        dump_setup_summary(&root, "setup", addr, &setup, &env.data_path());
+    }
 
     // Form 1: controller daemon killed with SIGKILL and restarted on the same
     // persisted authority path; old process id and all old memory are gone.
@@ -666,6 +763,16 @@ fn m1_restart_probe_controller_kill9_and_runner_process_restart() {
     assert_eq!(form1.active_fenced_epochs, json!([1, 2]));
     assert!(form1.pre_restart_audit_persisted);
     assert!(form1.old_epoch_event_absent);
+    if let Some(root) = evidence_dir() {
+        dump_probe_evidence(
+            &root,
+            "form1",
+            addr_after_restart,
+            &setup.flow,
+            &env.data_path(),
+            &serde_json::to_value(&form1).expect("serialize form1 report"),
+        );
+    }
 
     // Form 2: Runner process restart from the persistent state directory.
     let child = run_runner_child(
@@ -707,6 +814,337 @@ fn m1_restart_probe_controller_kill9_and_runner_process_restart() {
     assert_eq!(form2.active_fenced_epochs, json!([1, 2]));
     assert!(form2.pre_restart_audit_persisted);
     assert!(form2.old_epoch_event_absent);
+    if let Some(root) = evidence_dir() {
+        write_evidence_file(
+            &PathBuf::from(&root),
+            "form2-runner-child.json",
+            &serde_json::to_vec_pretty(&child).expect("serialize form2 runner child"),
+        );
+        dump_probe_evidence(
+            &root,
+            "form2",
+            addr_after_restart,
+            &setup.flow,
+            &env.data_path(),
+            &serde_json::to_value(&form2).expect("serialize form2 report"),
+        );
+    }
+    second.stop();
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct AliveTokenReplayReport {
+    old_token_freeze_report_status: u16,
+    old_token_freeze_report_code: String,
+    claim_status: u16,
+    claim_code: String,
+    ack_status: u16,
+    ack_code: String,
+    dispatch_status: u16,
+    dispatch_code: String,
+    event_status: u16,
+    event_code: String,
+    cancel_status_status: u16,
+    cancel_status_code: String,
+    reconcile_status: u16,
+    reconcile_code: String,
+    forward_credential_status: u16,
+    forward_credential_code: String,
+    reverse_credential_status: u16,
+    reverse_credential_code: String,
+    task_execution_epoch: u64,
+    active_fenced_epochs: Value,
+    pre_restart_audit_persisted: bool,
+    old_epoch_event_absent: bool,
+}
+
+/// Mixed-order phase A: the controller was never restarted, so the original
+/// runner credential is still valid (incarnation unchanged). Old-epoch start
+/// messages and write requests must still be rejected by the persistent epoch
+/// fence, and consumed credentials must stay consumed. Anchors that the
+/// rejection authority is the fence, not credential invalidity.
+fn alive_token_epoch_rejections(
+    addr: SocketAddr,
+    flow: &Flow,
+    setup: &ProbeSetup,
+    tag: &str,
+) -> AliveTokenReplayReport {
+    let old_token = flow.target_token.clone();
+    // The old credential itself is alive: freeze report stays readable.
+    let old_freeze = internal_get(
+        addr,
+        &old_token,
+        &format!("/internal/runners/{}/freeze-report", flow.target_runner_id),
+    );
+    old_freeze.assert_ok();
+
+    let claim = claim_start_req(
+        addr,
+        &old_token,
+        &flow.target_runner_id,
+        &flow.migration_id,
+        2,
+        &flow.target_attempt_id,
+        &flow.platform_instance_id,
+    );
+    claim.assert_error(409, "epoch_fenced");
+    let ack = ack_start_req(
+        addr,
+        &old_token,
+        &flow.target_runner_id,
+        &flow.migration_id,
+        &setup.forward_intent_id,
+        2,
+        &flow.target_attempt_id,
+        &flow.platform_instance_id,
+        true,
+    );
+    ack.assert_error(409, "epoch_fenced");
+    let dispatch = dispatch_req(
+        addr,
+        &old_token,
+        &flow.target_runner_id,
+        &flow.task_id,
+        &flow.target_attempt_id,
+        &flow.platform_instance_id,
+        2,
+        &format!("op-alive-token-{tag}"),
+        "terminal_command",
+    );
+    dispatch.assert_error(409, "epoch_fenced");
+    let event_type = format!("old_epoch_alive_token_{tag}");
+    let event = internal_post(
+        addr,
+        &old_token,
+        &format!("/internal/runners/{}/events", flow.target_runner_id),
+        json!({
+            "task_id": flow.task_id,
+            "execution_id": flow.execution_id,
+            "attempt_id": flow.target_attempt_id,
+            "execution_epoch": 2,
+            "event_type": event_type,
+            "payload": {"late": true},
+        }),
+    );
+    event.assert_error(409, "epoch_fenced");
+    let cancel = internal_post(
+        addr,
+        &old_token,
+        &format!("/internal/runners/{}/cancel-status", flow.target_runner_id),
+        json!({
+            "task_id": flow.task_id,
+            "execution_epoch": 2,
+            "attempt_id": flow.target_attempt_id,
+            "status": "acknowledged",
+        }),
+    );
+    cancel.assert_error(409, "epoch_fenced");
+    let reconcile = reconcile_req(
+        addr,
+        &old_token,
+        &flow.target_runner_id,
+        &flow.task_id,
+        &flow.target_attempt_id,
+        &flow.platform_instance_id,
+        2,
+    );
+    reconcile.assert_error(409, "epoch_fenced");
+
+    let forward_replay = post_control(
+        addr,
+        DEVICE_TOKEN,
+        &format!("/v1/migrations/{}/commit", flow.migration_id),
+        control_envelope(
+            json!({"ready_credential": flow.ready_credential}),
+            Some(&format!("replay-forward-alive-{tag}")),
+            None,
+            None,
+            None,
+        ),
+    );
+    forward_replay.assert_error(409, "credential_replayed");
+    let reverse_replay = post_control(
+        addr,
+        DEVICE_TOKEN,
+        &format!("/v1/migrations/{}/commit", setup.reverse_migration_id),
+        control_envelope(
+            json!({"ready_credential": setup.reverse_credential}),
+            Some(&format!("replay-reverse-alive-{tag}")),
+            None,
+            None,
+            None,
+        ),
+    );
+    reverse_replay.assert_error(409, "credential_replayed");
+
+    let task = get_task(addr, &flow.task_id);
+    task.assert_ok();
+    let task_execution_epoch = task.json["task"]["execution_epoch"]
+        .as_u64()
+        .expect("task epoch");
+    let active_fenced_epochs = task.json["task"]["active_fenced_epochs"].clone();
+    assert_eq!(task_execution_epoch, 3);
+    assert_eq!(active_fenced_epochs, json!([1, 2]));
+    let audit = get_audit(addr);
+    let pre_restart_audit_persisted = audit
+        .iter()
+        .any(|record| record == &setup.pre_restart_audit);
+    assert!(
+        pre_restart_audit_persisted,
+        "pre-restart commit audit must be present without any restart"
+    );
+    for (operation, outcome) in [
+        ("claim_start", "rejected:epoch_fenced"),
+        ("ack_start", "rejected:epoch_fenced"),
+        ("dispatch", "rejected:epoch_fenced"),
+        ("report_event", "rejected:epoch_fenced"),
+        ("report_cancel_status", "rejected:epoch_fenced"),
+        ("reconcile", "rejected:epoch_fenced"),
+    ] {
+        assert!(
+            audit_has(addr, operation, outcome),
+            "missing alive-token audit {operation} {outcome}"
+        );
+    }
+    let events = task_events(addr, &flow.task_id);
+    let old_epoch_event_absent = !events
+        .iter()
+        .any(|record| record["type"] == event_type || record.to_string().contains(&event_type));
+    assert!(
+        old_epoch_event_absent,
+        "old epoch event must not enter task stream while the controller is up"
+    );
+
+    AliveTokenReplayReport {
+        old_token_freeze_report_status: old_freeze.status,
+        old_token_freeze_report_code: old_freeze.code().to_owned(),
+        claim_status: claim.status,
+        claim_code: claim.code().to_owned(),
+        ack_status: ack.status,
+        ack_code: ack.code().to_owned(),
+        dispatch_status: dispatch.status,
+        dispatch_code: dispatch.code().to_owned(),
+        event_status: event.status,
+        event_code: event.code().to_owned(),
+        cancel_status_status: cancel.status,
+        cancel_status_code: cancel.code().to_owned(),
+        reconcile_status: reconcile.status,
+        reconcile_code: reconcile.code().to_owned(),
+        forward_credential_status: forward_replay.status,
+        forward_credential_code: forward_replay.code().to_owned(),
+        reverse_credential_status: reverse_replay.status,
+        reverse_credential_code: reverse_replay.code().to_owned(),
+        task_execution_epoch,
+        active_fenced_epochs,
+        pre_restart_audit_persisted,
+        old_epoch_event_absent,
+    }
+}
+
+/// Mixed restart order for the persistent fence probe: the Runner process
+/// restarts from its persisted state directory and replays the old epoch
+/// start while the original controller is still alive (form 2 first); only
+/// afterwards is the controller daemon SIGKILLed and restarted (form 1).
+/// Old-epoch traffic must be rejected at both points, the old runner
+/// credential must be rejected only after the incarnation rotates, and the
+/// authoritative state must stay unchanged across both phases.
+#[test]
+fn m1_restart_probe_mixed_order_form2_then_form1() {
+    let env = TestEnv::new("restart-probe-mixed");
+    fs::create_dir_all(&env.dir).expect("create test dir");
+    let clock_ms = env.now();
+    let port_file_1 = env.dir.join("controller-port-1.txt");
+    let (mut first, addr) = ControllerChild::spawn(&env.data_path(), &port_file_1, clock_ms);
+    let first_pid = first.pid();
+    let state_dir = env.dir.join("runner-state");
+    let setup = setup_reverse_committed(addr, &env, &state_dir, "mxo");
+    if let Some(root) = evidence_dir() {
+        dump_setup_summary(&root, "mixed-setup", addr, &setup, &env.data_path());
+    }
+
+    // Phase A (form 2 first): runner process restart against the live
+    // controller, replaying the old epoch start with the original token.
+    let original_token = setup.flow.target_token.clone();
+    let child = run_runner_child(
+        addr,
+        &setup.flow,
+        Path::new(&setup.state_dir),
+        &original_token,
+        clock_ms,
+        &env.dir,
+        "mixed-a",
+    );
+    assert_eq!(
+        child.rejected_code.as_deref(),
+        Some("epoch_fenced"),
+        "runner child result={child:?}"
+    );
+    assert!(child.frozen, "runner child must latch frozen: {child:?}");
+    assert_eq!(child.effects, setup.runner_effects_count, "{child:?}");
+    assert_eq!(
+        child.attempt_state.as_deref(),
+        Some(setup.runner_attempt_state.as_str()),
+        "{child:?}"
+    );
+    assert_eq!(
+        child.freeze_reason.as_deref(),
+        Some("controller_epoch_fenced"),
+        "{child:?}"
+    );
+    let phase_a = alive_token_epoch_rejections(addr, &setup.flow, &setup, "mixed-a");
+    if let Some(root) = evidence_dir() {
+        write_evidence_file(
+            &PathBuf::from(&root),
+            "mixed-a-runner-child.json",
+            &serde_json::to_vec_pretty(&child).expect("serialize mixed runner child"),
+        );
+        dump_probe_evidence(
+            &root,
+            "mixed-a",
+            addr,
+            &setup.flow,
+            &env.data_path(),
+            &serde_json::to_value(&phase_a).expect("serialize phase a"),
+        );
+    }
+
+    // Phase B (form 1 after): SIGKILL the controller daemon, restart it on
+    // the same persisted authority path, and replay with the rotated token.
+    first.kill9_and_wait();
+    let port_file_2 = env.dir.join("controller-port-2.txt");
+    let (mut second, addr_after_restart) =
+        ControllerChild::spawn(&env.data_path(), &port_file_2, clock_ms);
+    assert_ne!(
+        first_pid,
+        second.pid(),
+        "controller restart must use a new process"
+    );
+    let old_token = setup.flow.target_token.clone();
+    let new_token = register_runner(addr_after_restart, &setup.flow.target_runner_id);
+    assert_ne!(new_token, old_token);
+    let phase_b = replay_rejections(
+        addr_after_restart,
+        &setup.flow,
+        &setup,
+        &old_token,
+        &new_token,
+        true,
+        "mixed-b",
+    );
+    assert_eq!(phase_b.task_execution_epoch, 3);
+    assert_eq!(phase_b.active_fenced_epochs, json!([1, 2]));
+    assert!(phase_b.pre_restart_audit_persisted);
+    assert!(phase_b.old_epoch_event_absent);
+    if let Some(root) = evidence_dir() {
+        dump_probe_evidence(
+            &root,
+            "mixed-b",
+            addr_after_restart,
+            &setup.flow,
+            &env.data_path(),
+            &serde_json::to_value(&phase_b).expect("serialize phase b"),
+        );
+    }
     second.stop();
 }
 

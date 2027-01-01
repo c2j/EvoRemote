@@ -1,0 +1,27 @@
+{
+  "task": {
+    "active_fenced_epochs": [
+      1,
+      2
+    ],
+    "cancel_state": null,
+    "current_attempt": "rv-rst-desk-attempt",
+    "execution_epoch": 3,
+    "execution_id": "rst-exec",
+    "latest_migration_id": "rv-rst-mig",
+    "owner": {
+      "attempt_id": "rv-rst-desk-attempt",
+      "execution_epoch": 3,
+      "kind": "local_runner",
+      "runner_id": "rv-rst-desk-runner"
+    },
+    "phase": "committed",
+    "platform_instance_id": "rv-rst-desk-platform",
+    "start_intent_id": "intent_e38f1bb820e7f6a2c1109e600ee4b200",
+    "start_state": "issued",
+    "state_version": 7,
+    "stream_epoch": "stream_004a41ac13a4995f",
+    "task_id": "rst-task",
+    "tenant_id": "tenant-a"
+  }
+}

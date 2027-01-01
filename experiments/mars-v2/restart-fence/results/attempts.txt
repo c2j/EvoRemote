@@ -1,0 +1,3 @@
+== attempts (environment issues diagnosed and fixed before the recorded rounds ==
+attempt A (2027-01-02 ~01:05): container rounds 1-3 failed — docker containers ran as root and the probe's 0600/0700 state files in the mounted volume became root-owned, unreadable/uncleanable for the non-root host user c2j; rounds 2-3 additionally failed rm -rf cleanup of root-owned leftovers. Fix: run build/setup/replay containers with --user $(id -u):$(id -g) and clean root-owned leftovers via an explicit-path container helper.
+attempt B (2027-01-02 ~01:06): container rounds 1-3 failed with docker exit 125 — a relative evidence-dir argument was interpreted as a volume name. Fix: the v2 script now canonicalizes the evidence dir to an absolute path.

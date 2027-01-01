@@ -1,0 +1,27 @@
+{
+  "ack_code": "epoch_fenced",
+  "ack_status": 409,
+  "active_fenced_epochs": [
+    1,
+    2
+  ],
+  "cancel_status_code": "epoch_fenced",
+  "cancel_status_status": 409,
+  "claim_code": "epoch_fenced",
+  "claim_status": 409,
+  "dispatch_code": "epoch_fenced",
+  "dispatch_status": 409,
+  "event_code": "epoch_fenced",
+  "event_status": 409,
+  "forward_credential_code": "credential_replayed",
+  "forward_credential_status": 409,
+  "old_epoch_event_absent": true,
+  "old_token_freeze_report_code": "<no-code>",
+  "old_token_freeze_report_status": 200,
+  "pre_restart_audit_persisted": true,
+  "reconcile_code": "epoch_fenced",
+  "reconcile_status": 409,
+  "reverse_credential_code": "credential_replayed",
+  "reverse_credential_status": 409,
+  "task_execution_epoch": 3
+}

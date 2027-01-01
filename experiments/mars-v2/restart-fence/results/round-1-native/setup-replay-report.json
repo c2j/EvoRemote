@@ -1,0 +1,20 @@
+{
+  "authority_sha256_after_reverse": "sha256:0c15a3dcca21f2ee2cd7973c61bf32b3b8515367f9ef34d898eb8478aef01086",
+  "forward_intent_id": "intent_2153fedc03e274395ff64813282a3c15",
+  "migration_id": "rst-mig",
+  "pre_restart_audit": {
+    "actor": "user-a",
+    "detail": "execution right committed: epoch 2 -> 3",
+    "migration_id": "rv-rst-mig",
+    "occurred_at_unix_ms": 1700000000000,
+    "operation": "commit",
+    "outcome": "applied",
+    "sequence": 46,
+    "task_id": "rst-task",
+    "tenant_id": "tenant-a"
+  },
+  "reverse_migration_id": "rv-rst-mig",
+  "runner_attempt_state": "Stopped",
+  "runner_effects_count": 2,
+  "task_id": "rst-task"
+}

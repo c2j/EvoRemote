@@ -1,0 +1,13 @@
+== mars-v2 evoremote restart-fence environment ==
+2027-01-02T01:04:18,661315892+08:00
+Linux Mars 6.8.0-149-generic #149~22.04.1-Ubuntu SMP PREEMPT_DYNAMIC Wed Oct 28 20:58:45 UTC  x86_64 x86_64 x86_64 GNU/Linux
+NAME="Ubuntu"
+VERSION="22.04.5 LTS (Jammy Jellyfish)"
+/dev/nvme0n1p2  457G  405G   29G   94% /
+Docker version 29.10.2, build 57d3ebd
+image=sha256:ebce98b29fb064810805330c1ba7f7c1595169682f6244962e80602eefbbf2a7 arch=amd64 created=2026-12-20T13:45:22.756744449+08:00
+rustc 1.97.1 (8bab26f4f 2026-07-14)
+cargo 1.97.1 (c980f4866 2026-06-30)
+575efd3442ab15ccb5a5ac07ea8c86ac1ea8cb5f
+575efd3 feat(controller): M2 hardening - batch approvals, policy ceiling, idempotency cleanup, failure alerts (M2-Controller) (#27)
+kernel_ext4: ext4

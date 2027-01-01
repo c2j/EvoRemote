@@ -1,0 +1,10 @@
+== mars-v2 evoremote restart-fence summary ==
+2027-01-02T01:15:17,961976116+08:00
+PASS round-1-native
+PASS round-2-native
+PASS round-3-mixed-native
+PASS container-round-1
+PASS container-round-2
+PASS container-round-3
+
+note: two earlier container-round attempts failed for probe-harness environment reasons (root-owned volume files, relative evidence path); root causes, fixes and final clean rerun recorded in attempts.txt — the recorded rounds above are the post-fix runs.

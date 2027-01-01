@@ -1,0 +1,16 @@
+== dsh environment ==
+2027-01-02T01:14:56,865796147+08:00
+Linux Mars 6.8.0-149-generic #149~22.04.1-Ubuntu SMP PREEMPT_DYNAMIC Wed Oct 28 20:58:45 UTC  x86_64 x86_64 x86_64 GNU/Linux
+v12.22.9
+node_path=/home/c2j/.nvm/versions/node/v22.21.1
+NAME="Ubuntu"
+VERSION="22.04.5 LTS (Jammy Jellyfish)"
+pnpm=11.28.5 via corepack
+repo=git@github.com:c2j/deepseek-harness.git default branch master
+fb0a35242d Merge pull request #2 from c2j/c2j/dsh-container-probe
+Docker version 29.10.2, build 57d3ebd
+== pnpm install tail ==
+. postinstall: sync hooks: ✔️(pre-push, pre-merge-commit, pre-commit)
+. postinstall: Done
+Done in 10m 3.1s using pnpm v11.28.5
+PNPM_INSTALL_EXIT=0
