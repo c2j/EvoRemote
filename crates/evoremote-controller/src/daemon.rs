@@ -708,22 +708,27 @@ fn query_params(target: &str) -> HashMap<String, String> {
         .collect()
 }
 
+/// Single 401 message for every caller that fails operator admin
+/// authentication. Whether admin tokens are configured, whether a bearer
+/// credential was presented at all, and whether the presented one is known
+/// are deliberately indistinguishable to the caller (no configuration-state
+/// oracle; r2 Minor-R2-10 closed the missing-header case).
+const ADMIN_AUTH_DENIED: &str = "unknown operator admin credential";
+
 fn authenticate_admin(
     headers: &HashMap<String, String>,
     admins: &[AdminCredential],
 ) -> Result<(), ProtocolError> {
+    let denied = || ProtocolError::unauthenticated(ADMIN_AUTH_DENIED);
+    let token = bearer_token(headers).ok_or_else(denied)?;
     if admins.is_empty() {
-        return Err(ProtocolError::unauthenticated(
-            "unknown operator admin credential",
-        ));
+        return Err(denied());
     }
-    let token = bearer_token(headers)
-        .ok_or_else(|| ProtocolError::unauthenticated("missing bearer credential"))?;
     let hash = hash_presented(&token);
     if admins.iter().any(|entry| entry.token_hash == hash) {
         Ok(())
     } else {
-        Err(ProtocolError::unauthenticated("unknown operator admin credential"))
+        Err(denied())
     }
 }
 
@@ -792,6 +797,15 @@ fn validate_admin_ceiling_id(value: &str) -> Result<(), ProtocolError> {
 }
 
 fn parse_admin_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, ProtocolError> {
+    let invalid = |detail: String| {
+        ProtocolError::new(
+            "invalid_request",
+            400,
+            format!("invalid admin JSON payload: {detail}"),
+            false,
+            json!({}),
+        )
+    };
     if body.len() > MAX_REQUEST_BYTES {
         return Err(ProtocolError::new(
             "request_too_large",
@@ -801,15 +815,16 @@ fn parse_admin_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, ProtocolError
             json!({}),
         ));
     }
-    serde_json::from_slice(body).map_err(|error| {
-        ProtocolError::new(
-            "invalid_request",
-            400,
-            format!("invalid admin JSON payload: {error}"),
-            false,
-            json!({}),
-        )
-    })
+    // Strict parse first: duplicate object keys are rejected at EVERY nesting
+    // depth, including inside free-form `Value` fields (`policy`, `scope`,
+    // `note`). serde_json's default last-wins collapse would otherwise let
+    // `{"max_ttl_seconds":100,"max_ttl_seconds":900}` register ttl=900 (r2
+    // Minor-R2-5) and contradicts the strict wire-type parsing used for task
+    // packages (AGENTS.md rule 15). The typed pass then applies
+    // `deny_unknown_fields` / field-type checks to the duplicate-free tree.
+    let value = crate::approval::parse_strict_value(body)
+        .map_err(|error| invalid(error.message))?;
+    serde_json::from_value::<T>(value).map_err(|error| invalid(error.to_string()))
 }
 
 fn route_inner(state: &AppState, request: &HttpRequest) -> Result<HttpResponse, ProtocolError> {
@@ -839,12 +854,21 @@ fn route_inner(state: &AppState, request: &HttpRequest) -> Result<HttpResponse, 
             let tenant_id = TenantId::try_from(body.tenant_id).map_err(|e| {
                 ProtocolError::new("invalid_id", 400, format!("invalid tenant_id: {e}"), false, json!({}))
             })?;
+            // Every HTTP-layer rejection below is made durable BEFORE it is
+            // returned. `audit_policy_ceiling_rejection` fails with 503 when
+            // the audit cannot be persisted (or while `blocked`), and that 503
+            // replaces the 4xx: an operator must not be told "400 rejected"
+            // when the controller could not record the rejection and latched
+            // `blocked` (r2 Minor-R2-3).
+            let audited = |task_id: Option<&TaskId>, err: &ProtocolError| -> Result<(), ProtocolError> {
+                let mut guard = state.authority.lock().unwrap();
+                guard.audit_policy_ceiling_rejection(&tenant_id, task_id, err)
+            };
             let ceiling_id = match body.ceiling_id {
                 Value::String(s) => match validate_admin_ceiling_id(&s) {
                     Ok(()) => s,
                     Err(err) => {
-                        let mut guard = state.authority.lock().unwrap();
-                        let _ = guard.audit_policy_ceiling_rejection(&tenant_id, None, &err);
+                        audited(None, &err)?;
                         return Err(err);
                     }
                 },
@@ -856,8 +880,7 @@ fn route_inner(state: &AppState, request: &HttpRequest) -> Result<HttpResponse, 
                         false,
                         json!({}),
                     );
-                    let mut guard = state.authority.lock().unwrap();
-                    let _ = guard.audit_policy_ceiling_rejection(&tenant_id, None, &err);
+                    audited(None, &err)?;
                     return Err(err);
                 }
             };
@@ -872,8 +895,7 @@ fn route_inner(state: &AppState, request: &HttpRequest) -> Result<HttpResponse, 
                         false,
                         json!({}),
                     );
-                    let mut guard = state.authority.lock().unwrap();
-                    let _ = guard.audit_policy_ceiling_rejection(&tenant_id, None, &err);
+                    audited(None, &err)?;
                     return Err(err);
                 }
                 Some(_) => {
@@ -884,16 +906,14 @@ fn route_inner(state: &AppState, request: &HttpRequest) -> Result<HttpResponse, 
                         false,
                         json!({}),
                     );
-                    let mut guard = state.authority.lock().unwrap();
-                    let _ = guard.audit_policy_ceiling_rejection(&tenant_id, None, &err);
+                    audited(None, &err)?;
                     return Err(err);
                 }
             };
             let scope = match parse_admin_ceiling_scope(body.scope) {
                 Ok(s) => s,
                 Err(err) => {
-                    let mut guard = state.authority.lock().unwrap();
-                    let _ = guard.audit_policy_ceiling_rejection(&tenant_id, None, &err);
+                    audited(None, &err)?;
                     return Err(err);
                 }
             };
@@ -911,8 +931,7 @@ fn route_inner(state: &AppState, request: &HttpRequest) -> Result<HttpResponse, 
                         false,
                         json!({}),
                     );
-                    let mut guard = state.authority.lock().unwrap();
-                    let _ = guard.audit_policy_ceiling_rejection(&tenant_id, task_ref, &err);
+                    audited(task_ref, &err)?;
                     return Err(err);
                 }
             };
@@ -926,8 +945,7 @@ fn route_inner(state: &AppState, request: &HttpRequest) -> Result<HttpResponse, 
                         false,
                         json!({"policy_error": e.code}),
                     );
-                    let mut guard = state.authority.lock().unwrap();
-                    let _ = guard.audit_policy_ceiling_rejection(&tenant_id, task_ref, &err);
+                    audited(task_ref, &err)?;
                     return Err(err);
                 }
             };

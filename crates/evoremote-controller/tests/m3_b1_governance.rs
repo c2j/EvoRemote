@@ -122,13 +122,26 @@ impl HttpResp {
 }
 
 fn http_raw(addr: SocketAddr, method: &str, path: &str, token: Option<&str>, body: &[u8]) -> HttpResp {
+    let header = token.map(|tok| format!("Bearer {tok}"));
+    http_raw_auth(addr, method, path, header.as_deref(), body)
+}
+
+/// Raw `Authorization` header value (not forced into the `Bearer <tok>` shape)
+/// so malformed / non-bearer credentials can be exercised.
+fn http_raw_auth(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    authorization: Option<&str>,
+    body: &[u8],
+) -> HttpResp {
     let mut stream = TcpStream::connect(addr).unwrap();
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
-    if let Some(tok) = token {
-        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    if let Some(value) = authorization {
+        req.push_str(&format!("Authorization: {value}\r\n"));
     }
     if !body.is_empty() {
         req.push_str("Content-Type: application/json\r\n");
@@ -388,6 +401,117 @@ fn restore_state_file(env: &TestEnv) {
         let _ = std::fs::remove_dir(&state_path);
         std::fs::rename(&backup, &state_path).unwrap();
     }
+}
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+fn failure_audit_log(env: &TestEnv) -> PathBuf {
+    env.dir.join("failure-audit.jsonl")
+}
+
+/// Parsed non-empty lines of `failure-audit.jsonl` (`Value::Null` for an unparsable line).
+fn alert_lines(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap_or(Value::Null))
+        .collect()
+}
+
+fn file_mode(path: &Path) -> u32 {
+    std::fs::metadata(path)
+        .map(|meta| meta.permissions().mode() & 0o777)
+        .unwrap_or(0)
+}
+
+fn tmp_residue(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect()
+}
+
+fn tenant_alerts(addr: SocketAddr, token: &str) -> Value {
+    let resp = http_raw(addr, "GET", "/v1/alerts", Some(token), &[]);
+    assert_eq!(resp.status, 200, "GET /v1/alerts: {}", resp.body);
+    resp.json()
+}
+
+fn admin_alerts(addr: SocketAddr, token: &str) -> Value {
+    let resp = http_raw(addr, "GET", "/admin/v1/alerts", Some(token), &[]);
+    assert_eq!(resp.status, 200, "GET /admin/v1/alerts: {}", resp.body);
+    resp.json()
+}
+
+fn tenant_audit(addr: SocketAddr, token: &str) -> Vec<Value> {
+    let resp = http_raw(addr, "GET", "/v1/audit", Some(token), &[]);
+    assert_eq!(resp.status, 200, "GET /v1/audit: {}", resp.body);
+    resp.json()["audit"].as_array().cloned().unwrap_or_default()
+}
+
+fn rejected_ceiling_audits(addr: SocketAddr, token: &str) -> usize {
+    tenant_audit(addr, token)
+        .iter()
+        .filter(|e| {
+            e["operation"] == "policy_ceiling_register"
+                && e["outcome"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("rejected:"))
+        })
+        .count()
+}
+
+fn retention_cleanup_audits(addr: SocketAddr, token: &str) -> Vec<String> {
+    tenant_audit(addr, token)
+        .iter()
+        .filter(|e| e["operation"] == "retention_cleanup")
+        .map(|e| e["detail"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// Retention config that only ever removes acknowledged, expired alerts.
+fn alert_only_cleanup_config(alert_retention_ms: u64, dry_run: bool) -> Value {
+    json!({
+        "idempotency_retention_ms": 365 * DAY_MS,
+        "audit_retention_ms": 365 * DAY_MS,
+        "event_retention_ms": 365 * DAY_MS,
+        "alert_retention_ms": alert_retention_ms,
+        "dry_run": dry_run
+    })
+}
+
+fn run_cleanup(addr: SocketAddr, admin_token: &str, tenant: Option<&str>, config: Value) -> HttpResp {
+    let body = match tenant {
+        Some(t) => json!({"tenant_id": t, "config": config}),
+        None => json!({"config": config}),
+    };
+    post_json(addr, "/admin/v1/retention/cleanup", Some(admin_token), body)
+}
+
+fn ceiling_body(tenant: &str, scope: Value, ceiling_id: Value, note: Value, policy: Value) -> Value {
+    json!({"tenant_id": tenant, "scope": scope, "ceiling_id": ceiling_id, "note": note, "policy": policy})
+}
+
+fn ack_alert(addr: SocketAddr, token: &str, alert_id: &str) -> HttpResp {
+    post_json(
+        addr,
+        &format!("/v1/alerts/{alert_id}/ack"),
+        Some(token),
+        envelope(None, None, None, json!({})),
+    )
+}
+
+/// Creates exactly one persisted tenant-scoped persistence-failure alert for
+/// `token`'s tenant, restarts the daemon so `blocked` clears, and returns the
+/// restarted daemon. The alert is the tenant's only alert.
+fn start_with_one_alert(env: &TestEnv, token: &str, prefix: &str) -> RunningDaemon {
+    let daemon = RunningDaemon::start(env.base_config(true)).unwrap();
+    force_persist_failure(daemon.addr(), token, env, prefix);
+    restore_state_file(env);
+    drop(daemon);
+    RunningDaemon::start(env.base_config(true)).unwrap()
 }
 
 fn repo_deploy_path(name: &str) -> PathBuf {
@@ -1035,20 +1159,51 @@ fn alert_retention_cleanup_is_persistent_across_restart_and_fail_closed_on_rewri
         }),
     );
     assert_eq!(state_fail_cleanup.status, 503, "expected 503 on state persist fail: {}", state_fail_cleanup.body);
+    assert_eq!(state_fail_cleanup.json()["code"], "persistence_failed");
+    assert_eq!(state_fail_cleanup.json()["authoritative_state_required"], true);
     assert_eq!(
         http_raw(addr, "GET", "/v1/alerts", Some(&env.token_a), &[]).json()["total"],
         1,
         "in-memory alert must remain intact when commit_state fails"
     );
 
-    // Restore both files and restart (previous failure latched blocked=true), then run cleanup successfully.
+    // r2 Minor-R2-1: the log rewrite had already pruned the alert from disk when
+    // the commit failed, so the failed commit must roll the pruned (still
+    // acknowledged) alert back into failure-audit.jsonl instead of leaving a
+    // restart to drop it with no `retention_cleanup` audit on record.
+    let rolled_back = alert_lines(&audit_log);
+    let restored = rolled_back
+        .iter()
+        .find(|line| line["event"] == "alert" && line["alert"]["alert_id"] == alert_id);
+    assert!(
+        restored.is_some(),
+        "pruned alert must be restored to failure-audit.jsonl after a failed commit: {rolled_back:?}"
+    );
+    assert_eq!(restored.unwrap()["alert"]["acknowledged"], true);
+    let persist_alerts: Vec<&Value> = rolled_back
+        .iter()
+        .filter(|line| line["event"] == "alert" && line["alert"]["tenant_id"].is_null())
+        .collect();
+    assert_eq!(persist_alerts.len(), 1, "the failed commit records one system-scoped alert: {rolled_back:?}");
+    assert_eq!(persist_alerts[0]["alert"]["reason"], "state_persist_failed");
+    assert_eq!(persist_alerts[0]["alert"]["scope"], "system");
+    assert!(tmp_residue(&env.dir).is_empty());
+
+    // Restore ONLY authority.json and keep the rolled-back failure-audit.jsonl.
+    // The previous failure latched blocked=true, so restart; the alert must
+    // have survived on disk.
     std::fs::remove_dir_all(env.data_path()).unwrap();
     std::fs::write(env.data_path(), &backup_state).unwrap();
-    std::fs::write(&audit_log, &backup_audit).unwrap();
     drop(daemon);
     let daemon = RunningDaemon::start(env.base_config(true)).unwrap();
     let addr = daemon.addr();
+    let survived = tenant_alerts(addr, &env.token_a);
+    assert_eq!(survived["total"], 1, "pruned-then-restored alert must reappear after restart");
+    assert_eq!(survived["alerts"][0]["alert_id"], alert_id);
+    assert_eq!(survived["alerts"][0]["acknowledged"], true);
 
+    // Loosen the log's mode so only the cleanup rewrite can be credited for 0600 (r2 N2).
+    std::fs::set_permissions(&audit_log, std::fs::Permissions::from_mode(0o644)).unwrap();
     let ok_cleanup = post_json(
         addr,
         "/admin/v1/retention/cleanup",
@@ -1066,13 +1221,19 @@ fn alert_retention_cleanup_is_persistent_across_restart_and_fail_closed_on_rewri
     assert_eq!(ok_cleanup.status, 200, "ok cleanup: {}", ok_cleanup.body);
     assert_eq!(ok_cleanup.json()["removed"]["alerts"], 1);
     assert_eq!(ok_cleanup.json()["by_tenant"]["tenant-a"]["alerts"], 1);
-    assert_eq!(http_raw(addr, "GET", "/v1/alerts", Some(&env.token_a), &[]).json()["total"], 0);
+    assert_eq!(tenant_alerts(addr, &env.token_a)["total"], 0);
+    assert_eq!(file_mode(&audit_log), 0o600, "rewritten failure-audit.jsonl must be 0600");
+    assert!(tmp_residue(&env.dir).is_empty());
+    let cleanup_audits = retention_cleanup_audits(addr, &env.token_a);
+    assert_eq!(cleanup_audits.len(), 1, "exactly one retention_cleanup audit: {cleanup_audits:?}");
+    assert!(cleanup_audits[0].contains("alerts=1"));
     drop(daemon);
 
     // Restart: pruned alert MUST stay gone (total=0) and repeat cleanup removes 0.
     let daemon = RunningDaemon::start(env.base_config(true)).unwrap();
     let addr = daemon.addr();
-    assert_eq!(http_raw(addr, "GET", "/v1/alerts", Some(&env.token_a), &[]).json()["total"], 0);
+    assert_eq!(tenant_alerts(addr, &env.token_a)["total"], 0);
+    assert_eq!(file_mode(&audit_log), 0o600);
 
     let repeat = post_json(
         addr,
@@ -1090,6 +1251,149 @@ fn alert_retention_cleanup_is_persistent_across_restart_and_fail_closed_on_rewri
     );
     assert_eq!(repeat.status, 200);
     assert_eq!(repeat.json()["removed"]["alerts"], 0);
+    assert_eq!(retention_cleanup_audits(addr, &env.token_a).len(), 1, "no duplicate retention_cleanup audit");
+}
+
+// r2 Minor-R2-11 (N4/N5) + Minor-R2-2: system-level alerts (`tenant_id: null`) sit
+// outside every tenant scope. They have no ack route in this PR, so the fixture
+// seeds one out-of-band as ACKNOWLEDGED and long expired (the only way the
+// branch is reachable today).
+#[test]
+fn system_level_alerts_survive_tenant_scoped_cleanup_and_are_counted_globally() {
+    let env = TestEnv::new("r2-system-alert");
+    let audit_log = failure_audit_log(&env);
+    let t0 = 1_700_000_000_000u64;
+    let seed = json!({
+        "event": "alert",
+        "alert": {
+            "alert_id": "seed-system-1",
+            "tenant_id": null,
+            "scope": "system",
+            "reason": "seed",
+            "error": "seed",
+            "occurred_at_unix_ms": t0,
+            "acknowledged": true,
+            "acknowledged_at_unix_ms": t0,
+            "acknowledged_by": "seed"
+        }
+    });
+    std::fs::write(&audit_log, format!("{seed}\n")).unwrap();
+
+    let daemon = start_with_one_alert(&env, &env.token_a, "r2sys");
+    let addr = daemon.addr();
+    let view = admin_alerts(addr, &env.admin_token);
+    assert_eq!(view["total"], 2, "one seeded system alert + one tenant-a alert: {}", view);
+    let system: Vec<&Value> = view["alerts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|alert| alert["tenant_id"].is_null())
+        .collect();
+    assert_eq!(system.len(), 1);
+    assert_eq!(system[0]["alert_id"], "seed-system-1");
+    assert_eq!(system[0]["acknowledged"], true);
+    // The system alert is invisible to tenant devices (no ack path either).
+    let a_view = tenant_alerts(addr, &env.token_a);
+    assert_eq!(a_view["total"], 1);
+    let alert_id = a_view["alerts"][0]["alert_id"].as_str().unwrap().to_owned();
+    assert!(!http_raw(addr, "GET", "/v1/alerts", Some(&env.token_b), &[]).body.contains("seed-system-1"));
+    assert_eq!(ack_alert(addr, &env.token_a, "seed-system-1").status, 404);
+    assert_eq!(ack_alert(addr, &env.token_a, &alert_id).status, 200);
+    env.clock.fetch_add(2 * DAY_MS, Ordering::SeqCst);
+
+    // Tenant-b scope: nothing of tenant-b is pruned, so nothing at all happens.
+    let run_b = run_cleanup(addr, &env.admin_token, Some("tenant-b"), alert_only_cleanup_config(DAY_MS, false));
+    assert_eq!(run_b.status, 200, "tenant-b cleanup: {}", run_b.body);
+    assert_eq!(run_b.json()["removed"]["alerts"], 0);
+    assert_eq!(run_b.json()["removed"]["system_alerts"], 0);
+    assert_eq!(admin_alerts(addr, &env.admin_token)["total"], 2);
+
+    // Tenant-a scope removes tenant-a's alert ONLY; the expired system alert survives (N4).
+    let run_a = run_cleanup(addr, &env.admin_token, Some("tenant-a"), alert_only_cleanup_config(DAY_MS, false));
+    assert_eq!(run_a.status, 200, "tenant-a cleanup: {}", run_a.body);
+    assert_eq!(run_a.json()["removed"]["alerts"], 1);
+    assert_eq!(run_a.json()["removed"]["system_alerts"], 0);
+    assert_eq!(run_a.json()["by_tenant"]["tenant-a"]["alerts"], 1);
+    assert!(run_a.json()["by_tenant"].get("tenant-b").is_none());
+    let after_a = admin_alerts(addr, &env.admin_token);
+    assert_eq!(after_a["total"], 1, "system alert must not be pruned by a tenant-scoped cleanup: {after_a}");
+    assert_eq!(after_a["alerts"][0]["alert_id"], "seed-system-1");
+    let lines = alert_lines(&audit_log);
+    assert_eq!(lines.len(), 1, "only the system alert line remains on disk: {lines:?}");
+    assert_eq!(lines[0]["alert"]["alert_id"], "seed-system-1");
+
+    // Dry run reports the system alert without removing it.
+    let dry = run_cleanup(addr, &env.admin_token, None, alert_only_cleanup_config(DAY_MS, true));
+    assert_eq!(dry.status, 200);
+    assert_eq!(dry.json()["removed"]["alerts"], 1);
+    assert_eq!(dry.json()["removed"]["system_alerts"], 1);
+    assert_eq!(admin_alerts(addr, &env.admin_token)["total"], 1);
+
+    // Global cleanup removes the system alert and reports it under both counters (N5):
+    // removed.alerts == sum(by_tenant[*].alerts) + removed.system_alerts.
+    let run_all = run_cleanup(addr, &env.admin_token, None, alert_only_cleanup_config(DAY_MS, false));
+    assert_eq!(run_all.status, 200, "global cleanup: {}", run_all.body);
+    assert_eq!(run_all.json()["removed"]["system_alerts"], 1);
+    assert_eq!(run_all.json()["removed"]["alerts"], 1);
+    assert!(run_all.json()["by_tenant"].as_object().unwrap().is_empty());
+    assert_eq!(admin_alerts(addr, &env.admin_token)["total"], 0);
+    assert!(alert_lines(&audit_log).is_empty());
+    assert_eq!(file_mode(&audit_log), 0o600);
+    assert!(tmp_residue(&env.dir).is_empty());
+    drop(daemon);
+
+    let daemon = RunningDaemon::start(env.base_config(true)).unwrap();
+    let addr = daemon.addr();
+    assert_eq!(admin_alerts(addr, &env.admin_token)["total"], 0, "pruned system alert stays gone");
+    let repeat = run_cleanup(addr, &env.admin_token, None, alert_only_cleanup_config(DAY_MS, false));
+    assert_eq!(repeat.json()["removed"]["alerts"], 0);
+    assert_eq!(repeat.json()["removed"]["system_alerts"], 0);
+}
+
+// r2 Minor-R2-1: the failure-audit rewrite shares the owner-lock guard with
+// `persist_state`; an instance whose `owner.lock` was replaced out-of-band
+// (docs/08) must not rewrite the log.
+#[test]
+fn retention_cleanup_refuses_to_rewrite_failure_audit_once_the_owner_lock_is_replaced() {
+    let env = TestEnv::new("r2-owner-lock");
+    let audit_log = failure_audit_log(&env);
+    let daemon = start_with_one_alert(&env, &env.token_a, "r2own");
+    let addr = daemon.addr();
+    let alert_id = tenant_alerts(addr, &env.token_a)["alerts"][0]["alert_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(ack_alert(addr, &env.token_a, &alert_id).status, 200);
+    env.clock.fetch_add(2 * DAY_MS, Ordering::SeqCst);
+    let lines_before = alert_lines(&audit_log).len();
+
+    let lock = env.dir.join("owner.lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::write(&lock, b"replaced out-of-band").unwrap();
+
+    let replaced = run_cleanup(addr, &env.admin_token, None, alert_only_cleanup_config(DAY_MS, false));
+    assert_eq!(replaced.status, 503, "owner-lock replaced cleanup: {}", replaced.body);
+    assert_eq!(replaced.json()["code"], "persistence_failed");
+    assert!(replaced.json()["message"].as_str().unwrap().contains("owner lock replaced"));
+    let view = tenant_alerts(addr, &env.token_a);
+    assert_eq!(view["blocked"], true);
+    assert_eq!(view["total"], 1);
+    // The acknowledged alert was NOT pruned from disk; only the
+    // owner_lock_replaced alert (system-scoped) was appended.
+    let lines = alert_lines(&audit_log);
+    assert_eq!(lines.len(), lines_before + 1, "{lines:?}");
+    assert!(lines.iter().any(|line| line["event"] == "alert" && line["alert"]["alert_id"] == alert_id));
+    let owner_alerts: Vec<&Value> = lines
+        .iter()
+        .filter(|line| line["event"] == "alert" && line["alert"]["reason"] == "owner_lock_replaced")
+        .collect();
+    assert_eq!(owner_alerts.len(), 1);
+    assert_eq!(owner_alerts[0]["alert"]["tenant_id"], Value::Null);
+    assert!(tmp_residue(&env.dir).is_empty());
+    // Latched: while blocked no further cleanup runs.
+    let again = run_cleanup(addr, &env.admin_token, None, alert_only_cleanup_config(DAY_MS, false));
+    assert_eq!(again.status, 503);
+    assert_eq!(again.json()["code"], "service_blocked");
 }
 
 #[test]
@@ -1148,8 +1452,62 @@ fn admin_ceiling_http_rejections_are_audited_and_blocked_returns_503() {
     assert_eq!(resp_wrong.status, 401);
     assert_eq!(resp_no_admin.json()["message"], resp_wrong.json()["message"]);
 
-    // Invalid ceiling_id (kills M15), >512 note (kills M16), invalid scope, invalid policy -> all audited!
+    // r2 Minor-R2-10: a request WITHOUT an Authorization header used to reveal whether
+    // admin tokens were configured ("missing bearer credential" vs "unknown operator admin
+    // credential"). Every unauthenticated admin request on every admin route must now
+    // share one message, with and without admin tokens configured.
+    {
+        let env_cfg = TestEnv::new("r2-401-configured");
+        let env_off = TestEnv::new("r2-401-unconfigured");
+        let d_cfg = RunningDaemon::start(env_cfg.base_config(true)).unwrap();
+        let d_off = RunningDaemon::start(env_off.base_config(false)).unwrap();
+        let routes = [
+            ("GET", "/admin/v1/policy-ceilings"),
+            ("POST", "/admin/v1/policy-ceilings"),
+            ("GET", "/admin/v1/alerts"),
+            ("POST", "/admin/v1/retention/cleanup"),
+        ];
+        let mut messages = std::collections::BTreeSet::new();
+        for (method, path) in routes {
+            let body: &[u8] = if method == "POST" { b"{}" } else { &[] };
+            let callers: Vec<(SocketAddr, Option<String>)> = vec![
+                (d_cfg.addr(), None),
+                (d_cfg.addr(), Some("bad-token".to_owned())),
+                (d_cfg.addr(), Some(env_cfg.token_a.clone())),
+                (d_cfg.addr(), Some(env_cfg.pairing_a.clone())),
+                (d_off.addr(), None),
+                (d_off.addr(), Some("bad-token".to_owned())),
+                (d_off.addr(), Some(env_cfg.token_a.clone())),
+            ];
+            // Malformed / non-bearer Authorization header values on the configured daemon.
+            for raw in ["", "Bearer", "Bearer ", "Basic abc", "BEARER bad-token", "Bearer  bad-token"] {
+                let r = http_raw_auth(d_cfg.addr(), method, path, Some(raw), body);
+                assert_eq!(r.status, 401, "{method} {path} auth={raw:?}: {}", r.body);
+                messages.insert(r.json()["message"].as_str().unwrap().to_owned());
+            }
+            for (caller_addr, token) in callers {
+                let r = http_raw(caller_addr, method, path, token.as_deref(), body);
+                assert_eq!(r.status, 401, "{method} {path} token={token:?}: {}", r.body);
+                messages.insert(r.json()["message"].as_str().unwrap().to_owned());
+            }
+        }
+        assert_eq!(
+            messages.len(),
+            1,
+            "every unauthenticated admin request must share one 401 message: {messages:?}"
+        );
+        assert_eq!(
+            messages.iter().next().unwrap(),
+            &resp_wrong.json()["message"].as_str().unwrap().to_owned(),
+            "same message as the wrong-token case on the primary daemon"
+        );
+    }
+
+    // Invalid ceiling_id (kills M15 + r2 M15b: empty and 129-byte branches), >512 note
+    // (kills M16), invalid scope, invalid policy -> all audited!
     let bad_cases = vec![
+        json!({"tenant_id": "tenant-a", "scope": "tenant", "ceiling_id": "", "note": "", "policy": sample_policy_json(600, 900, 10)}),
+        json!({"tenant_id": "tenant-a", "scope": "tenant", "ceiling_id": "a".repeat(129), "note": "", "policy": sample_policy_json(600, 900, 10)}),
         json!({"tenant_id": "tenant-a", "scope": "tenant", "ceiling_id": "bad/id", "note": "", "policy": sample_policy_json(600, 900, 10)}),
         json!({"tenant_id": "tenant-a", "scope": "tenant", "ceiling_id": "ok-id", "note": "x".repeat(513), "policy": sample_policy_json(600, 900, 10)}),
         json!({"tenant_id": "tenant-a", "scope": "task", "ceiling_id": "ok-id-2", "note": "", "policy": sample_policy_json(600, 900, 10)}),
@@ -1175,6 +1533,70 @@ fn admin_ceiling_http_rejections_are_audited_and_blocked_returns_503() {
         .count();
     assert_eq!(rej_count, bad_cases.len(), "every HTTP rejection must be audited");
 
+    // r2 M15b boundary: 128 normalized bytes is the accepted maximum and registers.
+    let ceiling_128 = "a".repeat(128);
+    let ok_128 = post_json(
+        addr,
+        "/admin/v1/policy-ceilings",
+        Some(&env.admin_token),
+        ceiling_body("tenant-a", json!("tenant"), json!(ceiling_128), json!(""), sample_policy_json(600, 900, 10)),
+    );
+    assert_eq!(ok_128.status, 200, "128-byte ceiling_id must be accepted: {}", ok_128.body);
+    assert_eq!(ok_128.json()["ceiling_id"], ceiling_128);
+
+    // r2 Minor-R2-9 / Minor-R2-5: precise boundary of "every rejection is audited".
+    // Structural rejections are answered 400 BEFORE any tenant-scoped audit branch
+    // runs, so they never add a `policy_ceiling_register` audit. Duplicate keys
+    // nested inside the free-form `policy` / `scope` values used to be collapsed
+    // last-wins (200); they are now structural 400s as well.
+    let structural: Vec<(&str, &str, Vec<u8>)> = vec![
+        ("policy missing", "invalid_request", br#"{"tenant_id":"tenant-a","scope":"tenant","ceiling_id":"st-1","note":""}"#.to_vec()),
+        ("scope missing", "invalid_request", br#"{"tenant_id":"tenant-a","ceiling_id":"st-2","note":"","policy":{}}"#.to_vec()),
+        ("ceiling_id missing", "invalid_request", br#"{"tenant_id":"tenant-a","scope":"tenant","note":"","policy":{}}"#.to_vec()),
+        ("unknown field", "invalid_request", br#"{"tenant_id":"tenant-a","scope":"tenant","ceiling_id":"st-3","note":"","policy":{},"extra":1}"#.to_vec()),
+        ("body array", "invalid_request", b"[]".to_vec()),
+        ("body string", "invalid_request", b"\"tenant-a\"".to_vec()),
+        ("invalid json", "invalid_request", br#"{"tenant_id":"tenant-a","scope":"tenant""#.to_vec()),
+        ("top-level duplicate key", "invalid_request", br#"{"tenant_id":"tenant-a","scope":"tenant","ceiling_id":"a","ceiling_id":"b","note":"","policy":{}}"#.to_vec()),
+        (
+            "duplicate key inside policy",
+            "invalid_request",
+            br#"{"tenant_id":"tenant-a","scope":"tenant","ceiling_id":"dup-pol","note":"","policy":{"schema_version":1,"default_decision":"require_approval","tools":[],"network":{"egress_profile_id":"mars-egress-v1","egress_policy_digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111"},"grant_policy":{"max_ttl_seconds":100,"max_ttl_seconds":900},"resources":{"max_wall_clock_seconds":900,"max_tool_calls":10}}}"#.to_vec(),
+        ),
+        (
+            "duplicate key inside scope",
+            "invalid_request",
+            br#"{"tenant_id":"tenant-a","scope":{"task":"task-dup","task":"task-dup-2"},"ceiling_id":"dup-scope","note":"","policy":{"schema_version":1,"default_decision":"require_approval","tools":[],"network":{"egress_profile_id":"mars-egress-v1","egress_policy_digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111"},"grant_policy":{"max_ttl_seconds":600},"resources":{"max_wall_clock_seconds":900,"max_tool_calls":10}}}"#.to_vec(),
+        ),
+        ("tenant_id missing", "invalid_request", br#"{"scope":"tenant","ceiling_id":"st-4","note":"","policy":{}}"#.to_vec()),
+        ("tenant_id int", "invalid_request", br#"{"tenant_id":5,"scope":"tenant","ceiling_id":"st-5","note":"","policy":{}}"#.to_vec()),
+        (
+            "tenant_id invalid",
+            "invalid_id",
+            serde_json::to_vec(&ceiling_body("bad id", json!("tenant"), json!("st-6"), json!(""), sample_policy_json(600, 900, 10))).unwrap(),
+        ),
+    ];
+    for (label, code, body) in &structural {
+        let before = rejected_ceiling_audits(addr, &env.token_a);
+        let r = http_raw(addr, "POST", "/admin/v1/policy-ceilings", Some(&env.admin_token), body);
+        assert_eq!(r.status, 400, "{label}: {}", r.body);
+        assert_eq!(r.json()["code"], *code, "{label}");
+        assert_eq!(
+            rejected_ceiling_audits(addr, &env.token_a),
+            before,
+            "{label}: structural rejection must not add a tenant-scoped audit"
+        );
+    }
+    let list = http_raw(
+        addr,
+        "GET",
+        "/admin/v1/policy-ceilings?tenant_id=tenant-a",
+        Some(&env.admin_token),
+        &[],
+    );
+    assert_eq!(list.status, 200);
+    assert_eq!(list.json()["total"], 1, "only the 128-byte ceiling was registered: {}", list.body);
+
     // 3. When blocked, ceiling register (including conflicting ceiling, kills M21)
     // and retention cleanup dry_run (kills M10) return 503.
     let seed_tight = post_json(
@@ -1193,6 +1615,18 @@ fn admin_ceiling_http_rejections_are_audited_and_blocked_returns_503() {
     );
     assert_eq!(reg_blk.status, 503, "blocked register must 503: {}", reg_blk.body);
 
+    // r2 Minor-R2-3: while blocked an HTTP-layer rejection cannot be made durable
+    // either; it used to be answered 400 and silently not audited.
+    let rej_blk = post_json(
+        addr,
+        "/admin/v1/policy-ceilings",
+        Some(&env.admin_token),
+        ceiling_body("tenant-a", json!("tenant"), json!("bad/id"), json!(""), sample_policy_json(600, 900, 10)),
+    );
+    assert_eq!(rej_blk.status, 503, "blocked HTTP-layer rejection must 503: {}", rej_blk.body);
+    assert_eq!(rej_blk.json()["code"], "service_blocked");
+    assert_eq!(rej_blk.json()["authoritative_state_required"], true);
+
     let cln_blk = post_json(
         addr,
         "/admin/v1/retention/cleanup",
@@ -1208,6 +1642,68 @@ fn admin_ceiling_http_rejections_are_audited_and_blocked_returns_503() {
         }),
     );
     assert_eq!(cln_blk.status, 503, "blocked cleanup must 503: {}", cln_blk.body);
+
+    // r2 Minor-R2-3: the rejection audit itself fails to persist. The operator gets
+    // 503 (authoritative_state_required=true) instead of a misleading 400, `blocked`
+    // latches, and the alert is system-scoped rather than blamed on the body's tenant.
+    restore_state_file(&env);
+    drop(daemon);
+    let daemon = RunningDaemon::start(env.base_config(true)).unwrap();
+    let addr = daemon.addr();
+    let admin_before = admin_alerts(addr, &env.admin_token)["total"].as_u64().unwrap();
+    let tenant_a_before = tenant_alerts(addr, &env.token_a)["total"].as_u64().unwrap();
+    let rejected_before = rejected_ceiling_audits(addr, &env.token_a);
+
+    let state_path = env.data_path();
+    let backup = env.dir.join("authority.json.bak");
+    std::fs::rename(&state_path, &backup).unwrap();
+    std::fs::create_dir(&state_path).unwrap();
+    let bad_body = ceiling_body("tenant-a", json!("tenant"), json!("bad/id"), json!(""), sample_policy_json(600, 900, 10));
+    let audit_fail = post_json(addr, "/admin/v1/policy-ceilings", Some(&env.admin_token), bad_body.clone());
+    assert_eq!(audit_fail.status, 503, "rejection whose audit cannot be persisted must 503: {}", audit_fail.body);
+    assert_eq!(audit_fail.json()["code"], "persistence_failed");
+    assert_eq!(audit_fail.json()["authoritative_state_required"], true);
+    // blocked is latched: the same rejection and a valid registration both answer 503 now.
+    let again = post_json(addr, "/admin/v1/policy-ceilings", Some(&env.admin_token), bad_body.clone());
+    assert_eq!(again.status, 503, "{}", again.body);
+    assert_eq!(again.json()["code"], "service_blocked");
+    let valid = post_json(
+        addr,
+        "/admin/v1/policy-ceilings",
+        Some(&env.admin_token),
+        ceiling_body("tenant-a", json!("tenant"), json!("after-audit-fail"), json!(""), sample_policy_json(600, 900, 10)),
+    );
+    assert_eq!(valid.status, 503, "{}", valid.body);
+    assert_eq!(valid.json()["code"], "service_blocked");
+
+    // Alert attribution: exactly one new alert, system-scoped.
+    let admin_after = admin_alerts(addr, &env.admin_token);
+    assert_eq!(admin_after["total"].as_u64().unwrap(), admin_before + 1, "{admin_after}");
+    assert_eq!(admin_after["blocked"], true);
+    let newest = &admin_after["alerts"].as_array().unwrap().last().unwrap();
+    assert_eq!(newest["reason"], "state_persist_failed");
+    assert_eq!(newest["tenant_id"], Value::Null, "operator-caused persist failure is not a tenant alert");
+    assert_eq!(newest["scope"], "system");
+    assert_eq!(
+        tenant_alerts(addr, &env.token_a)["total"].as_u64().unwrap(),
+        tenant_a_before,
+        "tenant-a must not inherit an alert from an operator request"
+    );
+
+    // The rejected registration was never recorded; after the state file is restored
+    // and the daemon reopens, the audit trail is exactly what it was before.
+    drop(daemon);
+    std::fs::remove_dir(&state_path).unwrap();
+    std::fs::rename(&backup, &state_path).unwrap();
+    let daemon = RunningDaemon::start(env.base_config(true)).unwrap();
+    let addr = daemon.addr();
+    assert_eq!(rejected_ceiling_audits(addr, &env.token_a), rejected_before);
+    let list_after = http_raw(addr, "GET", "/admin/v1/policy-ceilings?tenant_id=tenant-a", Some(&env.admin_token), &[]);
+    // `tight-pre` replaced the 128-byte ceiling (same tenant + tenant scope); the
+    // registrations attempted after the failed audit were never persisted.
+    assert_eq!(list_after.json()["total"], 1, "{}", list_after.body);
+    assert_eq!(list_after.json()["ceilings"][0]["ceiling_id"], "tight-pre");
+    assert_eq!(tenant_alerts(addr, &env.token_a)["blocked"], false);
 }
 
 #[test]
