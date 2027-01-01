@@ -1,0 +1,1 @@
+threads=16 rounds=8 jobs=128 total_success=8 total_busy=120 per_round_success=[1, 1, 1, 1, 1, 1, 1, 1] failure_codes=[handback_busy] unexpected=0 successful_ownership_all_equal=true final_ownership_epoch=3 fences=[1,2] workspace_exact=true tmp_files=0 retained_locks=2 invariant=at_most_one_writer_per_task_and_workspace

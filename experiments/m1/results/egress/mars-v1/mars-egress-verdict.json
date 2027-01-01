@@ -1,0 +1,44 @@
+{
+  "evidence": {
+    "probe_report": "experiments/m1/results/egress/mars-v1/probe_report.json",
+    "deny_evidence": "experiments/m1/results/egress/mars-v1/deny_evidence.json",
+    "deny_raw_log": "experiments/m1/results/egress/mars-v1/deny_raw.log",
+    "probe_phase": "experiments/m1/results/egress/mars-v1/probe_phase.json",
+    "phase2_exitcode": "experiments/m1/results/egress/mars-v1/phase2.exitcode.txt"
+  },
+  "detail": "probe_report overall='pass'; missing complete Mars real-machine attestation (real_host==true, status==mars_real_machine, attested_by, enforcement_point/resolver_host filled without TODO)",
+  "checks": [
+    {
+      "id": "probe_overall",
+      "ok": true,
+      "detail": "probe_report overall='pass'; missing complete Mars real-machine attestation (real_host==true, status==mars_real_machine, attested_by, enforcement_point/resolver_host filled without TODO)"
+    },
+    {
+      "id": "mars_real_host",
+      "ok": false,
+      "detail": "deployment.real_host=False"
+    },
+    {
+      "id": "mars_attestation",
+      "ok": false,
+      "detail": "attestation.status='pending_mars'"
+    },
+    {
+      "id": "attested_by",
+      "ok": false,
+      "detail": "attestation.attested_by=None"
+    },
+    {
+      "id": "enforcement_point",
+      "ok": false,
+      "detail": "deployment.enforcement_point='TODO: describe the real Mars production enforcement point (host nftables/iptables/network-policy) that default-denies container egress'"
+    },
+    {
+      "id": "resolver_host",
+      "ok": false,
+      "detail": "deployment.resolver_host='TODO: real Mars container-internal resolver. If != 127.0.0.11, update probe code baseline + recompute pins + re-review (docs/18 rev 7)'"
+    }
+  ],
+  "verdict": "pending",
+  "gate_id": "m2-egress-mars-v1"
+}

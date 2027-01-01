@@ -1,0 +1,5 @@
+scenario=node loss (lease expiry) x reverse handback
+lost_node_detected_at=1700000010001 frozen_since=1700000010000 lease_ms=10000 dispatch=423:runner_frozen
+handback_before_source_release=handback_not_committed workspace_created=false ownership_persisted=false
+handback_after_source_release_before_commit=handback_not_committed ownership_persisted=false
+reverse_commit_while_node_lost=ok(committed epoch3) handback=ok ownership_epoch=3 prev_remote_epoch=2 fences=[1,2] local_write=admitted old_dispatch=409:epoch_fenced old_reconcile=409:epoch_fenced old_claim=409:epoch_fenced

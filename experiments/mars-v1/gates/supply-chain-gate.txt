@@ -1,0 +1,29 @@
+=== Mars V1: supply-chain gate --self-test (47 checks) ===
+timestamp_utc=2027-01-01T17:09:46Z
+  [ok] r2 Minor1 empty key_ref => fail -- fail
+  [ok] r2 Minor1 non-str key_ref => fail -- fail
+  [ok] r2 Minor1 empty blob_ref => fail -- fail
+SELFTEST_EXIT=0
+47
+--- CLI vs pinned example configs (offline fixtures; cosign/syft/trivy/grype NOT installed on Mars) ---
+SUPPLY-CHAIN GATE VERDICT: PENDING
+  [PASS   ] digest: digest well-formed: sha256:abababababababababababababababababababababababababababababababab; attestation ref=digest.attest.json
+  [PENDING] signature: pending: signatures[0] present but no public key (key_ref) => cannot verify offline
+  [PASS   ] sbom: SPDX schema ok; artifact_ref == image_digest (SBOM content digest binding NOT implemented, see docs/24 §4.6)
+  [PASS   ] vuln: scanner=grype counts={'critical': 0, 'high': 0, 'medium': 0, 'low': 1}
+NOTE: PENDING is not a pass; resolve the unverified check and re-run.
+strict_EXIT=2 (2=PENDING: signature unverifiable offline, cosign missing -> honestly NOT PASS)
+SUPPLY-CHAIN GATE VERDICT: PASS
+  [PASS   ] digest: digest well-formed: sha256:abababababababababababababababababababababababababababababababab; attestation ref=digest.attest.json
+  [PASS   ] signature: signature not required (present entries: 1, unverified)
+  [PASS   ] sbom: SPDX schema ok; artifact_ref == image_digest (SBOM content digest binding NOT implemented, see docs/24 §4.6)
+  [PASS   ] vuln: scanner=grype counts={'critical': 0, 'high': 0, 'medium': 0, 'low': 1}
+sig-optional_EXIT=0 (0=PASS on fixtures)
+SUPPLY-CHAIN GATE VERDICT: FAIL
+  [PASS   ] digest: digest well-formed: sha256:abababababababababababababababababababababababababababababababab; attestation ref=digest.attest.json
+  [PENDING] signature: pending: signatures[0] present but no public key (key_ref) => cannot verify offline
+  [PASS   ] sbom: SPDX schema ok; artifact_ref == image_digest (SBOM content digest binding NOT implemented, see docs/24 §4.6)
+  [FAIL   ] vuln: scanner=grype counts={'critical': 1, 'high': 0, 'medium': 0, 'low': 0} OVER THRESHOLD: critical=1 (limit 0)
+failures:
+  - scanner=grype counts={'critical': 1, 'high': 0, 'medium': 0, 'low': 0} OVER THRESHOLD: critical=1 (limit 0)
+badvuln_EXIT=1 (1=FAIL fail-closed)

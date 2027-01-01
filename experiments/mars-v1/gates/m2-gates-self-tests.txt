@@ -1,0 +1,22 @@
+=== Mars V1: M2 gates offline self-test harness (deploy/tests/run-m2-gates-self-tests.sh) ===
+start_utc=2027-01-01T17:09:40Z
+supply-chain --self-test                             expect=0 got=0  ok
+supply-chain good+strict => pending(2)               expect=2 got=2  ok
+supply-chain good+sig-optional => pass(0)            expect=0 got=0  ok
+supply-chain bad-vuln => fail(1)                     expect=1 got=1  ok
+supply-chain missing record => usage(64)             expect=64 got=64  ok
+mars-egress --self-test                              expect=0 got=0  ok
+mars-egress --validate-config                        expect=0 got=0  ok
+m2-gates CLI adversarial suite                       expect=0 got=0  ok
+
+self-test harness: 0 assertion(s) failed
+HARNESS_EXIT=0
+end_utc=2027-01-01T17:09:43Z
+supply-chain --self-test                             expect=0 got=0  ok
+supply-chain good+strict => pending(2)               expect=2 got=2  ok
+supply-chain good+sig-optional => pass(0)            expect=0 got=0  ok
+supply-chain bad-vuln => fail(1)                     expect=1 got=1  ok
+supply-chain missing record => usage(64)             expect=64 got=64  ok
+mars-egress --self-test                              expect=0 got=0  ok
+mars-egress --validate-config                        expect=0 got=0  ok
+m2-gates CLI adversarial suite                       expect=0 got=0  ok

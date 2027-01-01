@@ -1,0 +1,13 @@
+=== Mars V1 real-Docker image build (Dockerfile.probe, host docker 29.10.2, mainline kernel) ===
+timestamp_utc=2027-01-01T17:10:57Z
+command: docker build -t evoremote-m1-probe:local -f experiments/m1/egress-whitelist/container/Dockerfile.probe .
+base image: evoremote-rust:bookworm (local, ebce98b29fb0; Debian bookworm, shares host mainline kernel 6.8.0-149-generic)
+#5 496.8 Processing triggers for libc-bin (2.36-9+deb12u15) ...
+#5 DONE 496.9s
+
+#6 exporting to image
+#6 exporting layers 0.0s done
+#6 writing image sha256:e7fbc2aa746153a8de7558a6b15915e39ee3fbe6a7a5af227524d0952cf5671c done
+#6 naming to docker.io/library/evoremote-m1-probe:local done
+#6 DONE 0.1s
+BUILD_EXIT=0

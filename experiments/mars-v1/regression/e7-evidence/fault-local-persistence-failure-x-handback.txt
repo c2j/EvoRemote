@@ -1,0 +1,2 @@
+scenario=local persistence failure x reverse handback
+local_baseline_persist_failure=io dispatch=Some(0) finish=Some(0) ownership_unclaimed=true workspace_written=true retry=ok ownership_epoch=3 fences=[1,2] summary=[outcomes=[lpf-job:ok(dispatch=0,finish=0,verified=1,status=Clean)] dispatch_order=["lpf-job"] completion_order=["lpf-job"] peak_concurrent=1 peak_inflight_bytes=23 peak_inflight_entries=1 peak_queued=1 contention_waits=0 over_budget_rejections=0]

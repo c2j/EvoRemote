@@ -1,0 +1,35 @@
+=== Mars V1 ENOSPC Run A (post-refactor re-run): docker-managed tmpfs (size=8m), real kernel ENOSPC ===
+run_start_utc=2027-01-01T17:07:00Z
+kernel: 6.8.0-149-generic
+container: Linux 6.8.0-149-generic x86_64 GNU/Linux
+tmpfs on /mnt/enospc-test type tmpfs (rw,nosuid,nodev,noexec,relatime,size=8192k,inode64)
+  File: "/mnt/enospc-test"
+    ID: 5d7b9b528c532fee Namelen: 255     Type: tmpfs
+Block size: 4096       Fundamental block size: 4096
+Blocks: Total: 2048       Free: 2048       Available: 2048
+Inodes: Total: 2040329    Free: 2040328
+
+running 1 test
+[MARS-V1-ENOSPC] ts_ms=1798823220287 step=start run_id=mars-v1-tmpfs-8m-r2 data_dir=/mnt/enospc-test/enospc-data initial_free_bytes=8388608
+[MARS-V1-ENOSPC] ts_ms=1798823220288 step=daemon-started addr=127.0.0.1:40419 state=/mnt/enospc-test/enospc-data/authority.json
+[MARS-V1-ENOSPC] ts_ms=1798823220291 step=baseline GET /v1/alerts 200 blocked=false total=0
+[MARS-V1-ENOSPC] ts_ms=1798823220330 step=healthy-persists rounds=12 state_bytes=50700
+[MARS-V1-ENOSPC] ts_ms=1798823220334 step=filled filler_bytes=8331264 free_bytes=0 state_bytes=50700 drop_tmp=false dropped_tmps=0
+[MARS-V1-ENOSPC] ts_ms=1798823220340 step=enospc-persist-failed http=503 code="persistence_failed" message_snip="authoritative persistence failed: persistence_failed: authoritative persistence failed: No" details.blocked=true
+[MARS-V1-ENOSPC] ts_ms=1798823220343 step=enospc-latched http=503 code=service_blocked details.blocked=true
+[MARS-V1-ENOSPC] ts_ms=1798823220346 step=alert-visible blocked=true total=1 unack=1 reason=state_persist_failed alert_id=alert_d30eb69cbc3c76514f6a6c6458ec3526 occurred_at=1700000000000
+[MARS-V1-ENOSPC] ts_ms=1798823220347 step=state-unchanged state_bytes=50700 failed_writes_absent=true
+[MARS-V1-ENOSPC] ts_ms=1798823220347 step=audit-at-failure audit_file_exists=true alert_line_written=false (best-effort channel; docs/23 §4 prediction)
+[MARS-V1-ENOSPC] ts_ms=1798823220349 step=recovery-still-blocked free_bytes_restored=8331264 http=503 code=service_blocked (latch requires reopen)
+[MARS-V1-ENOSPC] ts_ms=1798823220356 step=alert-ack ack1=200 replayed=false ack2=200 replayed=true blocked=true (idempotent)
+[MARS-V1-ENOSPC] ts_ms=1798823220356 step=audit-after-recovery ack_lines=1 mode=0600 alert_line_written_earlier=false
+[MARS-V1-ENOSPC] ts_ms=1798823220366 step=reopen-alerts blocked=false total=0 (alerts reloaded from failure-audit.jsonl; alert_line_written_earlier=false)
+[MARS-V1-ENOSPC] ts_ms=1798823220367 step=reopen-state failed/latched/recovery migrations absent; pre-failure healthy state intact
+[MARS-V1-ENOSPC] ts_ms=1798823220372 step=reopen-write-succeeds http=200 new_migration_persisted=true state_bytes=54829
+[MARS-V1-ENOSPC] ts_ms=1798823220372 step=done real-ENOSPC fail-closed/latch/recovery sequence complete
+test real_enospc_persist_failure_is_fail_closed_latches_and_recovers ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+TEST_EXIT=0
+run_end_utc=2027-01-01T17:07:00Z

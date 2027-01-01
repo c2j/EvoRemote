@@ -1,0 +1,6 @@
+=== Issue #16: session_portability back-to-back runs (docs/23 §3.3 protocol, 25x) ===
+start_utc=2027-01-01T15:04:20Z
+SEQUENTIAL: pass=25 fail=0
+=== parallel stress: 10x with --test-threads=16 ===
+PARALLEL16: pass=10 fail=0
+end_utc=2027-01-01T15:04:30Z

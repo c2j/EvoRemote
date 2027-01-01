@@ -1,0 +1,10 @@
+{
+  "collector_host": "Mars",
+  "task_hostname": "evoremote-m1-probe",
+  "probe_start": 1798816427036,
+  "probe_end": 1798816459011,
+  "evidence_window": [
+    1798816427036,
+    1798816459631
+  ]
+}
