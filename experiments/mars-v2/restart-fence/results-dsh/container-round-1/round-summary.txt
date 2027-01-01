@@ -1,0 +1,16 @@
+round=1 kill_shape=kill
+repo_head=fb0a35242d2bdfe4c81a050b13aa5deb2b318c13
+image=node:22-bookworm-slim
+volume=dsh-mars-v2-probe-vol-1
+started_at=2027-01-02T01:14:35,961110146+08:00
+uname=Linux 6.8.0-149-generic x86_64
+setup exit_code=0 at=2027-01-02T01:14:36,435095766+08:00
+primitives exit_code=0 at=2027-01-02T01:14:36,942185125+08:00
+old-handle exit_code=0 at=2027-01-02T01:14:37,464070638+08:00
+holder_container=c69f44c1a353c504d55a1d90daf1280b4f74ae90103bad1aab7f7e0ebe32df35 holder_short_id=c69f44c1a353 holder_pid=647229 at=2027-01-02T01:14:37,710054904+08:00
+holder_ready_at=2027-01-02T01:14:38,101406839+08:00
+handoff exit_code=0 at=2027-01-02T01:14:38,544255199+08:00
+docker_kill_sigkill wait_rc=0 at=2027-01-02T01:14:38,759169465+08:00
+verify exit_code=0 at=2027-01-02T01:14:39,215801273+08:00
+old-handle-recreated exit_code=0 at=2027-01-02T01:14:39,640592764+08:00
+finished_at=2027-01-02T01:14:40,032876823+08:00

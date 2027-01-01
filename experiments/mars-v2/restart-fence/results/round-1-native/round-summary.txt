@@ -1,0 +1,14 @@
+label=form1_then_form2_standard
+test=m1_restart_probe_controller_kill9_and_runner_process_restart
+repo_head=575efd3442ab15ccb5a5ac07ea8c86ac1ea8cb5f
+started_at=2027-01-02T01:04:18,741519389+08:00
+uname=Linux 6.8.0-149-generic x86_64
+rustc=rustc 1.97.1 (8bab26f4f 2026-07-14)
+command=cargo test --locked -p evoremote-runner --test m1_restart_probe -- m1_restart_probe_controller_kill9_and_runner_process_restart --exact --nocapture
+exit_code=0
+finished_at=2027-01-02T01:04:19,670439566+08:00
+test m1_restart_probe_controller_kill9_and_runner_process_restart ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.87s
+M1_RESTART_PROBE_EVIDENCE tag=setup dir=/home/oc/robot_workspace/Evo_umbraller/EvoRemote__worktrees/mars-v2-verify/experiments/mars-v2/restart-fence/results/round-1-native
+M1_RESTART_PROBE_EVIDENCE tag=form1 dir=/home/oc/robot_workspace/Evo_umbraller/EvoRemote__worktrees/mars-v2-verify/experiments/mars-v2/restart-fence/results/round-1-native
+M1_RESTART_PROBE_EVIDENCE tag=form2 dir=/home/oc/robot_workspace/Evo_umbraller/EvoRemote__worktrees/mars-v2-verify/experiments/mars-v2/restart-fence/results/round-1-native

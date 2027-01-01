@@ -1,0 +1,7 @@
+[1/5] building restart probe binary in container
+TEST_BIN=/tmp/evoremote-mars-v2-probe-target/debug/build/evoremote-runner/70b695c09f00473f/out/m1_restart_probe-70b695c09f00473f
+[2/5] starting server node container and driving reverse commit
+[3/5] killing server node container with SIGKILL (whole-machine restart approximation)
+[4/5] starting replay container on the same persisted volume
+[5/5] collecting evidence and cleaning fixed temp paths
+mars-v2 container restart probe complete: /home/oc/robot_workspace/Evo_umbraller/EvoRemote__worktrees/mars-v2-verify/experiments/mars-v2/restart-fence/results/container-round-2

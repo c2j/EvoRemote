@@ -1,0 +1,13 @@
+== dsh summary ==
+2027-01-02T01:14:56,991738912+08:00
+native rounds: 3 (round 3 reversed order)
+container rounds: 3 (round 3 docker restart -t 0 shape)
+unit tests:
+ Test Files  21 passed (21)
+      Tests  768 passed | 1 skipped (769)
+e2e:
+ Test Files  1 passed (1)
+      Tests  1 passed (1)
+build:
+build: recorded 325 client artifact(s) with 2 public value(s)
+DSH_BUILD_EXIT=0

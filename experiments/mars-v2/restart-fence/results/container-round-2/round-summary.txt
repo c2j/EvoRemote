@@ -1,0 +1,10 @@
+docker_engine_version=Docker version 29.10.2, build 57d3ebd
+image=evoremote-rust:bookworm
+container=evoremote-mars-v2-server-node
+setup_host_pid=611811
+started_at=2027-01-02T01:06:51,855858046+08:00
+replay_exit_code=0
+finished_at=2027-01-02T01:06:52,595568763+08:00
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.24s
+/home/oc/robot_workspace/Evo_umbraller/EvoRemote__worktrees/mars-v2-verify/experiments/mars-v2/restart-fence/results/container-round-2/container-setup.log:M1_CONTAINER_SETUP_READY pid=1 port=33931
+/home/oc/robot_workspace/Evo_umbraller/EvoRemote__worktrees/mars-v2-verify/experiments/mars-v2/restart-fence/results/container-round-2/container-replay.log:M1_CONTAINER_REPLAY_OK path=/probe/replay-result.json

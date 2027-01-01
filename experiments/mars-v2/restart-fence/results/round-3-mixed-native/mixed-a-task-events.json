@@ -1,0 +1,458 @@
+[
+  {
+    "attempt_id": "mxo-src-attempt",
+    "event_id": "evt_1",
+    "execution_epoch": 1,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "migration_id": "mxo-mig",
+      "phase": "preparing"
+    },
+    "sequence": 1,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "migration_created"
+  },
+  {
+    "attempt_id": "mxo-src-attempt",
+    "event_id": "evt_2",
+    "execution_epoch": 1,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "migration_id": "mxo-mig"
+    },
+    "sequence": 2,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "validated_ready"
+  },
+  {
+    "attempt_id": "mxo-src-attempt",
+    "event_id": "evt_3",
+    "execution_epoch": 1,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "grant": {
+        "expires_at_unix_ms": 1700003600000,
+        "grant_id": "grant_7a33b74710ad6ab503f0636790f3f81e",
+        "grant_version": 1,
+        "issued_at_unix_ms": 1700000000000,
+        "issued_by": "user-a",
+        "migration_id": "mxo-mig",
+        "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78",
+        "policy_version": 7,
+        "redeemed_at_unix_ms": null,
+        "redeemed_attempt_id": null,
+        "redeemed_epoch": null,
+        "scope": [
+          {
+            "logical_path_prefix": null,
+            "tool_class": "terminal"
+          }
+        ],
+        "state": "issued",
+        "task_id": "mxo-task",
+        "tenant_id": "tenant-a",
+        "terminal_reason": null
+      },
+      "migration_id": "mxo-mig"
+    },
+    "sequence": 3,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "grant_issued"
+  },
+  {
+    "attempt_id": "mxo-src-attempt",
+    "event_id": "evt_4",
+    "execution_epoch": 1,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "fenced_epoch": 1,
+      "migration_id": "mxo-mig"
+    },
+    "sequence": 4,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "source_released"
+  },
+  {
+    "attempt_id": "mxo-tgt-attempt",
+    "event_id": "evt_5",
+    "execution_epoch": 2,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "attempt_id": "mxo-tgt-attempt",
+      "execution_epoch": 2,
+      "grant_id": "grant_7a33b74710ad6ab503f0636790f3f81e",
+      "grant_version": 1,
+      "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78"
+    },
+    "sequence": 5,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "grant_redeemed"
+  },
+  {
+    "attempt_id": "mxo-tgt-attempt",
+    "event_id": "evt_6",
+    "execution_epoch": 2,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "migration_id": "mxo-mig",
+      "new_epoch": 2,
+      "old_epoch": 1,
+      "owner": {
+        "attempt_id": "mxo-tgt-attempt",
+        "execution_epoch": 2,
+        "kind": "remote_runner",
+        "runner_id": "mxo-target"
+      },
+      "start_intent_id": "intent_8bd713657b17c3d9a2323b7db300a214"
+    },
+    "sequence": 6,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "execution_committed"
+  },
+  {
+    "attempt_id": "mxo-tgt-attempt",
+    "event_id": "evt_7",
+    "execution_epoch": 2,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "sessionId": "ses-mxo-one",
+      "update": {
+        "replayed": true,
+        "sessionUpdate": "session_replayed"
+      }
+    },
+    "sequence": 7,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "session_update"
+  },
+  {
+    "attempt_id": "mxo-tgt-attempt",
+    "event_id": "evt_8",
+    "execution_epoch": 2,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "intent_id": "intent_8bd713657b17c3d9a2323b7db300a214",
+      "migration_id": "mxo-mig"
+    },
+    "sequence": 8,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "execution_resumed"
+  },
+  {
+    "attempt_id": "mxo-tgt-attempt",
+    "event_id": "evt_9",
+    "execution_epoch": 2,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "attempt_id": "mxo-tgt-attempt",
+      "execution_epoch": 2,
+      "intent_id": "intent_8bd713657b17c3d9a2323b7db300a214",
+      "migration_id": "mxo-mig",
+      "platform_instance_id": "mxo-platform",
+      "session_id": "ses-mxo-one",
+      "workspace": "/tmp/evoremote-e3-restart-probe-mixed-601902-1-1798823060679308300/runner-state/workspaces/ws-8d0ef1823a0f3381"
+    },
+    "sequence": 9,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "attempt_started"
+  },
+  {
+    "attempt_id": "mxo-tgt-attempt",
+    "event_id": "evt_10",
+    "execution_epoch": 2,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "mode": "session/load",
+      "replayed": false,
+      "restore_mode": "package_import_plus_session_load",
+      "session_id": "ses-mxo-one",
+      "session_package_path": "/tmp/evoremote-e3-restart-probe-mixed-601902-1-1798823060679308300/runner-state/sessions/session-fd89c463b71d9a193db588010391e37d1c79f30e9d2d6691ab4b2289247efc55.json"
+    },
+    "sequence": 10,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "session_resumed"
+  },
+  {
+    "attempt_id": "mxo-tgt-attempt",
+    "event_id": "evt_11",
+    "execution_epoch": 2,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "artifact_hashes": {
+        "prebuilt.txt": "sha256:3439fd15f9e0ea158223d636cc920df5b119b98dc1c4d73fa50f97eb04705223"
+      },
+      "missing": 0,
+      "rebuilt": 1,
+      "session_digest": "sha256:3437fb384725e2345337cd33c160f473d97cf7c5c94bba2849de50a6d6267b36",
+      "session_id": "ses-mxo-one",
+      "snapshot_files": [
+        "notes.txt"
+      ],
+      "workspace_digest": "sha256:29de992074a11f09600057ac8e50602edea95ffbd61eee5e249bab1852c1580f"
+    },
+    "sequence": 11,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "restore_completed"
+  },
+  {
+    "attempt_id": "mxo-tgt-attempt",
+    "event_id": "evt_12",
+    "execution_epoch": 2,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "bytes": 15,
+      "operation": "fs_write",
+      "operation_id": "op-2-1",
+      "path": "result.txt",
+      "sha256": "sha256:24f6f1f40b058e4d3f5dacb4dd0bceb7704255ae14fb7cf2dae4b9b402ca26f9"
+    },
+    "sequence": 12,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "fs_write"
+  },
+  {
+    "attempt_id": "mxo-tgt-attempt",
+    "event_id": "evt_13",
+    "execution_epoch": 2,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "command": "sh",
+      "operation_id": "op-2-2",
+      "pgid": 601929,
+      "pid": 601929,
+      "terminal_id": "term-d6550b58-1"
+    },
+    "sequence": 13,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "terminal_spawned"
+  },
+  {
+    "attempt_id": "mxo-tgt-attempt",
+    "event_id": "evt_14",
+    "execution_epoch": 2,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "exit": {
+        "exit_code": 0
+      },
+      "operation_id": "op-2-2",
+      "terminal_id": "term-d6550b58-1"
+    },
+    "sequence": 14,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "terminal_exit"
+  },
+  {
+    "attempt_id": "mxo-tgt-attempt",
+    "event_id": "evt_15",
+    "execution_epoch": 2,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "sessionId": "ses-mxo-one",
+      "update": {
+        "content": {
+          "text": "completed terminal_output=terminal-ok",
+          "type": "text"
+        },
+        "sessionUpdate": "agent_message_chunk"
+      }
+    },
+    "sequence": 15,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "session_update"
+  },
+  {
+    "attempt_id": "mxo-tgt-attempt",
+    "event_id": "evt_16",
+    "execution_epoch": 2,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "stop_reason": "end_turn",
+      "updates": 1
+    },
+    "sequence": 16,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "session_prompt_completed"
+  },
+  {
+    "attempt_id": "mxo-tgt-attempt",
+    "event_id": "evt_17",
+    "execution_epoch": 2,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "result": {
+        "artifacts": {
+          "notes.txt": "sha256:42e7ee6290b27dfca01635f800199f608ea76df3951adb8efc566032d6de8ea5",
+          "prebuilt.txt": "sha256:3439fd15f9e0ea158223d636cc920df5b119b98dc1c4d73fa50f97eb04705223",
+          "result.txt": "sha256:2b75bd610ee3ba55c204f09014e6fc3c85f840ff2bcfec669d0df451f404feea"
+        },
+        "attempt_id": "mxo-tgt-attempt",
+        "completed_at_unix_ms": 1700000000000,
+        "execution_epoch": 2,
+        "session_id": "ses-mxo-one",
+        "workspace": "/tmp/evoremote-e3-restart-probe-mixed-601902-1-1798823060679308300/runner-state/workspaces/ws-8d0ef1823a0f3381",
+        "workspace_digest": "sha256:69adb4ea273a2c3af163fc08247069555cf09e5964ae59a49e97baaa00e35065"
+      },
+      "runtime_state": "stopped",
+      "terminal_stop_evidences": []
+    },
+    "sequence": 17,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "attempt_completed"
+  },
+  {
+    "attempt_id": "mxo-tgt-attempt",
+    "event_id": "evt_18",
+    "execution_epoch": 2,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "migration_id": "rv-mxo-mig"
+    },
+    "sequence": 18,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "reverse_migration_created"
+  },
+  {
+    "attempt_id": "mxo-tgt-attempt",
+    "event_id": "evt_19",
+    "execution_epoch": 2,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "migration_id": "rv-mxo-mig"
+    },
+    "sequence": 19,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "validated_ready"
+  },
+  {
+    "attempt_id": "mxo-tgt-attempt",
+    "event_id": "evt_20",
+    "execution_epoch": 2,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "grant": {
+        "expires_at_unix_ms": 1700003600000,
+        "grant_id": "grant_0471043324241227eba7272fc090c81a",
+        "grant_version": 1,
+        "issued_at_unix_ms": 1700000000000,
+        "issued_by": "user-a",
+        "migration_id": "rv-mxo-mig",
+        "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78",
+        "policy_version": 7,
+        "redeemed_at_unix_ms": null,
+        "redeemed_attempt_id": null,
+        "redeemed_epoch": null,
+        "scope": [
+          {
+            "logical_path_prefix": null,
+            "tool_class": "terminal"
+          }
+        ],
+        "state": "issued",
+        "task_id": "mxo-task",
+        "tenant_id": "tenant-a",
+        "terminal_reason": null
+      },
+      "migration_id": "rv-mxo-mig"
+    },
+    "sequence": 20,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "grant_issued"
+  },
+  {
+    "attempt_id": "mxo-tgt-attempt",
+    "event_id": "evt_21",
+    "execution_epoch": 2,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "fenced_epoch": 2,
+      "migration_id": "rv-mxo-mig"
+    },
+    "sequence": 21,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "source_released"
+  },
+  {
+    "attempt_id": "rv-mxo-desk-attempt",
+    "event_id": "evt_22",
+    "execution_epoch": 3,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "attempt_id": "rv-mxo-desk-attempt",
+      "execution_epoch": 3,
+      "grant_id": "grant_0471043324241227eba7272fc090c81a",
+      "grant_version": 1,
+      "policy_digest": "sha256:236b5e98e68921372e9cbbfd302f5e0de5b9995f3095ed713faf0552d3b38d78"
+    },
+    "sequence": 22,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "grant_redeemed"
+  },
+  {
+    "attempt_id": "rv-mxo-desk-attempt",
+    "event_id": "evt_23",
+    "execution_epoch": 3,
+    "execution_id": "mxo-exec",
+    "occurred_at_unix_ms": 1700000000000,
+    "payload": {
+      "migration_id": "rv-mxo-mig",
+      "new_epoch": 3,
+      "old_epoch": 2,
+      "owner": {
+        "attempt_id": "rv-mxo-desk-attempt",
+        "execution_epoch": 3,
+        "kind": "local_runner",
+        "runner_id": "rv-mxo-desk-runner"
+      },
+      "start_intent_id": "intent_767e4658f0deefacf36cedb558e04bd1"
+    },
+    "sequence": 23,
+    "stream_epoch": "stream_e50553c32aceace6",
+    "task_id": "mxo-task",
+    "type": "execution_committed"
+  }
+]

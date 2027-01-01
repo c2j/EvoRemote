@@ -1,0 +1,4 @@
+4524f99ab2028614be66988269c391a8a684e0ac92cc37d1fa7be3ee35942015  /home/oc/robot_workspace/Evo_umbraller/deepseek-harness/native/system/packages/linux-x64/bin/glibc/system.node
+7f72b0c6943cdfeeb46d54f958c2d08e875a2a36974a07b39fb8595d56553d00  /home/oc/robot_workspace/Evo_umbraller/deepseek-harness/native/system/packages/linux-x64/bin/landlock-run
+built_by=node native/system/scripts/build.ts (musl-gcc landlock-run + gcc Node-API flock)
+2027-01-02T01:14:30,439714832+08:00

@@ -1,0 +1,11 @@
+./home/sessions/--probe-volume-work-project--/container-restart/session.fence.json
+./home/sessions/--probe-volume-work-project--/container-restart/session.lock
+./home/sessions/--probe-volume-work-project--/container-restart/session.v4.jsonl
+./home/sessions/--probe-volume-work-project--/old-handle-live/session.fence.json
+./home/sessions/--probe-volume-work-project--/old-handle-live/session.lock
+./home/sessions/--probe-volume-work-project--/old-handle-live/session.v4.jsonl
+./primitives/corrupt-case/session.fence.json
+./primitives/fence-case/session.fence.json
+./primitives/fence.json
+./primitives/not-a-dir
+./restart-expected.json
