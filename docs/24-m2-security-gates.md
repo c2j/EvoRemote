@@ -146,8 +146,8 @@ python3 deploy/mars-egress-probe.py --normalize <results-dir> \
 归一化判定：`--normalize` 入口先执行与 `--validate-config` 等价的仓库 pin 校验（`probe_script_ref`/`whitelist_ref` 可解析且 `probe_script_sha256`/`expect_config_sha256`/`expect_policy_digest` 与仓库文件一致，失配或伪造配置返回 exit 64），再校验 `probe_report.json` 及 4 个伴随证据文件均在结果目录内（`resolve().is_relative_to(rdir.resolve())` 拒绝对外 symlink）且为常规文件：
 - `probe_report.json`：`schema_version==1`、`phase=="evaluation"`、`errors==[]`、`cases` 非空且每项为含 `id`/`kind`/`inconclusive`/`probe_rejected`/`passed` 的对象（`overall=="pass"` 时不允许 `inconclusive==true`，deny 用例须 `probe_rejected==true && passed==false`，allow 用例须 `passed==true && probe_rejected==false`）、`environment` 非空对象、`probe_window_start_unix_ms`/`probe_window_end_unix_ms` 合法、顶层 `probe_phase_report_sha256` 与 `evidence_summary.delivery` 完整字段及 3 项 pin 一致；
 - `deny_raw.log` 非空且 SHA-256 匹配 `delivery.raw_evidence_sha256`；
-- `probe_phase.json` SHA-256 同时匹配顶层与 `delivery.probe_phase_report_sha256`，且为合法 JSON（`schema_version==1`、`phase=="probe"`、pin 与 cfg 一致）；
-- `deny_evidence.json` 为合法 JSON（`schema_version==3`、pin 与 cfg 一致、`delivery.collected_outside_container==true` 且 hash 匹配、`deny_events` 为对象数组）；
+- `probe_phase.json` SHA-256 同时匹配顶层与 `delivery.probe_phase_report_sha256`，且为合法 JSON（`schema_version==1`、`phase=="probe"`、`overall=="pending_evidence"`、pin 与 cfg 一致）；
+- `deny_evidence.json` 为合法 JSON（`schema_version==3`、pin 与 cfg 一致、`delivery.collected_outside_container==true` 且 hash 匹配、`summary_denied_count_delta` 为非负整数且 `>=` 需外部证据的 deny 用例数、`deny_events` 为**非空**对象数组，每项含非空字符串 `case_id`（不得重复）、`denied==true`、合法 `raw_excerpt_sha256` digest；且与 `probe_report.json` 中所有 `kind.startswith("deny")` 且非 `deny_proxy_env`（`EVIDENCE_EXEMPT_KINDS`）的用例逐一交叉核对，缺失或未知 `case_id` 均判 FAIL）；
 - `phase2.exitcode.txt == "0"`。
 
 通过上述校验且完成 Mars 真机证明（`deployment.real_host==true`、`attestation.status==mars_real_machine`、`attestation.attested_by` 与 `deployment.enforcement_point`/`resolver_host` 均非空且不含 `TODO`/`TBD`）→ **PASS**；探针 `fail`、报告/伴随证据损坏/重复键/非对象/symlink 越界、或任何 pin/证据失配 → **FAIL**（1）；配置 pin 不符或坏输入（含类型混淆/NUL 字节/不可读配置）→ **USAGE**（64，无 traceback）；探针与证据合法但缺完整 Mars 证明（容器替代或占位未填）→ **PENDING**（2，绝不当 PASS）。证据留存路径：`probe_phase.json`、`probe_report.json`、`deny_evidence.json`、`deny_raw.log`、`phase*/exitcode.txt`，归档至 `experiments/m1/results/egress/mars/`。
@@ -232,11 +232,11 @@ python3 deploy/mars-egress-probe.py --normalize <results-dir> --config deploy/ma
 python3 deploy/mars-egress-probe.py --self-test                                        # 期望 exit 0
 ```
 
-自测结果：`--self-test` = **23 checks / 0 failures**（PASS/FAIL/PENDING 归一化矩阵、伪造/篡改 pin/阶段/伴随证据/空 case/坏 `deny_evidence` schema/伪造仓库 pin/phase2 退出码/损坏与数组报告拒绝、配置校验与类型混淆/`\u0000`/`expect_policy_digest` 一致性、`real_host`/attestation 一致性）；`--validate-config` 对真实 pin 的探针/白名单 sha256 及计算出的 `expect_policy_digest` 全部一致，`real_host=false` 与 `attestation.status='pending_mars'` 一致（预期）。
+自测结果：`--self-test` = **27 checks / 0 failures**（PASS/FAIL/PENDING 归一化矩阵、伪造/篡改 pin/阶段/`probe_phase.overall`/伴随证据/空 case/坏 `deny_evidence` schema/空或畸形 `deny_events` 与 `case_id` 交叉核对/缺失 `summary_denied_count_delta`/伪造仓库 pin/phase2 退出码/损坏与数组报告拒绝、配置校验与类型混淆/`\u0000`/`expect_policy_digest` 一致性、`real_host`/attestation 一致性）；`--validate-config` 对真实 pin 的探针/白名单 sha256 及计算出的 `expect_policy_digest` 全部一致，`real_host=false` 与 `attestation.status='pending_mars'` 一致（预期）。
 
 ### 5.3 离线自测总纲
 
-`deploy/tests/run-m2-gates-self-tests.sh`（本机可重复、幂等、离线）实跑 **8 断言 0 失败**：supply-chain `--self-test`（47）、4 条 CLI fixture 退出码、mars-egress `--self-test`（23）、mars-egress `--validate-config`、以及 `deploy/tests/test_m2_gates_cli_adversarial.py`（**62 checks / 0 failures**，覆盖 r1 B1–B5 / M1–M5 / Minor 与 r2 B1–B2 / M1–M3 / Minor 全部 CLI 级对抗回归及真实 M1 容器证据 `PENDING(2)` 兼容性）。结果落 `deploy/tests/results/results.txt` 与 `summary.json`。
+`deploy/tests/run-m2-gates-self-tests.sh`（本机可重复、幂等、离线）实跑 **8 断言 0 失败**：supply-chain `--self-test`（47）、4 条 CLI fixture 退出码、mars-egress `--self-test`（27）、mars-egress `--validate-config`、以及 `deploy/tests/test_m2_gates_cli_adversarial.py`（**71 checks / 0 failures**，覆盖 r1 B1–B5 / M1–M5 / Minor、r2 B1–B2 / M1–M3 / Minor 与 r3 M4 / m1 全部 CLI 级对抗回归及真实 M1 容器证据 `PENDING(2)` 兼容性）。结果落 `deploy/tests/results/results.txt` 与 `summary.json`。
 
 ### 5.4 `deploy/m2-gates-checklist.json`
 

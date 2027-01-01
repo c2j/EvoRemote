@@ -65,6 +65,7 @@ ATTESTATION_KEYS = ("status", "attested_by", "notes")
 ATTESTATION_STATUSES = ("pending_mars", "container_substitute", "mars_real_machine")
 
 EVIDENCE_FILES = ("deny_evidence.json", "deny_raw.log", "probe_phase.json", "phase2.exitcode.txt")
+EVIDENCE_EXEMPT_KINDS = ("deny_proxy_env",)
 
 
 class ParseError(ValueError):
@@ -578,6 +579,10 @@ def normalize(results_dir, cfg, ref_root=None):
                     problems.append(f"probe_phase.schema_version={pp_doc.get('schema_version')!r} (expected 1)")
                 if pp_doc.get("phase") != "probe":
                     problems.append(f"probe_phase.phase={pp_doc.get('phase')!r} (expected 'probe')")
+                if pp_doc.get("overall") != "pending_evidence":
+                    problems.append(
+                        f"probe_phase.overall={pp_doc.get('overall')!r} (expected 'pending_evidence')"
+                    )
                 if pp_doc.get("probe_script_sha256") != cfg.get("probe_script_sha256"):
                     problems.append("probe_phase.probe_script_sha256 pin mismatch")
                 if norm_sha(pp_doc.get("config_sha256")) != norm_sha(cfg.get("expect_config_sha256")):
@@ -615,14 +620,62 @@ def normalize(results_dir, cfg, ref_root=None):
                         problems.append("deny_evidence.delivery.probe_phase_report_sha256 missing/malformed")
                     elif actual_phase_sha is not None and ev_phase_sha != actual_phase_sha:
                         problems.append("deny_evidence.delivery.probe_phase_report_sha256 != probe_phase.json sha256")
+                # Cross-check deny cases from probe_report.json against deny_evidence.deny_events
+                report_cases = report.get("cases") if isinstance(report.get("cases"), list) else []
+                deny_id_set = set()
+                required_deny_ids = []
+                for rc in report_cases:
+                    if not isinstance(rc, dict):
+                        continue
+                    rc_id = rc.get("id")
+                    rc_kind = rc.get("kind")
+                    if not isinstance(rc_id, str) or not rc_id.strip():
+                        continue
+                    if not isinstance(rc_kind, str) or not rc_kind.strip():
+                        continue
+                    if rc_kind.startswith("deny"):
+                        deny_id_set.add(rc_id)
+                        if rc_kind not in EVIDENCE_EXEMPT_KINDS:
+                            required_deny_ids.append(rc_id)
+
+                delta = ev_doc.get("summary_denied_count_delta")
+                if not _is_int(delta) or delta < 0:
+                    problems.append(
+                        f"deny_evidence.summary_denied_count_delta={delta!r} (expected non-negative int)"
+                    )
+                elif delta < len(required_deny_ids):
+                    problems.append(
+                        f"deny_evidence.summary_denied_count_delta ({delta}) < required deny case count ({len(required_deny_ids)})"
+                    )
+
                 deny_events = ev_doc.get("deny_events")
-                if not isinstance(deny_events, list):
-                    problems.append("deny_evidence.deny_events missing or not a list")
+                if not isinstance(deny_events, list) or not deny_events:
+                    problems.append("deny_evidence.deny_events missing, not a list, or empty")
                 else:
+                    seen_event_ids = set()
                     for idx, evt in enumerate(deny_events):
                         if not isinstance(evt, dict):
                             problems.append(f"deny_evidence.deny_events[{idx}] is not an object")
-                            break
+                            continue
+                        evt_cid = evt.get("case_id")
+                        if not isinstance(evt_cid, str) or not evt_cid.strip():
+                            problems.append(f"deny_evidence.deny_events[{idx}].case_id missing/empty")
+                            continue
+                        if evt_cid in seen_event_ids:
+                            problems.append(f"deny_evidence.deny_events[{idx}] duplicate case_id {evt_cid!r}")
+                        else:
+                            seen_event_ids.add(evt_cid)
+                        if evt.get("denied") is not True:
+                            problems.append(f"deny_evidence.deny_events[{idx}] ({evt_cid}) denied is not True")
+                        if not is_digest(evt.get("raw_excerpt_sha256")):
+                            problems.append(
+                                f"deny_evidence.deny_events[{idx}] ({evt_cid}) raw_excerpt_sha256 missing/malformed"
+                            )
+                    for cid in required_deny_ids:
+                        if cid not in seen_event_ids:
+                            problems.append(f"missing external deny evidence for deny case {cid!r}")
+                    for cid in sorted(seen_event_ids - deny_id_set):
+                        problems.append(f"deny_evidence.deny_events has unknown deny case_id {cid!r}")
 
         # phase2.exitcode.txt: must be "0"
         if "phase2.exitcode.txt" in resolved:
@@ -737,7 +790,14 @@ def _self_test():
                 "source": "enforcer-self-test",
                 "policy_digest": wl_policy,
                 "config_sha256": wl_config_sha,
-                "deny_events": [],
+                "summary_denied_count_delta": 1,
+                "deny_events": [
+                    {
+                        "case_id": "D1",
+                        "denied": True,
+                        "raw_excerpt_sha256": "sha256:" + "aa" * 32,
+                    }
+                ],
                 "delivery": {
                     "collected_outside_container": True,
                     "raw_evidence_sha256": raw_sha,
@@ -754,7 +814,10 @@ def _self_test():
                 "environment": {"hostname": "mars-self-test", "system_nameservers": ["127.0.0.11"]},
                 "probe_window_start_unix_ms": 1700000000000,
                 "probe_window_end_unix_ms": 1700000001000,
-                "cases": [{"id": "A1", "kind": "dns", "passed": True, "probe_rejected": False, "inconclusive": False}],
+                "cases": [
+                    {"id": "A1", "kind": "dns", "passed": True, "probe_rejected": False, "inconclusive": False},
+                    {"id": "D1", "kind": "deny_tcp", "passed": False, "probe_rejected": True, "inconclusive": False},
+                ],
                 "probe_script_sha256": probe_digest,
                 "config_sha256": wl_config_sha,
                 "policy_digest": wl_policy,
@@ -833,6 +896,51 @@ def _self_test():
         r_bad_deny_ev = make_report_dir("pass", tamper=lambda rep, rdir: (rdir / "deny_evidence.json").write_text('{"schema_version": 999}', encoding="utf-8"))
         v, _ = normalize(r_bad_deny_ev, cfg_with(True, "mars_real_machine", "Owner", "host-enforcer", "127.0.0.11"), ref_root=tmp)
         check("r2 B2 bad deny_evidence schema => fail", v == "fail", str(v))
+
+        # r3 M4 / m1: semantic completeness of deny_evidence & probe_phase.overall
+        def _write_ev(rdir, ev_doc):
+            (rdir / "deny_evidence.json").write_text(json.dumps(ev_doc), encoding="utf-8")
+
+        def _base_ev(rdir):
+            return json.loads((rdir / "deny_evidence.json").read_text(encoding="utf-8"))
+
+        r_empty_deny = make_report_dir("pass")
+        ev_e = _base_ev(r_empty_deny)
+        ev_e["deny_events"] = []
+        ev_e.pop("summary_denied_count_delta", None)
+        _write_ev(r_empty_deny, ev_e)
+        v, _ = normalize(r_empty_deny, cfg_with(True, "mars_real_machine", "Owner", "host-enforcer", "127.0.0.11"), ref_root=tmp)
+        check("r3 M4 empty deny_events + missing summary => fail", v == "fail", str(v))
+
+        r_emptydict = make_report_dir("pass")
+        ev_ed = _base_ev(r_emptydict)
+        ev_ed["deny_events"] = [{}]
+        _write_ev(r_emptydict, ev_ed)
+        v, _ = normalize(r_emptydict, cfg_with(True, "mars_real_machine", "Owner", "host-enforcer", "127.0.0.11"), ref_root=tmp)
+        check("r3 M4 deny_events=[{}] => fail", v == "fail", str(v))
+
+        r_mismatch_cid = make_report_dir("pass")
+        ev_mc = _base_ev(r_mismatch_cid)
+        ev_mc["deny_events"] = [{"case_id": "UNRELATED", "denied": True, "raw_excerpt_sha256": "sha256:" + "aa" * 32}]
+        _write_ev(r_mismatch_cid, ev_mc)
+        v, _ = normalize(r_mismatch_cid, cfg_with(True, "mars_real_machine", "Owner", "host-enforcer", "127.0.0.11"), ref_root=tmp)
+        check("r3 M4 deny_events case_id mismatch => fail", v == "fail", str(v))
+
+        r_pp_pass = make_report_dir("pass")
+        pp_doc = json.loads((r_pp_pass / "probe_phase.json").read_text(encoding="utf-8"))
+        pp_doc["overall"] = "pass"
+        pp_bytes = canonical_bytes(pp_doc)
+        pp_sha = "sha256:" + hashlib.sha256(pp_bytes).hexdigest()
+        (r_pp_pass / "probe_phase.json").write_bytes(pp_bytes)
+        ev_pp = _base_ev(r_pp_pass)
+        ev_pp["delivery"]["probe_phase_report_sha256"] = pp_sha
+        _write_ev(r_pp_pass, ev_pp)
+        rep_pp = json.loads((r_pp_pass / "probe_report.json").read_text(encoding="utf-8"))
+        rep_pp["probe_phase_report_sha256"] = pp_sha
+        rep_pp["evidence_summary"]["delivery"]["probe_phase_report_sha256"] = pp_sha
+        (r_pp_pass / "probe_report.json").write_text(json.dumps(rep_pp), encoding="utf-8")
+        v, _ = normalize(r_pp_pass, cfg_with(True, "mars_real_machine", "Owner", "host-enforcer", "127.0.0.11"), ref_root=tmp)
+        check("r3 m1 probe_phase.overall=pass => fail", v == "fail", str(v))
 
         # r2 M2: normalize rejects config with bogus ref_root
         v, _ = normalize(r_pass, cfg_with(True, "mars_real_machine", "Owner", "host-enforcer", "127.0.0.11"), ref_root=tmp / "missing_repo")

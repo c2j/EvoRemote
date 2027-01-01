@@ -127,7 +127,14 @@ def make_me_results(rdir, probe_sha, wl_sha, pol, overall="pass", report_mutate=
         "schema_version": 3,
         "policy_digest": pol,
         "config_sha256": wl_sha,
-        "deny_events": [],
+        "summary_denied_count_delta": 1,
+        "deny_events": [
+            {
+                "case_id": "D1",
+                "denied": True,
+                "raw_excerpt_sha256": "sha256:" + "aa" * 32,
+            }
+        ],
         "delivery": {
             "collected_outside_container": True,
             "raw_evidence_sha256": raw_sha,
@@ -146,7 +153,10 @@ def make_me_results(rdir, probe_sha, wl_sha, pol, overall="pass", report_mutate=
         "environment": {"hostname": "mars-cli-test", "system_nameservers": ["127.0.0.11"]},
         "probe_window_start_unix_ms": 1700000000000,
         "probe_window_end_unix_ms": 1700000001000,
-        "cases": [{"id": "A1", "kind": "dns", "passed": True, "probe_rejected": False, "inconclusive": False}],
+        "cases": [
+            {"id": "A1", "kind": "dns", "passed": True, "probe_rejected": False, "inconclusive": False},
+            {"id": "D1", "kind": "deny_tcp", "passed": False, "probe_rejected": True, "inconclusive": False},
+        ],
         "probe_script_sha256": probe_sha,
         "config_sha256": wl_sha,
         "policy_digest": pol,
@@ -630,6 +640,83 @@ def main():
         write_json(d / "cfg_bad_pin.json", c_bad_pin)
         rc, out, tb = run_cli(ME_GATE, ["--normalize", str(r1c), "--config", str(d / "cfg_bad_pin.json")])
         check("r2-M2b --normalize tampered policy pin => usage(64)", rc, 64, out, tb, "CONFIG PIN MISMATCH")
+
+        # ====================================================================
+        # r3 blind review regressions (M4, m1)
+        # ====================================================================
+
+        # r3-M4a: empty deny_events + missing summary_denied_count_delta => fail(1)
+        r3_empty = make_me_results(
+            d / "r3_empty", probe_sha, wl_sha, pol,
+            ev_mutate=lambda ev: (ev.update({"deny_events": []}), ev.pop("summary_denied_count_delta", None)),
+        )
+        rc, out, tb = run_cli(ME_GATE, ["--normalize", str(r3_empty), "--config", str(d / "config.json")])
+        check("r3-M4a empty deny_events + missing summary => fail(1)", rc, 1, out, tb, "VERDICT: FAIL")
+
+        # r3-M4b: deny_events=[{}] (empty object) => fail(1)
+        r3_emptyobj = make_me_results(
+            d / "r3_emptyobj", probe_sha, wl_sha, pol,
+            ev_mutate=lambda ev: ev.update({"deny_events": [{}]}),
+        )
+        rc, out, tb = run_cli(ME_GATE, ["--normalize", str(r3_emptyobj), "--config", str(d / "config.json")])
+        check("r3-M4b deny_events=[{}] => fail(1)", rc, 1, out, tb, "VERDICT: FAIL")
+
+        # r3-M4c: deny_events case_id unrelated to report deny cases => fail(1)
+        r3_mismatch = make_me_results(
+            d / "r3_mismatch", probe_sha, wl_sha, pol,
+            ev_mutate=lambda ev: ev.update({
+                "deny_events": [{"case_id": "UNRELATED", "denied": True, "raw_excerpt_sha256": "sha256:" + "aa" * 32}]
+            }),
+        )
+        rc, out, tb = run_cli(ME_GATE, ["--normalize", str(r3_mismatch), "--config", str(d / "config.json")])
+        check("r3-M4c deny_events case_id mismatch => fail(1)", rc, 1, out, tb, "VERDICT: FAIL")
+
+        # r3-M4d: denied=False / bad raw_excerpt_sha256 / summary_denied_count_delta bool or < count => fail(1)
+        r3_denied_false = make_me_results(
+            d / "r3_denied_false", probe_sha, wl_sha, pol,
+            ev_mutate=lambda ev: ev["deny_events"][0].update({"denied": False}),
+        )
+        rc, out, tb = run_cli(ME_GATE, ["--normalize", str(r3_denied_false), "--config", str(d / "config.json")])
+        check("r3-M4d deny_events denied=false => fail(1)", rc, 1, out, tb, "VERDICT: FAIL")
+
+        r3_bad_excerpt = make_me_results(
+            d / "r3_bad_excerpt", probe_sha, wl_sha, pol,
+            ev_mutate=lambda ev: ev["deny_events"][0].update({"raw_excerpt_sha256": "not-a-digest"}),
+        )
+        rc, out, tb = run_cli(ME_GATE, ["--normalize", str(r3_bad_excerpt), "--config", str(d / "config.json")])
+        check("r3-M4e deny_events bad raw_excerpt_sha256 => fail(1)", rc, 1, out, tb, "VERDICT: FAIL")
+
+        r3_bool_delta = make_me_results(
+            d / "r3_bool_delta", probe_sha, wl_sha, pol,
+            ev_mutate=lambda ev: ev.update({"summary_denied_count_delta": True}),
+        )
+        rc, out, tb = run_cli(ME_GATE, ["--normalize", str(r3_bool_delta), "--config", str(d / "config.json")])
+        check("r3-M4f summary_denied_count_delta bool => fail(1)", rc, 1, out, tb, "VERDICT: FAIL")
+
+        r3_short_delta = make_me_results(
+            d / "r3_short_delta", probe_sha, wl_sha, pol,
+            ev_mutate=lambda ev: ev.update({"summary_denied_count_delta": 0}),
+        )
+        rc, out, tb = run_cli(ME_GATE, ["--normalize", str(r3_short_delta), "--config", str(d / "config.json")])
+        check("r3-M4g summary_denied_count_delta < required deny count => fail(1)", rc, 1, out, tb, "VERDICT: FAIL")
+
+        # r3-M4h: deny_proxy_env is exempt from deny_events cross-check => pass(0)
+        r3_exempt = make_me_results(
+            d / "r3_exempt", probe_sha, wl_sha, pol,
+            report_mutate=lambda rep, _: rep["cases"].append(
+                {"id": "D15-proxy-env", "kind": "deny_proxy_env", "passed": False, "probe_rejected": True, "inconclusive": False}
+            ),
+        )
+        rc, out, tb = run_cli(ME_GATE, ["--normalize", str(r3_exempt), "--config", str(d / "config.json")])
+        check("r3-M4h deny_proxy_env exempt => pass(0)", rc, 0, out, tb, "VERDICT: PASS")
+
+        # r3-m1: probe_phase.overall == "pass" (must be "pending_evidence") => fail(1)
+        r3_pp_pass = make_me_results(
+            d / "r3_pp_pass", probe_sha, wl_sha, pol,
+            phase_mutate=lambda pp: pp.update({"overall": "pass"}),
+        )
+        rc, out, tb = run_cli(ME_GATE, ["--normalize", str(r3_pp_pass), "--config", str(d / "config.json")])
+        check("r3-m1 probe_phase.overall=pass => fail(1)", rc, 1, out, tb, "VERDICT: FAIL")
 
     failures = [r for r in results if not r[1]]
     print(f"m2-gates CLI adversarial suite: {len(results)} checks, {len(failures)} failures")
