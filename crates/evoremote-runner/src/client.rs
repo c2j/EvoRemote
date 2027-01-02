@@ -3,11 +3,13 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use evoremote_protocol::e2::{
-    CancelStatusBody, DispatchBody, ReconcileBody, RegisterRunnerBody, RunnerEventBody,
-    RunnerHeartbeatBody, SideEffectClass, StartAckBody, StartClaimBody,
+    CancelStatusBody, CreateApprovalBody, DispatchBody, LeaseBeginBody, LeaseSettleBody,
+    ReconcileBody, RegisterRunnerBody, RunnerEventBody, RunnerHeartbeatBody, SideEffectClass,
+    StartAckBody, StartClaimBody,
 };
 use evoremote_protocol::{
-    AttemptId, IntentId, MigrationId, OperationId, PlatformInstanceId, RunnerId, TaskId,
+    ApprovalId, ApprovalScope, AttemptId, IntentId, MigrationId, OperationId, PlatformInstanceId,
+    RunnerId, TaskId, TenantId,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -128,6 +130,106 @@ pub struct ReconcileView {
     pub was_frozen: bool,
     pub authoritative_epoch: u64,
     pub attempt_id: AttemptId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseView {
+    pub lease_id: String,
+    pub tenant_id: TenantId,
+    pub task_id: TaskId,
+    pub migration_id: MigrationId,
+    pub attempt_id: AttemptId,
+    pub execution_epoch: u64,
+    pub approval_id: ApprovalId,
+    pub decision_kind: String,
+    #[serde(default)]
+    pub grant_id: Option<String>,
+    pub grant_version: u64,
+    pub policy_version: u64,
+    pub policy_digest: String,
+    pub option_id: String,
+    pub option_fingerprint: String,
+    pub lease_scope: ApprovalScope,
+    pub fence_token: u64,
+    pub state: String,
+    pub issued_at_unix_ms: u64,
+    pub expires_at_unix_ms: u64,
+    #[serde(default)]
+    pub begun_at_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub settled_at_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub settlement: Option<String>,
+    #[serde(default)]
+    pub revoke_requested_at_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub outstanding_timeout_at_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub unknown_effect_review_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BarrierView {
+    pub barrier_id: String,
+    pub tenant_id: TenantId,
+    pub task_id: TaskId,
+    pub migration_id: MigrationId,
+    pub attempt_id: AttemptId,
+    pub triggered_by: String,
+    pub fence_at_trigger: u64,
+    pub state: String,
+    #[serde(default)]
+    pub pending_lease_ids: Vec<String>,
+    pub started_at_unix_ms: u64,
+    pub deadline_unix_ms: u64,
+    #[serde(default)]
+    pub unknown_effect_review_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalCreateView {
+    pub approval_id: ApprovalId,
+    pub status: String,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub decision_kind: Option<String>,
+    #[serde(default)]
+    pub option_id: Option<String>,
+    #[serde(default)]
+    pub lease: Option<LeaseView>,
+    #[serde(default)]
+    pub details: Option<Value>,
+    #[serde(default)]
+    pub replayed: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseBeginView {
+    pub lease: LeaseView,
+    pub status: String,
+    #[serde(default)]
+    pub replayed: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseSettleView {
+    pub lease: LeaseView,
+    pub status: String,
+    pub settlement: String,
+    #[serde(default)]
+    pub barriers: Vec<BarrierView>,
+    #[serde(default)]
+    pub drained: bool,
+    #[serde(default)]
+    pub revocation_pending: bool,
+    #[serde(default)]
+    pub replayed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -300,6 +402,34 @@ impl ControllerClient {
         parse_reply(reply)
     }
 
+    pub fn create_approval(
+        &self,
+        body: &CreateApprovalBody,
+    ) -> Result<ApprovalCreateView, ClientError> {
+        let value = self.post_internal("approvals", body)?;
+        Self::decode(value, "create_approval")
+    }
+
+    pub fn begin_lease(
+        &self,
+        lease_id: &str,
+        body: &LeaseBeginBody,
+    ) -> Result<LeaseBeginView, ClientError> {
+        let encoded = encode_path_segment(lease_id);
+        let value = self.post_internal(&format!("leases/{encoded}/begin"), body)?;
+        Self::decode(value, "lease_begin")
+    }
+
+    pub fn settle_lease(
+        &self,
+        lease_id: &str,
+        body: &LeaseSettleBody,
+    ) -> Result<LeaseSettleView, ClientError> {
+        let encoded = encode_path_segment(lease_id);
+        let value = self.post_internal(&format!("leases/{encoded}/settle"), body)?;
+        Self::decode(value, "lease_settle")
+    }
+
     pub fn dispatch_body(
         &self,
         task_id: TaskId,
@@ -318,6 +448,19 @@ impl ControllerClient {
             class,
         }
     }
+}
+
+fn encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{byte:02X}"));
+        }
+    }
+    out
 }
 
 fn protocol_client_error(err: serde_json::Error) -> ClientError {

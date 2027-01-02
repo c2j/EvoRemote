@@ -76,6 +76,13 @@ pub struct TerminalOutput {
     pub exit: Option<TerminalExit>,
 }
 
+/// Outcome of [`TerminalManager::release_with_exit`].
+#[derive(Clone, Debug)]
+pub struct ReleaseOutcome {
+    pub evidence: Option<StopEvidence>,
+    pub exit: Option<TerminalExit>,
+}
+
 #[derive(Clone, Debug)]
 pub enum TerminalError {
     NotFound(String),
@@ -409,12 +416,29 @@ impl TerminalManager {
     }
 
     pub fn release(&self, terminal_id: &str) -> Result<Option<StopEvidence>, TerminalError> {
+        self.release_with_exit(terminal_id)
+            .map(|outcome| outcome.evidence)
+    }
+
+    /// Same as [`Self::release`], additionally reporting the exit status of the
+    /// root process when it had already exited on its own. In that case the
+    /// command ran to completion: `evidence` is only `Some` when lingering
+    /// descendants had to be reaped, so callers can book the effect as
+    /// completed instead of `unknown`.
+    pub fn release_with_exit(
+        &self,
+        terminal_id: &str,
+    ) -> Result<ReleaseOutcome, TerminalError> {
         let entry = self.entry(terminal_id)?;
-        let running = {
+        let exit = {
             let status = entry.runtime.status.lock().expect("terminal status mutex");
-            !status.known
+            if status.known {
+                status.exit.clone()
+            } else {
+                None
+            }
         };
-        let evidence = if running {
+        let evidence = if exit.is_none() {
             Some(terminate_entry(&entry))
         } else {
             // Reap any tracked descendant that outlived the root process.
@@ -428,7 +452,7 @@ impl TerminalManager {
         entry.released.store(true, Ordering::SeqCst);
         let mut inner = self.inner.lock().expect("terminal manager mutex");
         inner.entries.remove(terminal_id);
-        Ok(evidence)
+        Ok(ReleaseOutcome { evidence, exit })
     }
 
     pub fn kill_all(&self) -> Vec<StopEvidence> {

@@ -34,8 +34,9 @@ pub mod terminal;
 pub mod toolhost;
 
 pub use client::{
-    AckStartView, ClientError, ControllerClient, DispatchView, EventAck, HeartbeatView,
-    ReconcileView, Registration, StartClaimView,
+    AckStartView, ApprovalCreateView, BarrierView, ClientError, ControllerClient, DispatchView,
+    EventAck, HeartbeatView, LeaseBeginView, LeaseSettleView, LeaseView, ReconcileView,
+    Registration, StartClaimView,
 };
 pub use effects::{EffectGate, FaultTarget, FsWriteOutcome, NetworkOutcome};
 pub use error::{EffectError, RunnerError};
@@ -49,11 +50,16 @@ pub use runner::{
 };
 pub use runtime::{RuntimeState, RuntimeTransitionError, check_transition};
 pub use state::{
-    AttemptContext, AttemptRecord, EffectRecord, EffectReview, EffectState, ExecutionResult,
-    LocalEvent, RecoveryReport, RecoveryResult, RunnerAudit, RunnerState, RunnerStore,
+    ApprovalRecoveryReport, ApprovalTrackingRecord, AttemptContext, AttemptRecord,
+    BarrierTrackingRecord, EffectRecord, EffectReview, EffectState, ExecutionResult,
+    LeaseTrackingRecord, LocalEvent, RecoveryReport, RecoveryResult, RunnerAudit, RunnerState,
+    RunnerStore,
 };
 pub use terminal::{
-    StopEvidence, TerminalError, TerminalExit, TerminalHandle, TerminalManager, TerminalOutput, TerminalSpec,
-    process_alive, terminate_orphaned_tree,
+    ReleaseOutcome, StopEvidence, TerminalError, TerminalExit, TerminalHandle, TerminalManager,
+    TerminalOutput, TerminalSpec, process_alive, terminate_orphaned_tree,
 };
-pub use toolhost::{PermissionMode, RpcError, ToolHost};
+pub use toolhost::{
+    ApprovalAnswerDelivery, ConsumedApproval, ControllerApprovalConfig, LeaseSettlement,
+    PermissionMode, RpcError, ToolHost,
+};

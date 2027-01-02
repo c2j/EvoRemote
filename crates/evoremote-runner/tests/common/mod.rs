@@ -51,6 +51,7 @@ pub fn test_approval_policy() -> Value {
         "default_decision": "require_approval",
         "tools": [
             {"tool_class": "terminal", "logical_path_prefix": null, "decision": "pre_grantable"},
+            {"tool_class": "fs_write", "logical_path_prefix": null, "decision": "requires_approval"},
             {"tool_class": "browser", "logical_path_prefix": null, "decision": "requires_approval"},
             {"tool_class": "network", "logical_path_prefix": null, "decision": "denied"}
         ],

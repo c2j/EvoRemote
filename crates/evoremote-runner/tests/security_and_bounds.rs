@@ -290,6 +290,8 @@ fn auto_approve_uses_explicit_permission_kind_and_rejects_spoof_or_unknown_kinds
     let state_dir = env.dir.join("runner-state");
     let mut config = runner_config(addr, &flow, state_dir, env.runner_clock());
     config.permission_mode = PermissionMode::AutoApprove;
+    config.controller_approval =
+        Some(evoremote_runner::ControllerApprovalConfig::legacy_local_auto_approve_for_tests());
     let mut runner = Runner::open(config).expect("open auto-approve runner");
     let info = match runner.begin_attempt(begin_request(&flow)).expect("begin") {
         AttemptStart::Running(info) => info,
@@ -605,9 +607,13 @@ fn state_total_size_limit_rejects_growth_before_disk_or_memory_mutation() {
         effects: Vec::new(),
         audits: Vec::new(),
         events,
+        approvals: Vec::new(),
+        leases: Vec::new(),
+        barriers: Vec::new(),
         next_effect_sequence: 0,
         next_audit_sequence: 0,
         next_event_sequence: 32,
+        next_approval_sequence: 0,
         frozen: false,
         freeze_since_unix_ms: None,
         freeze_reason: None,
