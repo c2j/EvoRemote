@@ -75,6 +75,7 @@ pub mod package;
 pub mod execution;
 pub mod approval;
 pub mod production;
+pub mod profile;
 pub mod daemon;
 
 /// Persisted controller state. Private: callers can only change it through

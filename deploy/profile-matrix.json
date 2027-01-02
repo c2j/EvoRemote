@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "profiles": [
+    {
+      "profile_id": "opencode-v1",
+      "image_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+      "base_os": "debian-bookworm",
+      "arch": "x86_64",
+      "runner_version": "0.1.0",
+      "protocol_version": "1",
+      "agent_version": "opencode-acp-v1",
+      "adapter_version": "eb-plugin-acp-agent-v1",
+      "toolchain_version": "rustc-1.100.1",
+      "user": "evoremote",
+      "locale": "C.UTF-8",
+      "path": "/usr/local/bin:/usr/bin:/bin",
+      "directories": {
+        "workspace": "/work/workspace",
+        "state": "/work/state",
+        "tmp": "/work/tmp"
+      },
+      "container_policy": {
+        "non_root": true,
+        "read_only_root": true,
+        "no_new_privileges": true,
+        "docker_socket_mounted": false,
+        "host_home_mounted": false,
+        "host_pid_namespace": false,
+        "privileged": false
+      },
+      "capabilities": {
+        "native_resume": true,
+        "pause_quiesce": true,
+        "cancel_ack": true,
+        "exit_probe": true,
+        "max_concurrency": 4,
+        "freeze_capability_evidence": {
+          "status": "pending_e4_spike",
+          "reference": null,
+          "sha256_digest": null,
+          "terminal_wait_and_kill_verified": false,
+          "process_tree_stop_verified": false
+        }
+      },
+      "egress_profile_id": "mars-prod-egress-v1",
+      "egress_whitelist": [
+        "api.openai.com:443",
+        "api.anthropic.com:443"
+      ],
+      "secret_injection_scope": {
+        "doc_ref": "docs/24-m2-security-gates.md",
+        "refs_only": true,
+        "bundle_values_forbidden": true,
+        "allowed_secret_namespaces": [
+          "evoremote/provider/opencode"
+        ]
+      },
+      "admission_status": "blocked_pending_evidence"
+    }
+  ]
+}

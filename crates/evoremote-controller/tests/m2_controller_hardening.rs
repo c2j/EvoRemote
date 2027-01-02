@@ -848,7 +848,12 @@ fn server_policy_ceiling_rejects_relaxation_allows_tightening_and_enforces_effec
             .expect("replace tenant ceiling");
     }
 
-    let daemon = RunningDaemon::start(env.config()).unwrap();
+    // Explicit opt-in IntersectMin preserves legacy min-intersection behavior.
+    let daemon = RunningDaemon::start(
+        env.config()
+            .with_numeric_cap_mode(evoremote_controller::approval::NumericCapMode::IntersectMin),
+    )
+    .unwrap();
     let addr = daemon.addr();
     // Package is silent on fs_write:secret/ and declares max_ttl_seconds=3600;
     // validate succeeds with ceiling intersection recorded.

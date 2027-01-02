@@ -598,6 +598,8 @@ pub type Clock = Box<dyn Fn() -> u64 + Send + Sync>;
 #[serde(deny_unknown_fields)]
 pub struct PersistenceFailureAlert {
     pub alert_id: String,
+    #[serde(default)]
+    pub tenant_id: Option<TenantId>,
     pub scope: String,
     pub reason: String,
     pub error: String,
@@ -608,6 +610,62 @@ pub struct PersistenceFailureAlert {
 }
 
 const MAX_FAILURE_ALERTS: usize = 256;
+pub const DEFAULT_FAILURE_AUDIT_MAX_BYTES: u64 = 1024 * 1024;
+pub const MIN_FAILURE_AUDIT_MAX_BYTES: u64 = 1024;
+pub const HARD_CAP_FAILURE_AUDIT_MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_FAILURE_AUDIT_MAX_ENTRIES: usize = 512;
+pub const MIN_FAILURE_AUDIT_MAX_ENTRIES: usize = 1;
+pub const HARD_CAP_FAILURE_AUDIT_MAX_ENTRIES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FailureAuditConfig {
+    pub max_bytes: u64,
+    pub max_entries: usize,
+}
+
+impl Default for FailureAuditConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_FAILURE_AUDIT_MAX_BYTES,
+            max_entries: DEFAULT_FAILURE_AUDIT_MAX_ENTRIES,
+        }
+    }
+}
+
+impl FailureAuditConfig {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if self.max_bytes < MIN_FAILURE_AUDIT_MAX_BYTES
+            || self.max_bytes > HARD_CAP_FAILURE_AUDIT_MAX_BYTES
+        {
+            return Err(ProtocolError::new(
+                "invalid_failure_audit_config",
+                400,
+                format!(
+                    "failure_audit.max_bytes must be within {}..={}",
+                    MIN_FAILURE_AUDIT_MAX_BYTES, HARD_CAP_FAILURE_AUDIT_MAX_BYTES
+                ),
+                false,
+                json!({"field": "max_bytes", "value": self.max_bytes}),
+            ));
+        }
+        if self.max_entries < MIN_FAILURE_AUDIT_MAX_ENTRIES
+            || self.max_entries > HARD_CAP_FAILURE_AUDIT_MAX_ENTRIES
+        {
+            return Err(ProtocolError::new(
+                "invalid_failure_audit_config",
+                400,
+                format!(
+                    "failure_audit.max_entries must be within {}..={}",
+                    MIN_FAILURE_AUDIT_MAX_ENTRIES, HARD_CAP_FAILURE_AUDIT_MAX_ENTRIES
+                ),
+                false,
+                json!({"field": "max_entries", "value": self.max_entries}),
+            ));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -626,22 +684,150 @@ fn failure_audit_path(state_path: &Path) -> PathBuf {
     crate::data_dir(state_path).join("failure-audit.jsonl")
 }
 
-fn append_failure_audit_entry(path: &Path, entry: &FailureAuditEntry) -> std::io::Result<()> {
+fn rotate_failure_audit_if_needed(path: &Path, config: FailureAuditConfig) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+    let meta = std::fs::metadata(path)?;
+    let bytes = std::fs::read(path)?;
+    let lines: Vec<&[u8]> = bytes
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .collect();
+    if meta.len() <= config.max_bytes && lines.len() <= config.max_entries {
+        return Ok(());
+    }
+    let max_bytes = config.max_bytes as usize;
+    let mut kept_rev: Vec<&[u8]> = Vec::new();
+    let mut total_bytes: usize = 0;
+    for line in lines.iter().rev() {
+        let entry_len = line.len().saturating_add(1); // include trailing '\n'
+        if kept_rev.len() >= config.max_entries {
+            break;
+        }
+        if !kept_rev.is_empty() && total_bytes.saturating_add(entry_len) > max_bytes {
+            break;
+        }
+        if kept_rev.is_empty() && entry_len > max_bytes {
+            // Keep the newest single entry only if it cannot fit otherwise,
+            // bounded strictly on subsequent writes.
+            kept_rev.push(*line);
+            break;
+        }
+        kept_rev.push(*line);
+        total_bytes = total_bytes.saturating_add(entry_len);
+    }
+    kept_rev.reverse();
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent dir"))?;
+    let tmp_path = parent.join(format!(".failure-audit.{}.tmp", crate::random_token("rot")));
+    let mut out = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp_path)?;
+    for line in kept_rev {
+        out.write_all(line)?;
+        out.write_all(b"\n")?;
+    }
+    out.sync_all()?;
+    drop(out);
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+fn rewrite_failure_audit_alerts(
+    path: &Path,
+    alerts: &[PersistenceFailureAlert],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if !path.exists() && alerts.is_empty() {
+        return Ok(());
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent dir"))?;
+    std::fs::create_dir_all(parent)?;
+    let tmp_path = parent.join(format!(
+        ".failure-audit.{}.tmp",
+        crate::random_token("prune")
+    ));
+    let mut out = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp_path)?;
+    for alert in alerts {
+        let entry = FailureAuditEntry::Alert {
+            alert: alert.clone(),
+        };
+        let mut line = serde_json::to_vec(&entry)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        line.push(b'\n');
+        out.write_all(&line)?;
+    }
+    out.sync_all()?;
+    drop(out);
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+fn append_failure_audit_entry(
+    path: &Path,
+    entry: &FailureAuditEntry,
+    config: FailureAuditConfig,
+) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let mut line = serde_json::to_vec(entry)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     line.push(b'\n');
+    let needs_leading_newline = match std::fs::OpenOptions::new().read(true).open(path) {
+        Ok(mut existing) => {
+            let len = existing.metadata()?.len();
+            if len > 0 {
+                existing.seek(SeekFrom::End(-1))?;
+                let mut last = [0u8; 1];
+                existing.read_exact(&mut last)?;
+                last[0] != b'\n'
+            } else {
+                false
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err),
+    };
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
         .open(path)?;
+    // Tighten permissions even if the file previously existed with a looser mode.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    if needs_leading_newline {
+        file.write_all(b"\n")?;
+    }
     file.write_all(&line)?;
-    file.sync_all()
+    file.sync_all()?;
+    drop(file);
+    let _ = rotate_failure_audit_if_needed(path, config);
+    Ok(())
 }
 
 fn load_failure_alerts(path: &Path) -> Vec<PersistenceFailureAlert> {
@@ -687,12 +873,14 @@ fn load_failure_alerts(path: &Path) -> Vec<PersistenceFailureAlert> {
 pub struct Authority {
     path: PathBuf,
     failure_audit_log: PathBuf,
+    failure_audit_config: FailureAuditConfig,
     alerts: Vec<PersistenceFailureAlert>,
     state: AuthorityState,
     clock: Clock,
     owner: crate::OwnerGuard,
     blocked: bool,
     idempotency_retention_ms: u64,
+    numeric_cap_mode: approval::NumericCapMode,
     production: ProductionPolicy,
 }
 
@@ -885,16 +1073,336 @@ impl Authority {
         let mut authority = Self {
             path,
             failure_audit_log,
+            failure_audit_config: FailureAuditConfig::default(),
             alerts,
             state: AuthorityState::new(state.incarnation.clone()),
             clock: clock_for_struct,
             owner,
             blocked: false,
             idempotency_retention_ms,
+            numeric_cap_mode: approval::NumericCapMode::StrictReject,
             production,
         };
         authority.commit_state(state)?;
         Ok(authority)
+    }
+
+    pub fn set_failure_audit_config(
+        &mut self,
+        config: FailureAuditConfig,
+    ) -> Result<(), ProtocolError> {
+        config.validate()?;
+        self.failure_audit_config = config;
+        Ok(())
+    }
+
+    pub fn failure_audit_config(&self) -> FailureAuditConfig {
+        self.failure_audit_config
+    }
+
+    pub fn set_numeric_cap_mode(&mut self, mode: approval::NumericCapMode) {
+        self.numeric_cap_mode = mode;
+    }
+
+    pub fn numeric_cap_mode(&self) -> approval::NumericCapMode {
+        self.numeric_cap_mode
+    }
+
+    pub fn list_policy_ceilings(&self, tenant_filter: Option<&TenantId>) -> Value {
+        let items: Vec<Value> = self
+            .state
+            .approval_domain
+            .policy_ceilings
+            .iter()
+            .filter(|c| tenant_filter.is_none_or(|t| &c.tenant_id == t))
+            .map(|c| {
+                json!({
+                    "ceiling_id": c.ceiling_id,
+                    "tenant_id": c.tenant_id,
+                    "scope": c.scope.describe(),
+                    "policy_digest": c.policy_digest,
+                    "registered_at_unix_ms": c.registered_at_unix_ms,
+                    "note": c.note,
+                })
+            })
+            .collect();
+        json!({
+            "total": items.len(),
+            "ceilings": items,
+        })
+    }
+
+    /// M3-B1 executable data retention cleanup (docs/01 §10.5).
+    ///
+    /// Runs persist-first: clones `self.state`, prunes only expired
+    /// non-authoritative records (idempotency keys, approval idempotency keys
+    /// meeting B5 conditions, replayable events for terminal migrations, and
+    /// non-security `Applied` operational audits), counts removals per tenant,
+    /// appends a `retention_cleanup` audit record per affected tenant, and
+    /// persists atomically before updating in-memory state. Pruned alerts are
+    /// removed from `failure-audit.jsonl` first; if the authoritative commit
+    /// that follows fails, they are appended back to the log (best effort) so
+    /// disk and memory stay aligned. Unacknowledged
+    /// alerts, security rejections (`AuditOutcome::Rejected`), fences,
+    /// migrations, live leases, pending approvals, and policy ceilings are
+    /// NEVER deleted.
+    ///
+    /// When `config.dry_run` is true, computes counts without mutating state
+    /// or persisting.
+    pub fn run_retention_cleanup(
+        &mut self,
+        config: &crate::production::RetentionGovernanceConfig,
+        tenant_scope: Option<&TenantId>,
+        actor: &str,
+        now: u64,
+    ) -> Result<Value, ProtocolError> {
+        if let Err(err) = config.validate() {
+            return Err(ProtocolError::new(
+                err.code,
+                400,
+                err.detail,
+                false,
+                json!({}),
+            ));
+        }
+        self.check_blocked()?;
+
+        let mut candidate = self.state.clone();
+        let mut removed_idempotency: BTreeMap<TenantId, usize> = BTreeMap::new();
+        let mut removed_events: BTreeMap<TenantId, usize> = BTreeMap::new();
+        let mut removed_audits: BTreeMap<TenantId, usize> = BTreeMap::new();
+        let mut removed_alerts: BTreeMap<TenantId, usize> = BTreeMap::new();
+
+        // Determine tasks that still have any non-terminal migration.
+        let active_tasks: std::collections::BTreeSet<(TenantId, TaskId)> = candidate
+            .migrations
+            .iter()
+            .filter(|m| m.phase != MigrationPhase::Aborted && m.phase != MigrationPhase::Resumed)
+            .map(|m| (m.tenant_id.clone(), m.task_id.clone()))
+            .collect();
+
+        // 1. Prune expired general idempotency records.
+        let idem_retention = config.idempotency_retention_ms;
+        candidate.idempotency.retain(|record| {
+            let in_scope = tenant_scope.is_none_or(|t| &record.tenant_id == t);
+            if in_scope && now.saturating_sub(record.created_at_unix_ms) >= idem_retention {
+                *removed_idempotency
+                    .entry(record.tenant_id.clone())
+                    .or_insert(0) += 1;
+                false
+            } else {
+                true
+            }
+        });
+
+        // 2. Prune approval idempotency records meeting B5 conditions (30d + terminal),
+        // strictly bounded by tenant_scope when provided.
+        let removed_approval_idempotency =
+            self.cleanup_approval_idempotency(&mut candidate, tenant_scope, now);
+        let removed_approval_idem: usize = removed_approval_idempotency.values().sum();
+
+        // 3. Prune expired replayable task events ONLY for terminal tasks.
+        let event_retention = config.event_retention_ms;
+        candidate.events.retain(|event| {
+            let in_scope = tenant_scope.is_none_or(|t| &event.tenant_id == t);
+            let task_active =
+                active_tasks.contains(&(event.tenant_id.clone(), event.task_id.clone()));
+            if in_scope
+                && !task_active
+                && now.saturating_sub(event.occurred_at_unix_ms) >= event_retention
+            {
+                *removed_events.entry(event.tenant_id.clone()).or_insert(0) += 1;
+                false
+            } else {
+                true
+            }
+        });
+
+        // 4. Prune expired non-security operational Applied audits ONLY.
+        // Security rejections, ceiling registrations, fence ops, and retention
+        // cleanup audits are authoritative security records and are preserved.
+        let audit_retention = config.audit_retention_ms;
+        let is_protected_audit = |record: &AuditRecord| -> bool {
+            matches!(record.outcome, AuditOutcome::Rejected(_))
+                || matches!(
+                    record.operation.as_str(),
+                    "policy_ceiling_register"
+                        | "retention_cleanup"
+                        | "approval_idempotency_cleanup"
+                        | "source_release"
+                        | "commit"
+                        | "abort"
+                        | "unfreeze_source"
+                )
+                || record
+                    .task_id
+                    .as_ref()
+                    .is_some_and(|tid| active_tasks.contains(&(record.tenant_id.clone(), tid.clone())))
+        };
+        candidate.audits.retain(|record| {
+            let in_scope = tenant_scope.is_none_or(|t| &record.tenant_id == t);
+            if in_scope
+                && !is_protected_audit(record)
+                && now.saturating_sub(record.occurred_at_unix_ms) >= audit_retention
+            {
+                *removed_audits.entry(record.tenant_id.clone()).or_insert(0) += 1;
+                false
+            } else {
+                true
+            }
+        });
+
+        // 5. Compute acknowledged expired alerts to prune (unacknowledged NEVER removed).
+        let alert_retention = config.alert_retention_ms;
+        let mut system_removed_alerts: usize = 0;
+        let mut kept_alerts = Vec::with_capacity(self.alerts.len());
+        let mut pruned_alerts: Vec<PersistenceFailureAlert> = Vec::new();
+        for alert in &self.alerts {
+            let in_scope = match (tenant_scope, alert.tenant_id.as_ref()) {
+                (None, _) => true,
+                (Some(t), Some(at)) => t == at,
+                (Some(_), None) => false,
+            };
+            let ack_ts = alert.acknowledged_at_unix_ms.unwrap_or(alert.occurred_at_unix_ms);
+            if in_scope
+                && alert.acknowledged
+                && now.saturating_sub(ack_ts) >= alert_retention
+            {
+                if let Some(tid) = &alert.tenant_id {
+                    *removed_alerts.entry(tid.clone()).or_insert(0) += 1;
+                } else {
+                    system_removed_alerts = system_removed_alerts.saturating_add(1);
+                }
+                pruned_alerts.push(alert.clone());
+            } else {
+                kept_alerts.push(alert.clone());
+            }
+        }
+
+        let mut affected_tenants: std::collections::BTreeSet<TenantId> =
+            std::collections::BTreeSet::new();
+        affected_tenants.extend(removed_idempotency.keys().cloned());
+        affected_tenants.extend(removed_approval_idempotency.keys().cloned());
+        affected_tenants.extend(removed_events.keys().cloned());
+        affected_tenants.extend(removed_audits.keys().cloned());
+        affected_tenants.extend(removed_alerts.keys().cloned());
+
+        let mut by_tenant = serde_json::Map::new();
+        for tid in &affected_tenants {
+            let idemp = removed_idempotency.get(tid).copied().unwrap_or(0);
+            let app_idemp = removed_approval_idempotency.get(tid).copied().unwrap_or(0);
+            let evts = removed_events.get(tid).copied().unwrap_or(0);
+            let auds = removed_audits.get(tid).copied().unwrap_or(0);
+            let alrts = removed_alerts.get(tid).copied().unwrap_or(0);
+            by_tenant.insert(
+                tid.as_str().to_owned(),
+                json!({
+                    "idempotency": idemp,
+                    "approval_idempotency": app_idemp,
+                    "events": evts,
+                    "audits": auds,
+                    "alerts": alrts,
+                }),
+            );
+            if !config.dry_run {
+                Self::audit_apply(
+                    &mut candidate,
+                    tid,
+                    actor,
+                    None,
+                    None,
+                    "retention_cleanup",
+                    format!(
+                        "cleaned idempotency={idemp}, approval_idempotency={app_idemp}, events={evts}, audits={auds}, alerts={alrts}"
+                    ),
+                    now,
+                );
+            }
+        }
+
+        let total_removed_idempotency = removed_idempotency.values().sum::<usize>();
+        let total_removed_events = removed_events.values().sum::<usize>();
+        let total_removed_audits = removed_audits.values().sum::<usize>();
+        let total_removed_alerts = self.alerts.len().saturating_sub(kept_alerts.len());
+        let has_changes = total_removed_idempotency > 0
+            || removed_approval_idem > 0
+            || total_removed_events > 0
+            || total_removed_audits > 0
+            || total_removed_alerts > 0;
+
+        let response = json!({
+            "dry_run": config.dry_run,
+            "occurred_at_unix_ms": now,
+            "removed": {
+                "idempotency": total_removed_idempotency,
+                "approval_idempotency": removed_approval_idem,
+                "events": total_removed_events,
+                "audits": total_removed_audits,
+                "alerts": total_removed_alerts,
+                "system_alerts": system_removed_alerts,
+            },
+            "by_tenant": by_tenant,
+        });
+
+        if config.dry_run || !has_changes {
+            return Ok(response);
+        }
+
+        // Persist-first for out-of-band failure-audit log: fail closed before
+        // committing retention_cleanup audit or mutating in-memory alerts.
+        // The owner-lock check mirrors `persist_state`: the log is never
+        // rewritten by an instance that no longer owns the data directory.
+        if total_removed_alerts > 0 {
+            self.ensure_owner(tenant_scope)?;
+            rewrite_failure_audit_alerts(&self.failure_audit_log, &kept_alerts).map_err(|err| {
+                ProtocolError::persistence_failed(format!(
+                    "failed to rewrite failure-audit log during retention cleanup: {err}"
+                ))
+            })?;
+        }
+
+        // Persist-first: commit authoritative state before pruning in-memory alerts.
+        // If the commit fails AFTER the log was rewritten, the pruned alerts
+        // are already gone from disk while memory (and the 503) still holds
+        // them; put them back so a restart cannot drop acknowledged alerts
+        // without the `retention_cleanup` audit that was never committed.
+        if let Err(error) = self.commit_state_for_tenant(tenant_scope, candidate) {
+            return Err(self.restore_pruned_alerts(&pruned_alerts, error));
+        }
+        self.alerts = kept_alerts;
+        Ok(response)
+    }
+
+    /// Best-effort rollback of the on-disk prune after the authoritative
+    /// commit failed: re-appends the pruned (acknowledged) alerts to
+    /// `failure-audit.jsonl` so the file matches the in-memory alert list
+    /// again. The alerts keep their embedded acknowledgement state; only their
+    /// position in the file changes (they become the newest lines, which
+    /// matters solely for the 256-entry in-memory cap on reload). When the
+    /// restore itself fails (same disk fault) the caller-visible 503 message
+    /// says so, because at that point the response is the only remaining trace.
+    fn restore_pruned_alerts(
+        &self,
+        pruned: &[PersistenceFailureAlert],
+        mut error: ProtocolError,
+    ) -> ProtocolError {
+        for alert in pruned {
+            if let Err(rollback_err) = append_failure_audit_entry(
+                &self.failure_audit_log,
+                &FailureAuditEntry::Alert {
+                    alert: alert.clone(),
+                },
+                self.failure_audit_config,
+            ) {
+                error.message = format!(
+                    "{}; restoring {} pruned alert(s) in failure-audit.jsonl also failed: {rollback_err}",
+                    error.message,
+                    pruned.len()
+                );
+                break;
+            }
+        }
+        error
     }
 
     pub fn incarnation(&self) -> String {
@@ -934,6 +1442,42 @@ impl Authority {
     /// tenant+task scope (docs/17 §3.3 step 5). Never callable from a package:
     /// operator configuration only. Rejects inconsistent tenant/task stacks
     /// fail-closed and audits both accepted and rejected updates.
+    /// Audits an HTTP-layer rejection of `POST /admin/v1/policy-ceilings`
+    /// once a valid `tenant_id` has been parsed.
+    ///
+    /// The audit record is filed under the request's tenant, but the outcome
+    /// is reported to the caller instead of being swallowed (r2 Minor-R2-3):
+    ///
+    /// * while `blocked` the rejection cannot be made durable either, so it is
+    ///   refused with `service_blocked` (503) rather than answered `4xx`;
+    /// * a failed persist latches `blocked` and returns `persistence_failed`
+    ///   (503, `authoritative_state_required=true`). The resulting alert is a
+    ///   controller-level fault caused by an operator request, so it is
+    ///   attributed to `system` (`tenant_id: None`) rather than to the tenant
+    ///   named in the request body.
+    pub fn audit_policy_ceiling_rejection(
+        &mut self,
+        tenant_id: &TenantId,
+        task_id: Option<&TaskId>,
+        error: &ProtocolError,
+    ) -> Result<(), ProtocolError> {
+        self.check_blocked()?;
+        let now = self.now();
+        let mut candidate = self.state.clone();
+        Self::audit_push(
+            &mut candidate,
+            tenant_id,
+            "operator.policy_ceiling",
+            task_id,
+            None,
+            "policy_ceiling_register",
+            AuditOutcome::Rejected(error.code.clone()),
+            error.message.clone(),
+            now,
+        );
+        self.commit_state_for_tenant(None, candidate)
+    }
+
     pub fn register_policy_ceiling(
         &mut self,
         tenant_id: &TenantId,
@@ -1092,14 +1636,23 @@ impl Authority {
     /// latches the explicit blocked state, and records a next-day visible
     /// alert in memory plus best-effort out-of-band `failure-audit.jsonl`.
     fn commit_state(&mut self, candidate: AuthorityState) -> Result<(), ProtocolError> {
+        let inferred_tenant = if candidate.audits.len() > self.state.audits.len() {
+            candidate.audits.last().map(|entry| entry.tenant_id.clone())
+        } else {
+            None
+        };
+        self.commit_state_for_tenant(inferred_tenant.as_ref(), candidate)
+    }
+
+    fn commit_state_for_tenant(
+        &mut self,
+        tenant_id: Option<&TenantId>,
+        candidate: AuthorityState,
+    ) -> Result<(), ProtocolError> {
         if self.blocked {
             return Err(ProtocolError::service_blocked());
         }
-        if !self.owner.still_owns_path() {
-            self.blocked = true;
-            self.record_persistence_failure("owner_lock_replaced", "owner lock replaced");
-            return Err(ProtocolError::persistence_failed("owner lock replaced"));
-        }
+        self.ensure_owner(tenant_id)?;
         match persist_state(&self.path, &self.owner, &candidate) {
             Ok(()) => {
                 self.state = candidate;
@@ -1108,17 +1661,44 @@ impl Authority {
             Err(error) => {
                 let message = error.to_string();
                 self.blocked = true;
-                self.record_persistence_failure("state_persist_failed", &message);
+                self.record_persistence_failure(tenant_id, "state_persist_failed", &message);
                 Err(ProtocolError::persistence_failed(message))
             }
         }
     }
 
-    fn record_persistence_failure(&mut self, reason: &str, error: &str) {
+    /// Owner-lock guard shared by every durable write (state file and the
+    /// out-of-band failure-audit log): once another instance owns the data
+    /// directory this instance latches `blocked`, records an alert and fails
+    /// closed instead of writing (AGENTS.md: at most one lock holder writes).
+    fn ensure_owner(&mut self, tenant_id: Option<&TenantId>) -> Result<(), ProtocolError> {
+        if self.owner.still_owns_path() {
+            return Ok(());
+        }
+        self.blocked = true;
+        self.record_persistence_failure(
+            tenant_id,
+            "owner_lock_replaced",
+            "owner lock replaced",
+        );
+        Err(ProtocolError::persistence_failed("owner lock replaced"))
+    }
+
+    fn record_persistence_failure(
+        &mut self,
+        tenant_id: Option<&TenantId>,
+        reason: &str,
+        error: &str,
+    ) {
         let now = self.now();
+        let scope = match tenant_id {
+            Some(tid) => format!("tenant:{}", tid.as_str()),
+            None => "system".to_owned(),
+        };
         let alert = PersistenceFailureAlert {
             alert_id: crate::random_token("alert"),
-            scope: "system".to_owned(),
+            tenant_id: tenant_id.cloned(),
+            scope,
             reason: reason.to_owned(),
             error: error.to_owned(),
             occurred_at_unix_ms: now,
@@ -1134,31 +1714,57 @@ impl Authority {
         let _ = append_failure_audit_entry(
             &self.failure_audit_log,
             &FailureAuditEntry::Alert { alert },
+            self.failure_audit_config,
         );
     }
 
-    /// Read-only list of next-day visible persistence-failure alerts. Readable
-    /// even when the authority is `blocked == true`.
-    pub fn list_alerts(&self, _device: &DevicePrincipal) -> Result<Value, ProtocolError> {
-        let unacknowledged = self.alerts.iter().filter(|alert| !alert.acknowledged).count();
+    /// Read-only list of next-day visible persistence-failure alerts scoped to
+    /// the authenticated device's tenant. Readable even when `blocked == true`.
+    /// Alerts belonging to other tenants or unscoped system alerts are never
+    /// returned to tenant device callers.
+    pub fn list_alerts(&self, device: &DevicePrincipal) -> Result<Value, ProtocolError> {
+        let tenant_alerts: Vec<&PersistenceFailureAlert> = self
+            .alerts
+            .iter()
+            .filter(|alert| alert.tenant_id.as_ref() == Some(&device.tenant_id))
+            .collect();
+        let unacknowledged = tenant_alerts
+            .iter()
+            .filter(|alert| !alert.acknowledged)
+            .count();
         Ok(json!({
+            "blocked": self.blocked,
+            "total": tenant_alerts.len(),
+            "unacknowledged": unacknowledged,
+            "alerts": tenant_alerts,
+        }))
+    }
+
+    /// Operator-only view of all persistence-failure alerts across tenants,
+    /// including unscoped system alerts. Readable even when `blocked == true`.
+    pub fn list_all_alerts_operator(&self) -> Value {
+        let unacknowledged = self.alerts.iter().filter(|alert| !alert.acknowledged).count();
+        json!({
             "blocked": self.blocked,
             "total": self.alerts.len(),
             "unacknowledged": unacknowledged,
             "alerts": self.alerts,
-        }))
+        })
     }
 
-    /// Marks a persistence-failure alert acknowledged. Naturally idempotent:
-    /// acknowledging an already-acknowledged alert replays its current state.
-    /// Does not clear `blocked`.
+    /// Marks a tenant-scoped persistence-failure alert acknowledged. Naturally
+    /// idempotent: acknowledging an already-acknowledged alert replays its
+    /// current state. Cross-tenant or missing alert IDs both return 404
+    /// `alert_not_found` (no existence oracle). Does not clear `blocked`.
     pub fn acknowledge_alert(
         &mut self,
         device: &DevicePrincipal,
         alert_id: &str,
     ) -> Result<Value, ProtocolError> {
         let now = self.now();
-        let Some(alert) = self.alerts.iter_mut().find(|entry| entry.alert_id == alert_id) else {
+        let Some(alert) = self.alerts.iter_mut().find(|entry| {
+            entry.alert_id == alert_id && entry.tenant_id.as_ref() == Some(&device.tenant_id)
+        }) else {
             return Err(ProtocolError::not_found("alert_not_found", "alert not found"));
         };
         let already = alert.acknowledged;
@@ -1173,6 +1779,7 @@ impl Authority {
                     acknowledged_by: device.device_id.as_str().to_owned(),
                     acknowledged_at_unix_ms: now,
                 },
+                self.failure_audit_config,
             );
         }
         Ok(json!({
@@ -1743,7 +2350,7 @@ impl Authority {
         candidate
             .idempotency
             .retain(|record| now.saturating_sub(record.created_at_unix_ms) < retention);
-        self.cleanup_approval_idempotency(candidate, now);
+        let _ = self.cleanup_approval_idempotency(candidate, None, now);
         Ok(())
     }
 
@@ -1753,7 +2360,12 @@ impl Authority {
     /// when retention has elapsed AND its target migration is terminal (aborted
     /// or superseded by a newer executing migration) with no unresolved
     /// pending approval and no live (`Issued`/`Active`) lease.
-    fn cleanup_approval_idempotency(&self, candidate: &mut AuthorityState, now: u64) {
+    fn cleanup_approval_idempotency(
+        &self,
+        candidate: &mut AuthorityState,
+        tenant_scope: Option<&TenantId>,
+        now: u64,
+    ) -> BTreeMap<TenantId, usize> {
         let retention = approval::POLICY_DIGEST_RETENTION_MS;
         let migrations = &candidate.migrations;
         let approvals = &candidate.approvals;
@@ -1771,6 +2383,9 @@ impl Authority {
             .collect();
         let mut removed_by_tenant: BTreeMap<TenantId, usize> = BTreeMap::new();
         let removed = candidate.approval_domain.release_idempotency(|record| {
+            if tenant_scope.is_some_and(|t| record.tenant_id != *t) {
+                return false;
+            }
             if now.saturating_sub(record.created_at_unix_ms) < retention {
                 return false;
             }
@@ -1832,10 +2447,10 @@ impl Authority {
         for record in removed {
             *removed_by_tenant.entry(record.tenant_id).or_insert(0) += 1;
         }
-        for (tenant_id, count) in removed_by_tenant {
+        for (tenant_id, count) in &removed_by_tenant {
             Self::audit_apply(
                 candidate,
-                &tenant_id,
+                tenant_id,
                 "authority.cleanup",
                 None,
                 None,
@@ -1846,6 +2461,7 @@ impl Authority {
                 now,
             );
         }
+        removed_by_tenant
     }
 
     /// Returns the stored response for an exact replay, or `idempotency_conflict`
@@ -3251,7 +3867,7 @@ impl Authority {
                 .folded_ceiling(&device.tenant_id, &migration.task_id)
             {
                 Ok(None) => None,
-                Ok(Some(folded)) => match approval::apply_policy_ceiling(&policy, &folded) {
+                Ok(Some(folded)) => match approval::apply_policy_ceiling_with_mode(&policy, &folded, self.numeric_cap_mode) {
                     Ok(application) => Some((folded, application)),
                     Err(error) => {
                         let rejection = reject_invalid(error.message.clone(), Some(error.detail));
@@ -8433,7 +9049,7 @@ impl Authority {
             .folded_ceiling(&device.tenant_id, &migration.task_id)
         {
             Ok(None) => None,
-            Ok(Some(folded)) => match approval::apply_policy_ceiling(&policy, &folded) {
+            Ok(Some(folded)) => match approval::apply_policy_ceiling_with_mode(&policy, &folded, self.numeric_cap_mode) {
                 Ok(application) => Some((folded, application)),
                 Err(error) => {
                     return self.reject_approval_audited(
@@ -9125,7 +9741,7 @@ impl Authority {
             .cloned()
             .collect();
         let before_idempotency = candidate.approval_domain.idempotency.len();
-        self.cleanup_approval_idempotency(&mut candidate, now);
+        let _ = self.cleanup_approval_idempotency(&mut candidate, None, now);
         let idempotency_cleaned = candidate.approval_domain.idempotency.len() != before_idempotency;
         let changed = !expiry_barriers.is_empty()
             || !expired_leases.is_empty()
@@ -9399,4 +10015,267 @@ fn _type_anchors(
     _: Option<BTreeMap<String, Value>>,
 ) {
     let _ = registry::views();
+}
+
+#[cfg(test)]
+mod r1_retention_tests {
+    use super::*;
+    use crate::production::RetentionGovernanceConfig;
+
+    fn tid(raw: &str) -> TenantId {
+        TenantId::try_from(raw.to_owned()).unwrap()
+    }
+
+    fn task(raw: &str) -> TaskId {
+        TaskId::try_from(raw.to_owned()).unwrap()
+    }
+
+    fn new_test_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "evoremote-{label}-{}-{}",
+            std::process::id(),
+            crate::random_token("unit")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn cleanup_config() -> RetentionGovernanceConfig {
+        RetentionGovernanceConfig {
+            idempotency_retention_ms: 86_400_000,
+            audit_retention_ms: 86_400_000,
+            event_retention_ms: 86_400_000,
+            alert_retention_ms: 86_400_000,
+            dry_run: false,
+        }
+    }
+
+    /// Expired approval idempotency record. `migration_id: None` is the legacy
+    /// shape (released only once the whole tenant is quiescent); `Some(..)`
+    /// points at a migration whose phase decides releasability.
+    fn seed_approval_idempotency(
+        auth: &mut Authority,
+        tenant_id: &TenantId,
+        key: &str,
+        migration_id: Option<&MigrationId>,
+        t0: u64,
+    ) {
+        auth.state
+            .approval_domain
+            .idempotency
+            .push(approval::ApprovalIdempotencyRecord {
+                tenant_id: tenant_id.clone(),
+                principal_id: "dev".to_owned(),
+                operation: "grant".to_owned(),
+                resource_scope: "scope".to_owned(),
+                key: key.to_owned(),
+                request_fingerprint: "fp".to_owned(),
+                status: 200,
+                code: None,
+                body: json!({}),
+                created_at_unix_ms: t0,
+                migration_id: migration_id.cloned(),
+            });
+    }
+
+    fn seed_migration(
+        auth: &mut Authority,
+        tenant_id: &TenantId,
+        task_id: &TaskId,
+        suffix: &str,
+        phase: MigrationPhase,
+        t0: u64,
+    ) -> MigrationId {
+        let owner = ExecutionOwner {
+            kind: OwnerKind::LocalRunner,
+            runner_id: RunnerId::try_from("runner-1".to_owned()).unwrap(),
+            attempt_id: AttemptId::try_from("att-1".to_owned()).unwrap(),
+            execution_epoch: 1,
+        };
+        let migration_id = MigrationId::try_from(format!("mig-{suffix}")).unwrap();
+        auth.state.migrations.push(AuthorityMigration {
+            tenant_id: tenant_id.clone(),
+            task_id: task_id.clone(),
+            execution_id: ExecutionId::try_from(format!("exec-{suffix}")).unwrap(),
+            migration_id: migration_id.clone(),
+            direction: Direction::Forward,
+            phase,
+            review_origin: None,
+            state_version: 1,
+            source_owner: owner.clone(),
+            owner,
+            target_kind: OwnerKind::RemoteRunner,
+            target_runner_id: RunnerId::try_from("runner-2".to_owned()).unwrap(),
+            target_attempt_id: AttemptId::try_from("att-2".to_owned()).unwrap(),
+            platform_instance_id: PlatformInstanceId::try_from("plat-1".to_owned()).unwrap(),
+            image_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000001".to_owned(),
+            policy_version: 1,
+            manifest_digest: None,
+            package_verified: false,
+            upload_id: None,
+            ready_credential: None,
+            source_release: None,
+            commit: None,
+            start_intent: None,
+            _legacy_recovery_credential: None,
+            needs_review_reason: None,
+            created_at_unix_ms: t0,
+            updated_at_unix_ms: t0,
+        });
+        migration_id
+    }
+
+    fn remaining_keys(auth: &Authority) -> Vec<String> {
+        auth.state
+            .approval_domain
+            .idempotency
+            .iter()
+            .map(|record| record.key.clone())
+            .collect()
+    }
+
+    #[test]
+    fn retention_cleanup_scopes_approval_idempotency_protects_unfreeze_and_active_events() {
+        let dir = new_test_dir("r1-unit");
+        let data_path = dir.join("authority.json");
+        let t0: u64 = 1_700_000_000_000;
+        let clock: Clock = Box::new(move || t0);
+        let mut auth = Authority::open_with_clock(&data_path, clock).unwrap();
+
+        let tenant_a = tid("tenant-a");
+        let tenant_b = tid("tenant-b");
+        let task_a = task("task-active-a");
+        let task_done = task("task-done-a");
+
+        // Legacy (migration_id: None) records for both tenants, past retention.
+        seed_approval_idempotency(&mut auth, &tenant_a, "idem-a", None, t0);
+        seed_approval_idempotency(&mut auth, &tenant_b, "idem-b", None, t0);
+
+        // Seed an active migration for task_a (non-terminal) with an expired event.
+        // This also keeps tenant-a NON-quiescent, so `idem-a` is held back by the
+        // "legacy record + active migration" rule on its own.
+        seed_migration(&mut auth, &tenant_a, &task_a, "active-a", MigrationPhase::Preparing, t0);
+        // Add an extra event for task_a (active -> must NOT be pruned, kills M18).
+        auth.state.events.push(TaskEventRecord {
+            sequence: 1,
+            stream_epoch: "epoch-1".to_owned(),
+            tenant_id: tenant_a.clone(),
+            task_id: task_a.clone(),
+            execution_id: ExecutionId::try_from("exec-active-a".to_owned()).unwrap(),
+            attempt_id: AttemptId::try_from("att-1".to_owned()).unwrap(),
+            execution_epoch: 1,
+            event_type: "output".to_owned(),
+            payload: json!({"text": "hi"}),
+            occurred_at_unix_ms: t0,
+        });
+        // Add an Applied "unfreeze_source" audit on terminal task_done (Minor-C-1 -> must NOT be pruned).
+        Authority::audit_apply(
+            &mut auth.state,
+            &tenant_a,
+            "runner",
+            Some(&task_done),
+            None,
+            "unfreeze_source",
+            "unfroze".to_owned(),
+            t0,
+        );
+
+        // r2 Major-R2-1: an Aborted migration for tenant-a plus an expired record that
+        // points at it. That record satisfies EVERY releasability rule (retention elapsed,
+        // target migration terminal, no pending approval, no live lease), so within a
+        // tenant-b scoped cleanup the tenant_scope guard is its only protection. Without
+        // this record the guard was never the object under test (mutation N1 survived).
+        let aborted = seed_migration(
+            &mut auth,
+            &tenant_a,
+            &task("task-aborted-a"),
+            "aborted-a",
+            MigrationPhase::Aborted,
+            t0,
+        );
+        seed_approval_idempotency(&mut auth, &tenant_a, "idem-a-aborted", Some(&aborted), t0);
+
+        let now = t0 + 40 * 24 * 60 * 60 * 1000;
+        let cfg = cleanup_config();
+
+        // Scope cleanup to tenant-b FIRST: must remove ONLY tenant-b's approval idempotency record.
+        let res_b = auth
+            .run_retention_cleanup(&cfg, Some(&tenant_b), "operator:admin", now)
+            .unwrap();
+        assert_eq!(res_b["removed"]["approval_idempotency"], 1, "exactly tenant-b's record");
+        assert_eq!(res_b["by_tenant"]["tenant-b"]["approval_idempotency"], 1);
+        assert!(res_b["by_tenant"].get("tenant-a").is_none());
+        assert_eq!(
+            remaining_keys(&auth),
+            vec!["idem-a".to_owned(), "idem-a-aborted".to_owned()],
+            "tenant-a's releasable Aborted-migration record must survive a tenant-b scoped cleanup"
+        );
+
+        // Global cleanup now: active task event (M18) & unfreeze_source audit (Minor-C-1) MUST remain.
+        // The Aborted-migration record is released; the legacy record stays (tenant not quiescent).
+        let res_all = auth
+            .run_retention_cleanup(&cfg, None, "operator:admin", now)
+            .unwrap();
+        assert_eq!(res_all["removed"]["approval_idempotency"], 1);
+        assert_eq!(res_all["by_tenant"]["tenant-a"]["approval_idempotency"], 1);
+        assert_eq!(res_all["removed"]["events"], 0, "active task events must be kept");
+        assert_eq!(remaining_keys(&auth), vec!["idem-a".to_owned()]);
+        assert!(
+            auth.state
+                .audits
+                .iter()
+                .any(|a| a.operation == "unfreeze_source"),
+            "unfreeze_source audit must be protected"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // r2 review (Major-R2-1): tenant-a is QUIESCENT (no migration / no pending / no live
+    // lease), so a tenant-b scoped cleanup can only be held back by the tenant_scope guard
+    // itself. Deleting the guard releases tenant-a's record in the B-scoped pass below.
+    #[test]
+    fn r2_tenant_scope_guard_is_the_only_protection_for_quiescent_tenant() {
+        let dir = new_test_dir("r2-unit");
+        let data_path = dir.join("authority.json");
+        let t0: u64 = 1_700_000_000_000;
+        let clock: Clock = Box::new(move || t0);
+        let mut auth = Authority::open_with_clock(&data_path, clock).unwrap();
+        let tenant_a = tid("tenant-a");
+        let tenant_b = tid("tenant-b");
+        for (t, k) in [(&tenant_a, "idem-a"), (&tenant_b, "idem-b")] {
+            seed_approval_idempotency(&mut auth, t, k, None, t0);
+        }
+        let now = t0 + 40 * 24 * 60 * 60 * 1000;
+        let cfg = cleanup_config();
+        let res_b = auth
+            .run_retention_cleanup(&cfg, Some(&tenant_b), "operator:admin", now)
+            .unwrap();
+        assert_eq!(res_b["removed"]["approval_idempotency"], 1);
+        assert_eq!(remaining_keys(&auth), vec!["idem-a".to_owned()]);
+        assert!(
+            auth.state
+                .audits
+                .iter()
+                .filter(|a| a.operation == "approval_idempotency_cleanup")
+                .all(|a| a.tenant_id == tenant_b),
+            "no approval_idempotency_cleanup audit may be filed against tenant-a"
+        );
+        // dry_run reports the same scope split without touching state (kills M22 here too).
+        let dry = RetentionGovernanceConfig {
+            dry_run: true,
+            ..cleanup_config()
+        };
+        let res_dry = auth
+            .run_retention_cleanup(&dry, Some(&tenant_a), "operator:admin", now)
+            .unwrap();
+        assert_eq!(res_dry["removed"]["approval_idempotency"], 1);
+        assert_eq!(remaining_keys(&auth), vec!["idem-a".to_owned()]);
+        // Global cleanup releases the remaining quiescent record.
+        let res_all = auth
+            .run_retention_cleanup(&cfg, None, "operator:admin", now)
+            .unwrap();
+        assert_eq!(res_all["removed"]["approval_idempotency"], 1);
+        assert!(auth.state.approval_domain.idempotency.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

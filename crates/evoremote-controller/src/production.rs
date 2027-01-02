@@ -22,7 +22,77 @@ pub const DEFAULT_STORAGE_WARN_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_STORAGE_CRITICAL_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MIN_IDEMPOTENCY_RETENTION_MS: u64 = 60_000;
 pub const MAX_IDEMPOTENCY_RETENTION_MS: u64 = 365 * 24 * 60 * 60 * 1000;
+pub const MAX_AUDIT_RETENTION_MS: u64 = 10 * 365 * 24 * 60 * 60 * 1000;
+pub const DEFAULT_AUDIT_RETENTION_MS: u64 = 180 * 24 * 60 * 60 * 1000;
+pub const DEFAULT_EVENT_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+pub const DEFAULT_ALERT_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 pub const MAX_TENANT_LIMIT: usize = 100_000;
+
+/// M3-B1 executable data retention / cleanup policy (docs/01 §10.5).
+///
+/// Separates retention windows for idempotency keys, non-security operational
+/// audit metadata, replayable task events for terminal migrations, and
+/// acknowledged failure alerts. Authoritative security records (migrations,
+/// fences, epochs, live leases, policy ceilings, pending approvals, security
+/// rejections, and unacknowledged alerts) are never deleted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetentionGovernanceConfig {
+    pub idempotency_retention_ms: u64,
+    pub audit_retention_ms: u64,
+    pub event_retention_ms: u64,
+    pub alert_retention_ms: u64,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+impl Default for RetentionGovernanceConfig {
+    fn default() -> Self {
+        Self {
+            idempotency_retention_ms: DEFAULT_IDEMPOTENCY_RETENTION_MS,
+            audit_retention_ms: DEFAULT_AUDIT_RETENTION_MS,
+            event_retention_ms: DEFAULT_EVENT_RETENTION_MS,
+            alert_retention_ms: DEFAULT_ALERT_RETENTION_MS,
+            dry_run: false,
+        }
+    }
+}
+
+impl RetentionGovernanceConfig {
+    pub fn validate(&self) -> Result<(), ChecklistError> {
+        validate_retention(self.idempotency_retention_ms)?;
+        if !(MIN_IDEMPOTENCY_RETENTION_MS..=MAX_AUDIT_RETENTION_MS).contains(&self.audit_retention_ms)
+        {
+            return Err(ChecklistError::new(
+                "invalid_retention",
+                format!(
+                    "audit_retention_ms must be between {MIN_IDEMPOTENCY_RETENTION_MS} and {MAX_AUDIT_RETENTION_MS}"
+                ),
+            ));
+        }
+        if !(MIN_IDEMPOTENCY_RETENTION_MS..=MAX_IDEMPOTENCY_RETENTION_MS)
+            .contains(&self.event_retention_ms)
+        {
+            return Err(ChecklistError::new(
+                "invalid_retention",
+                format!(
+                    "event_retention_ms must be between {MIN_IDEMPOTENCY_RETENTION_MS} and {MAX_IDEMPOTENCY_RETENTION_MS}"
+                ),
+            ));
+        }
+        if !(MIN_IDEMPOTENCY_RETENTION_MS..=MAX_IDEMPOTENCY_RETENTION_MS)
+            .contains(&self.alert_retention_ms)
+        {
+            return Err(ChecklistError::new(
+                "invalid_retention",
+                format!(
+                    "alert_retention_ms must be between {MIN_IDEMPOTENCY_RETENTION_MS} and {MAX_IDEMPOTENCY_RETENTION_MS}"
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -158,7 +228,7 @@ pub const PRIVATE_TUNNEL_TOKENS: &[&str] = &[
     "zerotier",
 ];
 
-const CONDITIONAL_ASCII_PHRASES: &[&str] = &[
+pub(crate) const CONDITIONAL_ASCII_PHRASES: &[&str] = &[
     "as appropriate",
     "as needed",
     "as necessary",
@@ -176,7 +246,7 @@ const CONDITIONAL_ASCII_PHRASES: &[&str] = &[
     "when required",
 ];
 
-const CONDITIONAL_CJK_PHRASES: &[&str] = &[
+pub(crate) const CONDITIONAL_CJK_PHRASES: &[&str] = &[
     "条件",
     "允许时",
     "如果需要",
