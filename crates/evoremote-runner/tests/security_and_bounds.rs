@@ -613,6 +613,7 @@ fn state_total_size_limit_rejects_growth_before_disk_or_memory_mutation() {
         next_effect_sequence: 0,
         next_audit_sequence: 0,
         next_event_sequence: 32,
+        next_approval_sequence: 0,
         frozen: false,
         freeze_since_unix_ms: None,
         freeze_reason: None,

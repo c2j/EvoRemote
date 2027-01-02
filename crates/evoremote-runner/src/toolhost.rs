@@ -245,8 +245,12 @@ pub struct ToolHost {
     pub permission_mode: PermissionMode,
     pub controller_approval: Option<ControllerApprovalConfig>,
     terminal_effects: Arc<Mutex<BTreeMap<String, OperationId>>>,
+    /// terminal_id -> lease_id for every process spawned under an execution
+    /// lease and not yet observed (exit / kill / release / stop boundary). An
+    /// in-flight `terminal/create` holds a `claim:{lease_id}` entry from the
+    /// moment its lease is selected, so a lease is bound to exactly one
+    /// process for its whole lifetime.
     terminal_leases: Arc<Mutex<BTreeMap<String, String>>>,
-    approval_seq: Arc<Mutex<u64>>,
     answer_consume_lock: Arc<Mutex<()>>,
     lifecycle: LifecycleHandle,
 }
@@ -272,7 +276,6 @@ impl ToolHost {
             controller_approval: None,
             terminal_effects: Arc::new(Mutex::new(BTreeMap::new())),
             terminal_leases: Arc::new(Mutex::new(BTreeMap::new())),
-            approval_seq: Arc::new(Mutex::new(0)),
             answer_consume_lock: Arc::new(Mutex::new(())),
             lifecycle: Arc::new((Mutex::new(HostLifecycle::default()), Condvar::new())),
         }
@@ -293,10 +296,22 @@ impl ToolHost {
         if let Some(attempt) = self.store.attempt() {
             match attempt.state {
                 RuntimeState::Running => Ok(()),
-                RuntimeState::WaitingApproval => Err(RpcError::new(
-                    -32000,
-                    "effect_error:approval_waiting_frozen: side effects are frozen while waiting for approval",
-                )),
+                RuntimeState::WaitingApproval => {
+                    // N4 liveness: an approval whose TTL passed unanswered can
+                    // never be consumed; it must not keep the attempt frozen.
+                    self.recover_expired_pending_approvals()?;
+                    let still_waiting = self
+                        .store
+                        .attempt()
+                        .is_none_or(|current| current.state != RuntimeState::Running);
+                    if still_waiting {
+                        return Err(RpcError::new(
+                            -32000,
+                            "effect_error:approval_waiting_frozen: side effects are frozen while waiting for approval",
+                        ));
+                    }
+                    Ok(())
+                }
                 other => Err(RpcError::new(
                     -32000,
                     format!(
@@ -308,6 +323,54 @@ impl ToolHost {
         } else {
             Ok(())
         }
+    }
+
+    /// N4 liveness (in-process twin of the restart reconciliation): when the
+    /// attempt sits in `WaitingApproval` but no approval of the current
+    /// attempt/epoch is both `pending` and unexpired, the freeze has nothing
+    /// left to protect. Expired pending approvals are closed as `expired` and
+    /// the attempt returns to `Running`; a late answer for a closed approval is
+    /// still rejected (`expired`), and side effects remain lease-gated.
+    fn recover_expired_pending_approvals(&self) -> Result<(), RpcError> {
+        let attempt = self.ctx.attempt_id.clone();
+        let epoch = self.ctx.execution_epoch;
+        if !self
+            .store
+            .attempt()
+            .is_some_and(|current| current.state == RuntimeState::WaitingApproval)
+        {
+            return Ok(());
+        }
+        if self
+            .store
+            .has_unresolved_pending_approval(&attempt, epoch)
+            || self.store.has_draining_barriers(&attempt)
+        {
+            return Ok(());
+        }
+        let closed = self
+            .store
+            .expire_pending_approvals(&attempt, epoch)
+            .map_err(|err| RpcError::internal(format!("approval_expire_persist_failed: {err}")))?;
+        if !closed.is_empty() {
+            self.store
+                .record_audit(
+                    Some(attempt.clone()),
+                    "approval_answer",
+                    "unfrozen:expired_pending_closed",
+                    format!(
+                        "{} expired pending approval(s) closed in-process ({}); attempt returned to running",
+                        closed.len(),
+                        closed
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ),
+                )
+                .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
+        }
+        self.unfreeze_attempt_if_nothing_pending()
     }
 
     fn scope_covers_effect(
@@ -344,6 +407,57 @@ impl ToolHost {
         true
     }
 
+    /// Scope of a tracked lease: its own persisted scope, or the scope of the
+    /// approval it was issued for (v1 lease records carry none).
+    fn lease_scope(&self, lease: &LeaseTrackingRecord) -> Option<ApprovalScope> {
+        lease
+            .scope
+            .clone()
+            .or_else(|| self.store.approval(&lease.approval_id).map(|a| a.scope))
+    }
+
+    /// R4: an `active` lease whose TTL has passed is dead on the Controller
+    /// side (it is escalated there by the lease-timeout sweep). Close it
+    /// locally so it can neither authorize an effect nor shadow a fresher lease.
+    fn close_expired_lease_locally(
+        &self,
+        lease: &LeaseTrackingRecord,
+        now: u64,
+        required_class: &str,
+    ) -> Result<(), RpcError> {
+        let detail = format!(
+            "lease {} expired (now={now} > exp={}) and was closed locally before effect {required_class}",
+            lease.lease_id, lease.expires_at_unix_ms
+        );
+        let mut expired = lease.clone();
+        expired.state = "expired".to_string();
+        self.store
+            .upsert_lease(expired)
+            .map_err(|err| RpcError::internal(format!("lease_persist_failed: {err}")))?;
+        self.store
+            .record_audit(
+                Some(self.ctx.attempt_id.clone()),
+                "lease_gate",
+                "closed:expired",
+                detail,
+            )
+            .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
+        Ok(())
+    }
+
+    /// N1 lease gate for Runner-executed side effects (`ControllerEnforced`
+    /// only). Returns the lease the effect may run under, or rejects with an
+    /// audit and before any effect record exists:
+    ///
+    /// - no `active` lease for the attempt: `lease_required`;
+    /// - every `active` lease whose TTL passed is closed locally first (R4);
+    /// - no live lease whose scope covers the effect: `lease_scope_mismatch`,
+    ///   or `lease_expired` when an expired lease did cover it;
+    /// - `terminal` effects skip leases already bound to a live terminal or to
+    ///   an in-flight `terminal/create`; if every covering lease is bound the
+    ///   request is rejected with `lease_bound` (one lease drives at most one
+    ///   process). The selected lease is claimed under the binding lock, so two
+    ///   concurrent creates can never pick the same lease.
     fn require_active_lease_for_effect(
         &self,
         required_class: &str,
@@ -369,20 +483,88 @@ impl ToolHost {
                 "effect_error:lease_required: no active execution lease for side effect",
             ));
         }
-        let mut matched: Option<LeaseTrackingRecord> = None;
+        let now = self.store.now();
+        let mut live: Vec<LeaseTrackingRecord> = Vec::with_capacity(active_leases.len());
+        let mut expired_covering: Option<(String, u64)> = None;
         for lease in active_leases {
-            let scope = lease
-                .scope
-                .clone()
-                .or_else(|| self.store.approval(&lease.approval_id).map(|a| a.scope));
-            if let Some(ref s) = scope {
-                if Self::scope_covers_effect(s, required_class, relative_path) {
-                    matched = Some(lease);
-                    break;
+            if now > lease.expires_at_unix_ms {
+                if expired_covering.is_none()
+                    && self
+                        .lease_scope(&lease)
+                        .is_some_and(|scope| Self::scope_covers_effect(&scope, required_class, relative_path))
+                {
+                    expired_covering = Some((lease.lease_id.clone(), lease.expires_at_unix_ms));
                 }
+                self.close_expired_lease_locally(&lease, now, required_class)?;
+                continue;
             }
+            live.push(lease);
+        }
+        let mut bound: Option<String> = None;
+        let mut matched: Option<LeaseTrackingRecord> = None;
+        for lease in live {
+            let Some(scope) = self.lease_scope(&lease) else {
+                continue;
+            };
+            if !Self::scope_covers_effect(&scope, required_class, relative_path) {
+                continue;
+            }
+            if required_class == "terminal" {
+                // Claim atomically: a lease that is already bound (live terminal
+                // or in-flight create) is never handed out a second time.
+                let mut bindings = self
+                    .terminal_leases
+                    .lock()
+                    .expect("terminal lease mapping mutex");
+                if bindings
+                    .values()
+                    .any(|bound_id| *bound_id == lease.lease_id)
+                {
+                    if bound.is_none() {
+                        bound = Some(lease.lease_id.clone());
+                    }
+                    continue;
+                }
+                bindings.insert(lease_claim_key(&lease.lease_id), lease.lease_id.clone());
+            }
+            matched = Some(lease);
+            break;
         }
         let Some(lease) = matched else {
+            if let Some(bound_id) = bound {
+                self.store
+                    .record_audit(
+                        Some(self.ctx.attempt_id.clone()),
+                        "lease_gate",
+                        "rejected:lease_bound",
+                        format!(
+                            "effect {required_class} rejected: lease {bound_id} is already bound to a terminal (one lease drives at most one process)"
+                        ),
+                    )
+                    .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
+                return Err(RpcError::new(
+                    -32000,
+                    format!(
+                        "effect_error:lease_bound: execution lease {bound_id} is already bound to a running terminal; request a new approval for another command"
+                    ),
+                ));
+            }
+            if let Some((expired_id, expired_at)) = expired_covering {
+                self.store
+                    .record_audit(
+                        Some(self.ctx.attempt_id.clone()),
+                        "lease_gate",
+                        "rejected:lease_expired",
+                        format!(
+                            "lease {expired_id} expired before effect {required_class} (now={now} > exp={expired_at})"
+                        ),
+                    )
+                    .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
+                return Err(RpcError::new(
+                    -32000,
+                    "effect_error:lease_expired: active execution lease expired before side effect",
+                ));
+            }
             self.store
                 .record_audit(
                     Some(self.ctx.attempt_id.clone()),
@@ -399,25 +581,37 @@ impl ToolHost {
                 "effect_error:lease_scope_mismatch: active lease scope does not cover this side effect",
             ));
         };
-        let now = self.store.now();
-        if now > lease.expires_at_unix_ms {
-            self.store
-                .record_audit(
-                    Some(self.ctx.attempt_id.clone()),
-                    "lease_gate",
-                    "rejected:lease_expired",
-                    format!(
-                        "lease {} expired before effect {required_class} (now={now} > exp={})",
-                        lease.lease_id, lease.expires_at_unix_ms
-                    ),
-                )
-                .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
-            return Err(RpcError::new(
-                -32000,
-                "effect_error:lease_expired: active execution lease expired before side effect",
-            ));
-        }
         Ok(Some(lease))
+    }
+
+    /// Removes the terminal -> lease binding and returns the lease that still
+    /// has to be settled for this terminal. `None` when no lease is bound or
+    /// when the lease is already `settled` locally: such a terminal (e.g. a
+    /// sibling left over from an older binding) only gets its effect
+    /// bookkeeping, the lease is never settled a second time with a different
+    /// result (which the Controller rejects as `idempotency_conflict`).
+    fn take_terminal_lease(&self, terminal_id: &str) -> Option<String> {
+        let lease_id = self
+            .terminal_leases
+            .lock()
+            .expect("terminal lease mapping mutex")
+            .remove(terminal_id)?;
+        if self
+            .store
+            .lease(&lease_id)
+            .is_some_and(|lease| lease.state == "settled")
+        {
+            let _ = self.store.record_audit(
+                Some(self.ctx.attempt_id.clone()),
+                "lease_settle",
+                "skipped:lease_already_settled",
+                format!(
+                    "terminal {terminal_id} still bound to settled lease {lease_id}; effect bookkeeping only, no second settlement"
+                ),
+            );
+            return None;
+        }
+        Some(lease_id)
     }
 
     /// Settle a lease after a side effect has already been applied (or observed
@@ -426,6 +620,10 @@ impl ToolHost {
     /// attempt to Blocked, mark/audit the effect for review, and return a
     /// distinct error message indicating the effect was already applied so the
     /// agent does not retry and cause duplicate side effects.
+    ///
+    /// The one non-failure is `lease_already_settled`: the lease is terminal
+    /// locally and at the Controller, so a second settlement is a no-op rather
+    /// than a reason to freeze the runner.
     fn settle_applied_lease(
         &self,
         lease_id: &str,
@@ -434,6 +632,7 @@ impl ToolHost {
     ) -> Result<(), RpcError> {
         match self.settle_active_lease(lease_id, settlement) {
             Ok(_) => Ok(()),
+            Err(settle_err) if settle_err.message == "lease_already_settled" => Ok(()),
             Err(settle_err) => {
                 let reason = format!(
                     "lease_settle_failed_after_apply:{}:{}",
@@ -495,12 +694,18 @@ impl ToolHost {
         self.settle_active_lease(lease_id, settlement).map(|_| ())
     }
 
-    fn next_approval_id(&self, tool_call: &Value) -> (ApprovalId, IdempotencyKey) {
-        let mut seq = self.approval_seq.lock().expect("approval seq mutex");
-        *seq += 1;
-        let current = *seq;
-        drop(seq);
-        let call_hint = tool_call
+    /// Generate a fresh `approval_id` / idempotency key pair for a new approval.
+    ///
+    /// R3: the sequence number comes from the persisted store counter, so a
+    /// restarted Runner (whose in-memory state is gone) cannot regenerate an id
+    /// an earlier incarnation already used for a *different* request. The id is
+    /// additionally checked against the local approval records (check before
+    /// write), which also covers state files written before the counter
+    /// existed. The agent-supplied `toolCallId` only contributes a bounded
+    /// display hint; it never selects the id, and the hint is shortened (never
+    /// the sequence number) to stay inside the id length limit.
+    fn next_approval_id(&self, tool_call: &Value) -> Result<(ApprovalId, IdempotencyKey), RpcError> {
+        let call_hint: String = tool_call
             .get("toolCallId")
             .and_then(Value::as_str)
             .map(|raw| {
@@ -510,22 +715,46 @@ impl ToolHost {
                     .collect::<String>()
             })
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("s{current}"));
-        let raw_id = format!(
-            "appr-{}-e{}-{call_hint}-{current}",
-            self.ctx.attempt_id.as_str(),
-            self.ctx.execution_epoch
-        );
-        let trimmed: String = raw_id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .take(64)
-            .collect();
-        let id = ApprovalId::new(trimmed.clone())
-            .unwrap_or_else(|_| ApprovalId::new(format!("appr-e{}-{current}", self.ctx.execution_epoch)).expect("valid approval id"));
-        let key = IdempotencyKey::new(format!("ikey-{trimmed}"))
-            .unwrap_or_else(|_| IdempotencyKey::new(format!("ikey-e{}-{current}", self.ctx.execution_epoch)).expect("valid idem key"));
-        (id, key)
+            .unwrap_or_default();
+        for _ in 0..64 {
+            let current = self
+                .store
+                .next_approval_sequence()
+                .map_err(|err| RpcError::internal(format!("approval_sequence_persist_failed: {err}")))?;
+            let prefix = format!(
+                "appr-{}-e{}-",
+                self.ctx.attempt_id.as_str(),
+                self.ctx.execution_epoch
+            );
+            // The monotonic sequence is the uniqueness-bearing part: keep it
+            // verbatim and shorten only the display hint.
+            let hint_budget = 64usize.saturating_sub(prefix.len() + current.to_string().len() + 1);
+            let hint: String = call_hint.chars().take(hint_budget).collect();
+            let raw_id = if hint.is_empty() {
+                format!("{prefix}s{current}")
+            } else {
+                format!("{prefix}{hint}-{current}")
+            };
+            let trimmed: String = raw_id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .take(64)
+                .collect();
+            let fallback = format!("appr-e{}-{current}", self.ctx.execution_epoch);
+            let id = ApprovalId::new(trimmed.clone())
+                .unwrap_or_else(|_| ApprovalId::new(fallback.clone()).expect("valid approval id"));
+            if self.store.approval(&id).is_some() {
+                // Legacy state without a usable counter: never overwrite an
+                // existing record; the next sequence number is tried instead.
+                continue;
+            }
+            let key = IdempotencyKey::new(format!("ikey-{trimmed}"))
+                .unwrap_or_else(|_| IdempotencyKey::new(format!("ikey-{fallback}")).expect("valid idem key"));
+            return Ok((id, key));
+        }
+        Err(RpcError::internal(
+            "approval_id_exhausted: no free approval sequence number",
+        ))
     }
 
     pub fn mark_stop_boundary(&self) {
@@ -573,6 +802,18 @@ impl ToolHost {
         Some(ActiveRequestGuard {
             lifecycle: Arc::clone(&self.lifecycle),
         })
+    }
+
+    /// Test-only (fault-injection): bind an arbitrary terminal to a lease as
+    /// if it had been spawned under it. Used to construct the "sibling terminal
+    /// mapped to an already settled lease" state that the one-lease-one-process
+    /// gate makes unreachable through the real request path.
+    #[cfg(feature = "fault-injection")]
+    pub fn inject_terminal_lease_binding(&self, terminal_id: &str, lease_id: &str) {
+        self.terminal_leases
+            .lock()
+            .expect("terminal lease mapping mutex")
+            .insert(terminal_id.to_string(), lease_id.to_string());
     }
 
     pub fn emit_event(&self, event_type: &str, payload: Value) {
@@ -830,14 +1071,18 @@ impl ToolHost {
         };
         let active_lease = self.require_active_lease_for_effect("terminal", None)?;
         let lease_id = active_lease.as_ref().map(|l| l.lease_id.clone());
+        // The gate claimed the lease under `claim:{lease_id}`; a successful
+        // spawn re-keys the claim to the real terminal id, a failed one drops it.
+        let lease_claim = lease_id.as_deref().map(lease_claim_key);
         let description = format!("terminal:{command}");
         let mapping = Arc::clone(&self.terminal_effects);
         let lease_mapping = Arc::clone(&self.terminal_leases);
+        let lease_claim_for_spawn = lease_claim.clone();
         let lease_id_for_spawn = lease_id.clone();
         let terminals = Arc::clone(&self.terminals);
         let store = Arc::clone(&self.store);
+        let effects = Arc::clone(&self.effects);
         let lifecycle = Arc::clone(&self.lifecycle);
-        let ctx = self.ctx.clone();
         let result = self
             .effects
             .terminal_execute(&self.ctx, &description, move |record| {
@@ -849,24 +1094,34 @@ impl ToolHost {
                         .lock()
                         .expect("terminal mapping mutex")
                         .insert(handle.terminal_id.clone(), record.operation_id.clone());
-                    if let Some(lid) = lease_id_for_spawn {
-                        lease_mapping
-                            .lock()
-                            .expect("terminal lease mapping mutex")
-                            .insert(handle.terminal_id.clone(), lid);
-                    }
-                    if let Err(err) = store.set_effect_process(
-                        &record.operation_id,
-                        handle.pid,
-                        handle.pgid,
-                        Some(handle.terminal_id.clone()),
+                    if let (Some(claim_key), Some(lid)) = (
+                        lease_claim_for_spawn.as_deref(),
+                        lease_id_for_spawn.as_deref(),
                     ) {
+                        let mut bindings = lease_mapping
+                            .lock()
+                            .expect("terminal lease mapping mutex");
+                        bindings.remove(claim_key);
+                        bindings.insert(handle.terminal_id.clone(), lid.to_string());
+                    }
+                    let bind_error = if effects.take_fail_terminal_process_bind() {
+                        Err("injected process binding failure".to_string())
+                    } else {
+                        store
+                            .set_effect_process(
+                                &record.operation_id,
+                                handle.pid,
+                                handle.pgid,
+                                Some(handle.terminal_id.clone()),
+                            )
+                            .map_err(|err| err.to_string())
+                    };
+                    if let Err(err) = bind_error {
                         let _ = terminals.kill(&handle.terminal_id);
                         return Err(ApplyError::MaybeApplied(format!(
                             "terminal spawned but process binding failed to persist: {err}"
                         )));
                     }
-                    let _ = ctx;
                     Ok((
                         handle.clone(),
                         json!({
@@ -887,8 +1142,9 @@ impl ToolHost {
         match result {
             Ok((handle, record)) => {
                 // N2: Do NOT settle the terminal lease at spawn time. Keep it
-                // active until process exit is observed (wait_for_exit / output)
-                // or kill/release/stop boundary settles it as `unknown`.
+                // active (and bound to this terminal) until process exit is
+                // observed (wait_for_exit / output) or kill/release/stop
+                // boundary settles it as `unknown`.
                 self.emit_event(
                     "terminal_spawned",
                     json!({
@@ -902,6 +1158,15 @@ impl ToolHost {
                 Ok(json!({"terminalId": handle.terminal_id}))
             }
             Err(err) => {
+                // The spawn did not succeed: nothing is bound to the lease any
+                // more. (If the process was spawned but its binding failed, the
+                // claim was already re-keyed to the terminal id and stays.)
+                if let Some(claim_key) = lease_claim.as_deref() {
+                    self.terminal_leases
+                        .lock()
+                        .expect("terminal lease mapping mutex")
+                        .remove(claim_key);
+                }
                 if let Err(settle_err) =
                     self.settle_lease_on_effect_error(lease_id.as_deref(), None, &err)
                 {
@@ -1018,11 +1283,7 @@ impl ToolHost {
                     let detail = format!("terminated by runner ({reason})");
                     self.record_terminal_effect_unknown(op, &detail, evidence_value);
                 }
-                let lease_id = self
-                    .terminal_leases
-                    .lock()
-                    .expect("terminal lease mapping mutex")
-                    .remove(&terminal_id);
+                let lease_id = self.take_terminal_lease(&terminal_id);
                 if let Some(lid) = lease_id {
                     if let Err(err) = self.settle_applied_lease(
                         &lid,
@@ -1078,17 +1339,8 @@ impl ToolHost {
                     );
                 }
             }
-            let lease_id = self
-                .terminal_leases
-                .lock()
-                .expect("terminal lease mapping mutex")
-                .remove(terminal_id);
-            if let Some(lid) = lease_id {
-                self.settle_applied_lease(
-                    &lid,
-                    operation_id.as_ref(),
-                    LeaseSettlement::Applied,
-                )?;
+            if let Some(lid) = self.take_terminal_lease(terminal_id) {
+                self.settle_applied_lease(&lid, operation_id.as_ref(), LeaseSettlement::Applied)?;
             }
         }
         Ok(value)
@@ -1128,12 +1380,7 @@ impl ToolHost {
                 );
             }
         }
-        let lease_id = self
-            .terminal_leases
-            .lock()
-            .expect("terminal lease mapping mutex")
-            .remove(&terminal_id);
-        if let Some(lid) = lease_id {
+        if let Some(lid) = self.take_terminal_lease(&terminal_id) {
             self.settle_applied_lease(&lid, operation_id.as_ref(), LeaseSettlement::Applied)?;
         }
         self.emit_event(
@@ -1185,12 +1432,7 @@ impl ToolHost {
                 evidence_value,
             );
         }
-        let lease_id = self
-            .terminal_leases
-            .lock()
-            .expect("terminal lease mapping mutex")
-            .remove(&terminal_id);
-        if let Some(lid) = lease_id {
+        if let Some(lid) = self.take_terminal_lease(&terminal_id) {
             self.settle_applied_lease(&lid, operation_id.as_ref(), LeaseSettlement::Unknown)?;
         }
         Ok(Value::Null)
@@ -1202,11 +1444,11 @@ impl ToolHost {
             .and_then(Value::as_str)
             .ok_or_else(|| RpcError::invalid_params("terminal/release requires terminalId"))?
             .to_string();
-        let evidence = self
+        let release = self
             .terminals
-            .release(&terminal_id)
+            .release_with_exit(&terminal_id)
             .map_err(|e| RpcError::new(-32000, e.to_string()))?;
-        if let Some(evidence) = evidence {
+        if let Some(evidence) = release.evidence {
             let evidence_value = serde_json::to_value(&evidence)
                 .map_err(|e| RpcError::internal(format!("stop evidence encode failed: {e}")))?;
             self.emit_event(
@@ -1229,23 +1471,48 @@ impl ToolHost {
                     evidence_value,
                 );
             }
-            let lease_id = self
-                .terminal_leases
-                .lock()
-                .expect("terminal lease mapping mutex")
-                .remove(&terminal_id);
-            if let Some(lid) = lease_id {
+            if let Some(lid) = self.take_terminal_lease(&terminal_id) {
                 self.settle_applied_lease(&lid, operation_id.as_ref(), LeaseSettlement::Unknown)?;
             }
         } else {
-            let lease_id = self
-                .terminal_leases
+            // R5: the process had already exited on its own and nothing had to
+            // be reaped. This is an observed natural exit, exactly like
+            // `wait_for_exit`: complete the effect record (otherwise it stays
+            // `applying` and the next restart turns it into an unknown-effect
+            // review although the lease was settled `applied`), then settle.
+            let operation_id = self
+                .terminal_effects
                 .lock()
-                .expect("terminal lease mapping mutex")
+                .expect("terminal mapping mutex")
                 .remove(&terminal_id);
-            if let Some(lid) = lease_id {
-                self.settle_applied_lease(&lid, None, LeaseSettlement::Applied)?;
+            if let (Some(op), Some(exit)) = (operation_id.as_ref(), release.exit) {
+                let outcome = json!({
+                    "terminal_id": terminal_id,
+                    "exit": exit,
+                    "killed": false,
+                    "observed_by": "release",
+                });
+                if let Err(err) = self.effects.complete_effect(op, outcome, None) {
+                    let _ = self.store.record_audit(
+                        Some(self.ctx.attempt_id.clone()),
+                        "effect",
+                        "rejected:terminal_exit_completion_failed",
+                        format!("{op}: {err}"),
+                    );
+                }
             }
+            if let Some(lid) = self.take_terminal_lease(&terminal_id) {
+                self.settle_applied_lease(&lid, operation_id.as_ref(), LeaseSettlement::Applied)?;
+            }
+            self.emit_event(
+                "terminal_exit",
+                json!({
+                    "terminal_id": terminal_id,
+                    "exit": release.exit,
+                    "observed_by": "release",
+                    "operation_id": operation_id,
+                }),
+            );
         }
         Ok(Value::Null)
     }
@@ -1599,7 +1866,7 @@ impl ToolHost {
             .to_string();
         // m2: Always generate approval_id and idempotency_key internally so
         // untrusted agent input cannot collide with or probe existing approvals.
-        let (approval_id, idempotency_key) = self.next_approval_id(&tool_call);
+        let (approval_id, idempotency_key) = self.next_approval_id(&tool_call)?;
         let now = self.store.now();
         let max_expires_at = now.saturating_add(cfg.approval_ttl_ms);
         let expires_at_unix_ms = params
@@ -1608,6 +1875,9 @@ impl ToolHost {
             .map(|supplied| supplied.min(max_expires_at))
             .unwrap_or(max_expires_at);
 
+        // N4 liveness: if a previous approval expired unanswered, the attempt
+        // must not stay frozen and reject this fresh request.
+        self.recover_expired_pending_approvals()?;
         if let Err(err) = self
             .store
             .transition_attempt(&self.ctx.attempt_id, RuntimeState::WaitingApproval)
@@ -1946,20 +2216,36 @@ impl ToolHost {
                 "approval_answer",
                 &format!("closed:{}", record.state),
                 format!(
-                    "approval {} closed on unrecoverable rejection ({reason}); attempt unfrozen",
+                    "approval {} closed on unrecoverable rejection ({reason}); attempt unfrozen if nothing is still pending",
                     record.approval_id
                 ),
             )
             .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
-        if self
+        self.unfreeze_attempt_if_nothing_pending()
+    }
+
+    /// Return a `WaitingApproval` attempt to `Running` once nothing is left to
+    /// wait for: no `pending` unexpired approval of the current attempt/epoch
+    /// and no draining G3 barrier (same predicate the restart path uses in
+    /// `Runner::resume_existing`). Other pending approvals keep the freeze.
+    fn unfreeze_attempt_if_nothing_pending(&self) -> Result<(), RpcError> {
+        let attempt = self.ctx.attempt_id.clone();
+        let epoch = self.ctx.execution_epoch;
+        if !self
             .store
             .attempt()
-            .is_some_and(|attempt| attempt.state == RuntimeState::WaitingApproval)
+            .is_some_and(|current| current.state == RuntimeState::WaitingApproval)
         {
-            self.store
-                .transition_attempt(&self.ctx.attempt_id, RuntimeState::Running)
-                .map_err(|err| RpcError::internal(format!("transition_persist_failed: {err}")))?;
+            return Ok(());
         }
+        if self.store.has_unresolved_pending_approval(&attempt, epoch)
+            || self.store.has_draining_barriers(&attempt)
+        {
+            return Ok(());
+        }
+        self.store
+            .transition_attempt(&attempt, RuntimeState::Running)
+            .map_err(|err| RpcError::internal(format!("transition_persist_failed: {err}")))?;
         Ok(())
     }
 
@@ -2224,24 +2510,27 @@ impl ToolHost {
             return Err(RpcError::new(-32000, "invalid_state"));
         }
         if now > record.expires_at_unix_ms {
-            record.state = "expired".to_string();
-            record.decision_kind = Some("expired".to_string());
-            record.last_error = Some("expired".to_string());
-            record.updated_at_unix_ms = now;
-            self.store
-                .upsert_approval(record)
-                .map_err(|err| RpcError::internal(format!("approval_persist_failed: {err}")))?;
+            // The approval TTL passed before the answer was consumed: the
+            // answer can never be accepted (re-answering yields
+            // `already_answered` and the Controller re-issues nothing), so this
+            // is an unrecoverable rejection: close the approval and unfreeze.
             self.store
                 .record_audit(
                     Some(self.ctx.attempt_id.clone()),
                     "approval_answer",
                     "rejected:expired",
-                    format!("approval {} expired before answer consumption", answer.approval_id),
+                    format!(
+                        "approval {} expired before answer consumption",
+                        answer.approval_id
+                    ),
                 )
                 .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
+            self.close_unrecoverable_approval_and_unfreeze(&mut record, "expired", now)?;
             return Err(RpcError::new(-32000, "expired"));
         }
         if record.grant_version != answer.grant_version {
+            // Unrecoverable: the grant generation cannot move back, so no later
+            // delivery can bind this approval's lease; close it and unfreeze.
             self.store
                 .record_audit(
                     Some(self.ctx.attempt_id.clone()),
@@ -2253,9 +2542,15 @@ impl ToolHost {
                     ),
                 )
                 .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
+            self.close_unrecoverable_approval_and_unfreeze(
+                &mut record,
+                "stale_grant_version",
+                now,
+            )?;
             return Err(RpcError::new(-32000, "stale_grant_version"));
         }
         if record.policy_version.is_some() && record.policy_version != answer.policy_version {
+            // Unrecoverable (policy fingerprint only moves forward): close + unfreeze.
             self.store
                 .record_audit(
                     Some(self.ctx.attempt_id.clone()),
@@ -2267,6 +2562,7 @@ impl ToolHost {
                     ),
                 )
                 .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
+            self.close_unrecoverable_approval_and_unfreeze(&mut record, "fingerprint_changed", now)?;
             return Err(RpcError::new(-32000, "fingerprint_changed"));
         }
         if record.policy_digest.is_some() && record.policy_digest != answer.policy_digest {
@@ -2281,6 +2577,7 @@ impl ToolHost {
                     ),
                 )
                 .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
+            self.close_unrecoverable_approval_and_unfreeze(&mut record, "fingerprint_changed", now)?;
             return Err(RpcError::new(-32000, "fingerprint_changed"));
         }
         if let Err(reason) = validate_provider_options(&record.options) {
@@ -2501,6 +2798,31 @@ impl ToolHost {
         let Some(mut tracked) = self.store.lease(lease_id) else {
             return Err(RpcError::new(-32000, "lease_not_found"));
         };
+        // R1: a lease that is already `settled` locally may only be settled
+        // again with the same result (idempotent replay). A different result is
+        // rejected here without contacting the Controller, which would answer
+        // `idempotency_conflict` and push the runner into frozen/Blocked over a
+        // lease that is terminal on both sides anyway.
+        if tracked.state == "settled"
+            && tracked
+                .settlement
+                .as_deref()
+                .is_some_and(|previous| previous != settlement.as_str())
+        {
+            self.store
+                .record_audit(
+                    Some(self.ctx.attempt_id.clone()),
+                    "lease_settle",
+                    "rejected:lease_already_settled",
+                    format!(
+                        "lease {lease_id} already settled as {}; refusing a second settlement as {} without contacting the controller",
+                        tracked.settlement.as_deref().unwrap_or("<unknown>"),
+                        settlement.as_str()
+                    ),
+                )
+                .map_err(|err| RpcError::internal(format!("audit_persist_failed: {err}")))?;
+            return Err(RpcError::new(-32000, "lease_already_settled"));
+        }
         if tracked.state != "active" && tracked.state != "settled" {
             self.store
                 .record_audit(
@@ -2606,6 +2928,12 @@ impl ToolHost {
 
 fn is_terminal_lease_state(state: &str) -> bool {
     matches!(state, "settled" | "expired" | "revoked" | "invalid")
+}
+
+/// Key under which an in-flight `terminal/create` holds the lease it selected,
+/// until the spawn re-keys the binding to the real terminal id.
+fn lease_claim_key(lease_id: &str) -> String {
+    format!("claim:{lease_id}")
 }
 
 fn classify_effect_error_settlement(err: &EffectError) -> LeaseSettlement {

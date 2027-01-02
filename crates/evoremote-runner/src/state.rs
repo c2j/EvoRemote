@@ -362,6 +362,12 @@ pub struct RunnerState {
     pub next_effect_sequence: u64,
     pub next_audit_sequence: u64,
     pub next_event_sequence: u64,
+    /// Persisted monotonic source for Runner-generated `approval_id` /
+    /// idempotency keys. Unlike an in-memory counter it survives a restart,
+    /// so a new incarnation can never regenerate an id an earlier one already
+    /// used (which would overwrite the earlier local approval record).
+    #[serde(default)]
+    pub next_approval_sequence: u64,
     pub frozen: bool,
     pub freeze_since_unix_ms: Option<u64>,
     pub freeze_reason: Option<String>,
@@ -385,6 +391,7 @@ impl RunnerState {
             next_effect_sequence: 0,
             next_audit_sequence: 0,
             next_event_sequence: 0,
+            next_approval_sequence: 0,
             frozen: false,
             freeze_since_unix_ms: None,
             freeze_reason: None,
@@ -1800,6 +1807,67 @@ impl RunnerStore {
             candidate.approvals.push(record);
         }
         self.persist_candidate(&mut guard, candidate)
+    }
+
+    /// Reserve the next approval sequence number (persist-first). The counter
+    /// is part of the persisted state, so ids derived from it stay unique
+    /// across Runner restarts; a failed persist leaves the counter unchanged
+    /// and latches the store blocked.
+    pub fn next_approval_sequence(&self) -> Result<u64, RunnerError> {
+        let mut guard = self.inner.lock().expect("store mutex");
+        let mut candidate = guard.state.clone();
+        candidate.next_approval_sequence = candidate.next_approval_sequence.saturating_add(1);
+        let next = candidate.next_approval_sequence;
+        self.persist_candidate(&mut guard, candidate)?;
+        Ok(next)
+    }
+
+    /// Close every still-`pending` approval of `attempt_id` / `execution_epoch`
+    /// whose TTL has passed. Such an approval can no longer be consumed (a late
+    /// answer is rejected as `expired`), so keeping it `pending` would only
+    /// keep the attempt frozen in `WaitingApproval`. Persist-first in a single
+    /// write; returns the ids that were closed.
+    pub fn expire_pending_approvals(
+        &self,
+        attempt_id: &AttemptId,
+        execution_epoch: u64,
+    ) -> Result<Vec<ApprovalId>, RunnerError> {
+        let now = (self.clock)();
+        let mut guard = self.inner.lock().expect("store mutex");
+        let mut candidate = guard.state.clone();
+        let mut closed = Vec::new();
+        for index in 0..candidate.approvals.len() {
+            let record = &candidate.approvals[index];
+            if record.state != "pending"
+                || &record.attempt_id != attempt_id
+                || record.execution_epoch != execution_epoch
+                || now <= record.expires_at_unix_ms
+            {
+                continue;
+            }
+            let approval_id = record.approval_id.clone();
+            let expires_at = record.expires_at_unix_ms;
+            let record = &mut candidate.approvals[index];
+            record.state = "expired".to_string();
+            record.decision_kind = Some("expired".to_string());
+            record.last_error = Some("expired".to_string());
+            record.updated_at_unix_ms = now;
+            push_audit(
+                &mut candidate,
+                Some(attempt_id.clone()),
+                "approval_reconcile",
+                "closed:expired",
+                format!(
+                    "{approval_id} closed in-process: approval ttl expired before answer consumption (now={now} > exp={expires_at})"
+                ),
+                now,
+            );
+            closed.push(approval_id);
+        }
+        if !closed.is_empty() {
+            self.persist_candidate(&mut guard, candidate)?;
+        }
+        Ok(closed)
     }
 
     pub fn leases(&self) -> Vec<LeaseTrackingRecord> {

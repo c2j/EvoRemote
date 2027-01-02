@@ -56,8 +56,8 @@ pub use state::{
     RunnerStore,
 };
 pub use terminal::{
-    StopEvidence, TerminalError, TerminalExit, TerminalHandle, TerminalManager, TerminalOutput, TerminalSpec,
-    process_alive, terminate_orphaned_tree,
+    ReleaseOutcome, StopEvidence, TerminalError, TerminalExit, TerminalHandle, TerminalManager,
+    TerminalOutput, TerminalSpec, process_alive, terminate_orphaned_tree,
 };
 pub use toolhost::{
     ApprovalAnswerDelivery, ConsumedApproval, ControllerApprovalConfig, LeaseSettlement,

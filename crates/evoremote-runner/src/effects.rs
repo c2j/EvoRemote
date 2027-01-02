@@ -27,6 +27,7 @@ pub enum FaultTarget {
 #[derive(Default)]
 struct FaultInjection {
     crash_after_apply: Option<FaultTarget>,
+    fail_terminal_process_bind: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -78,7 +79,33 @@ impl EffectGate {
 
     #[cfg(feature = "fault-injection")]
     pub fn clear_fault(&self) {
-        self.fault.lock().expect("fault mutex").crash_after_apply = None;
+        *self.fault.lock().expect("fault mutex") = FaultInjection::default();
+    }
+
+    /// Test-only: make the next `terminal/create` fail right after the process
+    /// was spawned, at the point where the process binding is persisted. This
+    /// exercises the real `ApplyError::MaybeApplied` path
+    /// (`apply_outcome_unknown`), which has no natural trigger in tests.
+    #[cfg(feature = "fault-injection")]
+    pub fn arm_fail_terminal_process_bind(&self) {
+        self.fault.lock().expect("fault mutex").fail_terminal_process_bind = true;
+    }
+
+    pub(crate) fn take_fail_terminal_process_bind(&self) -> bool {
+        #[cfg(feature = "fault-injection")]
+        {
+            std::mem::take(
+                &mut self
+                    .fault
+                    .lock()
+                    .expect("fault mutex")
+                    .fail_terminal_process_bind,
+            )
+        }
+        #[cfg(not(feature = "fault-injection"))]
+        {
+            false
+        }
     }
 
     #[cfg(feature = "fault-injection")]
